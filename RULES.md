@@ -87,8 +87,9 @@ rules are not style. Work that breaks one is rejected, however well it scores.
 
 - If the semantic needs something Coil does not provide (a dependency edge it
   does not report, a redefinition it refuses, freeing one implementation's
-  native code), do not emulate it. Write it up in the `coil-bugs` pad using
-  that pad's format, and finish the station `blocked` saying what is missing.
+  native code), do not emulate it. Write it up in the `live-coil-factory-bugs`
+  pad, in the format its first cell gives, with a minimal reproduction, and
+  finish the station `blocked` saying what is missing.
 - An emulation of a missing compiler feature is a rejection, however well it
   works.
 
