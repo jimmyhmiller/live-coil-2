@@ -1,0 +1,5 @@
+error: in 'experiment.host-attachment.__coil_jit_entry_1': call to undefined function 'caller'
+  --> <jit entry>:1:46
+  |
+1 | (defn* __coil_jit_entry_1 [] (-> i64) (if (= (caller) 1) 0 1))
+  |                                              ^^^^^^^^

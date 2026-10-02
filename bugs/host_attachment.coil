@@ -1,0 +1,24 @@
+(module experiment.host-attachment)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.jit" :use *)
+(import "coil.repl")
+(defn __repl_vars [] (-> Code) (coil.repl/var-module))
+(defn f [] (-> i64) 1)
+(defn caller [] (-> i64) (f))
+(defn main [] (-> i64)
+  (let [(mut s) (jit-session-new (malloc-allocator))]
+    (println "host-before={}" (caller))
+    (println "lookup={}"
+      (jit-compile-with-entry! (mut s) "(module experiment.host-attachment)"
+        "(if (= (caller) 1) 0 1)"))
+    (println "lookup-diagnostic={}" (jit-diagnostic (mut s)))
+    (println "edit={}"
+      (jit-compile-with-entry! (mut s)
+        "(module experiment.host-attachment) (import \"coil.repl\") (defn f [] (-> i64) 2)"
+        "(coil.repl/publish)"))
+    (println "jit-check={}"
+      (jit-compile-with-entry! (mut s) "" "(if (= (f) 2) 0 1)"))
+    (println "host-after={}" (caller))
+    (jit-session-free! (mut s))
+    0))
+(export-c [main :as "main"])

@@ -73,9 +73,14 @@ and tests use.
 - An accepted definition replies with `value` a one-line description of what
   it did: defined, redefined, migrated, recompiled (names), paused (names).
 - A rejected edit replies with status `eval-error` and `done`, `ex` set to
-  its category (`does-not-compile`, `needs-migration`, `old-code-in-use`),
-  and `err` set to the reason. For `does-not-compile`, `err` is Coil's
-  diagnostic, unchanged (RULES.md §5).
+  its category (`does-not-compile`, `needs-migration`, `old-code-in-use`,
+  `not-implemented`), and `err` set to the reason. For `does-not-compile`,
+  `err` is Coil's diagnostic, unchanged (RULES.md §5).
+- `not-implemented` (decided by Jimmy, 2026-10-02) is for an edit the
+  semantic covers but live does not support yet (a type change, a struct
+  edit, a migration, before the work that builds it). `err` names the kind of
+  edit and says live does not support it yet. It is never used for an edit
+  the semantic rejects, and an edit that gets it changes nothing.
 - `describe`, `clone`, and `close` behave as in nREPL.
 
 ## A4. The oracle
