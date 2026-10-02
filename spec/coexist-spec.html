@@ -1,0 +1,760 @@
+<title>Coexist for Coil</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap">
+<style>
+:root {
+  --bg: #f4f6f8; --surface: #ffffff; --ink: #18202b; --muted: #586271; --rule: #d8dde4;
+  --accent: #2f5bd3; --accent-soft: #e6ecfb; --old: #a8680f; --old-soft: #f7ecdc; --free: #2b7f57; --free-soft: #e1f1e8; --bad: #b83b33; --bad-soft: #f8e3e1;
+  --code-bg: #eef1f5;
+  --sans: "IBM Plex Sans", "Helvetica Neue", Arial, sans-serif;
+  --cond: "IBM Plex Sans Condensed", "Arial Narrow", "Helvetica Neue", Arial, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #11151b; --surface: #181d25; --ink: #e4e8ee; --muted: #9aa3b0; --rule: #2a313b;
+    --accent: #87a3ff; --accent-soft: #1d2640; --old: #e2a653; --old-soft: #33281a; --free: #62c393; --free-soft: #17301f; --bad: #f08079; --bad-soft: #3a1d1b;
+    --code-bg: #1f252f;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #11151b; --surface: #181d25; --ink: #e4e8ee; --muted: #9aa3b0; --rule: #2a313b;
+  --accent: #87a3ff; --accent-soft: #1d2640; --old: #e2a653; --old-soft: #33281a; --free: #62c393; --free-soft: #17301f; --bad: #f08079; --bad-soft: #3a1d1b;
+  --code-bg: #1f252f;
+}
+* { box-sizing: border-box; }
+body { background: var(--bg); color: var(--ink); font-family: var(--sans); font-size: 16px; line-height: 1.6; padding-inline: 20px; padding-block: 0 72px; }
+.wrap { max-width: 880px; margin: 0 auto; }
+header { padding-block: 56px 28px; border-bottom: 1px solid var(--rule); margin-bottom: 28px; }
+.eyebrow { font-family: var(--mono); font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+h1 { font-family: var(--cond); font-weight: 600; font-size: clamp(36px, 6vw, 52px); line-height: 1.05; margin: 10px 0 14px; letter-spacing: -0.01em; text-wrap: balance; }
+h2 { font-family: var(--cond); font-weight: 600; font-size: 27px; line-height: 1.2; margin: 60px 0 12px; text-wrap: balance; scroll-margin-top: 16px; }
+h2 .n { font-family: var(--mono); font-size: 15px; font-weight: 500; color: var(--muted); margin-right: 10px; vertical-align: 3px; }
+h3 { font-family: var(--sans); font-weight: 600; font-size: 17px; margin: 30px 0 6px; scroll-margin-top: 16px; }
+h3 .n { font-family: var(--mono); font-size: 13px; font-weight: 500; color: var(--muted); margin-right: 8px; }
+p { margin: 0 0 14px; max-width: 72ch; }
+.lede { font-size: 19px; line-height: 1.55; max-width: 66ch; }
+.meta { color: var(--muted); font-size: 14px; margin-top: 14px; max-width: 72ch; }
+code, .mono { font-family: var(--mono); font-size: 0.88em; }
+code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+pre { font-family: var(--mono); font-size: 13px; line-height: 1.55; background: var(--code-bg); padding: 14px 16px; border-radius: 6px; overflow-x: auto; margin: 10px 0 18px; }
+pre code { background: none; padding: 0; font-size: inherit; }
+a { color: var(--accent); }
+ul, ol { padding-left: 22px; margin: 0 0 14px; max-width: 72ch; }
+li { margin-bottom: 6px; }
+li > ul, li > ol { margin-top: 6px; }
+.tbl { overflow-x: auto; margin: 12px 0 20px; }
+table { border-collapse: collapse; width: 100%; font-size: 14.5px; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+th { font-family: var(--mono); font-size: 12px; font-weight: 500; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); }
+td.num, th.num { text-align: right; }
+td code { white-space: nowrap; }
+.must { border-left: 3px solid var(--accent); background: var(--accent-soft); padding: 10px 14px; border-radius: 0 6px 6px 0; margin: 14px 0; font-size: 15px; max-width: 76ch; }
+.must b.k { font-family: var(--mono); font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--accent); margin-right: 6px; }
+.guide { border-left: 3px solid var(--free); background: var(--free-soft); padding: 10px 14px; border-radius: 0 6px 6px 0; margin: 14px 0; font-size: 15px; max-width: 76ch; }
+.guide b.k { font-family: var(--mono); font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--free); margin-right: 6px; }
+.note { border-left: 3px solid var(--old); background: var(--old-soft); padding: 10px 14px; border-radius: 0 6px 6px 0; margin: 14px 0; font-size: 15px; max-width: 76ch; }
+.note b.k { font-family: var(--mono); font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--old); margin-right: 6px; }
+.must p:last-child, .guide p:last-child, .note p:last-child { margin-bottom: 0; }
+.must ul:last-child, .guide ul:last-child, .note ul:last-child, .must ol:last-child, .guide ol:last-child, .note ol:last-child { margin-bottom: 0; }
+.toc { background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; padding: 14px 18px; margin: 0 0 8px; columns: 2 260px; column-gap: 28px; font-size: 14.5px; }
+.toc a { display: block; text-decoration: none; color: var(--ink); padding: 2px 0; break-inside: avoid; }
+.toc a:hover, .toc a:focus-visible { color: var(--accent); }
+.toc .n { font-family: var(--mono); font-size: 12px; color: var(--muted); display: inline-block; width: 2.2em; }
+dl.terms { display: grid; grid-template-columns: minmax(120px, 190px) 1fr; gap: 6px 18px; margin: 10px 0 18px; font-size: 15px; }
+dl.terms dt { font-family: var(--mono); font-size: 13.5px; font-weight: 500; padding-top: 2px; }
+dl.terms dd { margin: 0; color: var(--ink); }
+@media (max-width: 560px) { dl.terms { grid-template-columns: 1fr; gap: 2px; } dl.terms dd { margin-bottom: 10px; } }
+.strip-wrap { overflow-x: auto; margin: 14px 0 6px; }
+.strip { display: grid; grid-template-columns: repeat(4, 76px) 14px 74px 74px 74px 90px; min-width: 620px; font-family: var(--mono); font-size: 12px; }
+.cell { border: 1px solid var(--rule); border-right: none; padding: 8px 6px; background: var(--surface); line-height: 1.3; }
+.cell:last-child { border-right: 1px solid var(--rule); }
+.cell b { display: block; font-weight: 500; }
+.cell span { color: var(--muted); }
+.cell.hdr { background: var(--code-bg); }
+.cell.slack { background: repeating-linear-gradient(135deg, var(--surface) 0 6px, var(--code-bg) 6px 12px); }
+.ptr { border: none; background: none; display: flex; align-items: flex-end; justify-content: center; color: var(--accent); font-weight: 600; padding: 0; }
+.cap { font-size: 13px; color: var(--muted); margin: 4px 0 18px; }
+.pill { display: inline-block; font-family: var(--mono); font-size: 12px; padding: 1px 7px; border-radius: 999px; white-space: nowrap; }
+.pill.ok { background: var(--free-soft); color: var(--free); }
+.pill.old { background: var(--old-soft); color: var(--old); }
+.pill.bad { background: var(--bad-soft); color: var(--bad); }
+.pill.new { background: var(--accent-soft); color: var(--accent); }
+.foot { margin-top: 56px; padding-top: 18px; border-top: 1px solid var(--rule); color: var(--muted); font-size: 14px; }
+@media (max-width: 520px) { body { font-size: 15.5px; } .lede { font-size: 17px; } h2 { font-size: 24px; } }
+</style>
+
+<div class="wrap">
+<header>
+  <div class="eyebrow">live-typed · implementation specification · draft 1 · 2026-09-27</div>
+  <h1>Coexist for Coil</h1>
+  <p class="lede">What a Coil implementation of the coexist live-update semantic must do: the data layout, the edit transaction, how code reaches new versions, when an edit is rejected, when a thread waits, and how memory is reclaimed.</p>
+  <p class="meta">Written for someone implementing this in Coil. Its source of truth is the executable model on branch <code>claude-semantic</code> (<code>model/src/engine/decisions/claude.ts</code>, about 1,600 lines). The design rationale is in <code>model/docs/coexist.html</code>. Coexist is Claude's proposal, made at Jimmy's request. None of it is Jimmy's decision yet.</p>
+</header>
+
+<nav class="toc" aria-label="Contents">
+  <a href="#s1"><span class="n">1</span>Scope and how to read this</a>
+  <a href="#s2"><span class="n">2</span>Requirements and invariants</a>
+  <a href="#s3"><span class="n">3</span>Terms</a>
+  <a href="#s4"><span class="n">4</span>Components in Coil</a>
+  <a href="#s5"><span class="n">5</span>The edit transaction</a>
+  <a href="#s6"><span class="n">6</span>Type versions and slots</a>
+  <a href="#s7"><span class="n">7</span>Object representation</a>
+  <a href="#s8"><span class="n">8</span>Field access</a>
+  <a href="#s9"><span class="n">9</span>Where values come from</a>
+  <a href="#s10"><span class="n">10</span>Mirrors</a>
+  <a href="#s11"><span class="n">11</span>Waiting</a>
+  <a href="#s12"><span class="n">12</span>Sum types</a>
+  <a href="#s13"><span class="n">13</span>Building values</a>
+  <a href="#s14"><span class="n">14</span>Field pointers</a>
+  <a href="#s15"><span class="n">15</span>Globals</a>
+  <a href="#s16"><span class="n">16</span>Raw bytes, images, C</a>
+  <a href="#s17"><span class="n">17</span>Allocators and ownership</a>
+  <a href="#s18"><span class="n">18</span>Functions</a>
+  <a href="#s19"><span class="n">19</span>Rejections</a>
+  <a href="#s20"><span class="n">20</span>Safepoints and reclamation</a>
+  <a href="#s21"><span class="n">21</span>What Coil must add</a>
+  <a href="#s22"><span class="n">22</span>Parameters</a>
+  <a href="#s23"><span class="n">23</span>Known limitations</a>
+  <a href="#s24"><span class="n">24</span>Conformance</a>
+</nav>
+
+<!-- ============================================================ 1 -->
+<h2 id="s1"><span class="n">1</span>Scope and how to read this</h2>
+<p>Coexist lets a running Coil program take any edit to its functions, types, sum types, globals, constants and aliases, over months, without faulting, without inventing a value, and without memory growing with the number of edits. It is a runtime library, a compiler transform and an edit policy. It is not a garbage collector: Coil programs still allocate and free their own memory.</p>
+<p>Three kinds of statement appear below.</p>
+<div class="must"><b class="k">Required</b>Behaviour the implementation must have. Each one runs in the model and is checked by its scenario catalog, unless the box says otherwise.</div>
+<div class="guide"><b class="k">Guidance</b>A suggested way to build it in Coil. It has not been validated, and another design that meets the requirements is fine.</div>
+<div class="note"><b class="k">Model gap</b>A place where the model is looser than this spec, or where the spec adds something the model does not check. Treat these as the riskiest parts.</div>
+<p>Syntax shown for new Coil forms (field defaults, migrations) is a proposal. Only the meaning is specified.</p>
+
+<!-- ============================================================ 2 -->
+<h2 id="s2"><span class="n">2</span>Requirements and invariants</h2>
+<p>Jimmy set four rules:</p>
+<ol>
+  <li><b>No faults caused by updating.</b> An edit never causes a crash, a wrong read, or a read of freed memory.</li>
+  <li><b>As few rejections as possible.</b></li>
+  <li><b>Never invent a value.</b> "I would much, much rather migration than just shove random bytes." No zero-fill, no null, no stale value presented as current.</li>
+  <li><b>No unbounded memory growth.</b> What the runtime holds is a function of the current program and its live data, never of edit history.</li>
+</ol>
+<p>They become these invariants. Every section below exists to keep one of them.</p>
+<div class="tbl"><table>
+<thead><tr><th>Id</th><th>Invariant</th><th>Kept by</th></tr></thead>
+<tbody>
+<tr><td>I1</td><td>Objects never move. A pointer to an object stays valid until the program frees the object.</td><td><a href="#s7">§7</a></td></tr>
+<tr><td>I2</td><td>A field's slot never changes offset while the slot exists. A slot's space is reused only after nothing can reach the slot.</td><td><a href="#s6">§6</a>, <a href="#s14">§14</a>, <a href="#s20">§20</a></td></tr>
+<tr><td>I3</td><td>A read returns a value that code or a declared source put in that slot, or the thread waits. It never returns uninitialized, zeroed or stale bytes.</td><td><a href="#s8">§8</a>–<a href="#s11">§11</a></td></tr>
+<tr><td>I4</td><td>Every value that code can reach has a version the runtime still describes.</td><td><a href="#s20">§20</a></td></tr>
+<tr><td>I5</td><td>Every call site reaches code that has the signature it was compiled for.</td><td><a href="#s18">§18</a></td></tr>
+<tr><td>I6</td><td>An edit is all or nothing. A rejected edit leaves no trace in the program or the runtime.</td><td><a href="#s5">§5</a></td></tr>
+<tr><td>I7</td><td>After a safepoint, the runtime holds no code, var cell, type version, slot, metadata table, closure environment or function-type entry that nothing can reach.</td><td><a href="#s20">§20</a></td></tr>
+<tr><td>I8</td><td>Old code building values holds at most <code>CHAIN_LIMIT</code> (8) versions of that type open.</td><td><a href="#s19">§19</a></td></tr>
+</tbody></table></div>
+
+<!-- ============================================================ 3 -->
+<h2 id="s3"><span class="n">3</span>Terms</h2>
+<dl class="terms">
+  <dt>live type</dt><dd>A <code>defstruct</code> or <code>defsum</code> managed by coexist. Every struct and sum type is live unless it opts out (<a href="#s16">§16</a>).</dd>
+  <dt>version</dt><dd>One definition of a live type. Versions of a type are numbered upward from 1. Every edit that changes the type adds one.</dd>
+  <dt>current version</dt><dd>The version in the committed program.</dd>
+  <dt>object</dt><dd>One value of a live type in memory, with a header (<a href="#s7">§7</a>).</dd>
+  <dt>slot</dt><dd>The storage of one field of one type, at a fixed offset from the object pointer. Versions map field names to slots.</dd>
+  <dt>retired slot</dt><dd>A slot that the current version no longer has, kept while older code or pointers can use it.</dd>
+  <dt>mirror</dt><dd>A link between an older slot and a newer one that hold the same field, such as a retyped field. Writes to either side carry across (<a href="#s10">§10</a>).</dd>
+  <dt>holds a value</dt><dd>A per-object, per-slot flag. A read of a slot that does not hold a value waits.</dd>
+  <dt>source</dt><dd>Where a slot's value comes from when an object reaches a version that has the slot and the object does not hold a value there: a migration, a lossless conversion, or a default (<a href="#s9">§9</a>).</dd>
+  <dt>var cell</dt><dd>The 16-byte cell every function is called through: <code>[code address][function type id]</code>.</dd>
+  <dt>history</dt><dd>Per function name, the <code>(type, code)</code> entries that something can still reach.</dd>
+  <dt>kept code</dt><dd>A function affected by an edit whose unchanged source no longer compiles. It keeps running what it was compiled to.</dd>
+  <dt>builder</dt><dd>Code that constructs values of a type, such as a named construction or a variant construction.</dd>
+  <dt>image</dt><dd>The bytes of an object (header and inline fields) copied into an untyped buffer.</dd>
+  <dt>safepoint</dt><dd>A point where every thread is stopped at a known place and the runtime may migrate and reclaim.</dd>
+  <dt>wait</dt><dd>A thread stops at an operation it cannot complete without inventing a value, and retries it after each committed edit.</dd>
+</dl>
+
+<!-- ============================================================ 4 -->
+<h2 id="s4"><span class="n">4</span>Components in Coil</h2>
+<p>Coil already has most of the machinery. The JIT session (<code>coil.jit</code>) keeps a checked program across submissions. <code>jit-compile-with-entry!</code> commits a candidate only if its entry expression returns 0. <code>primitive/code-session-state</code> keeps policy data across submissions. <code>coil.repl</code> already publishes functions through stable <code>Var</code> cells. Checkers and transforms see the checked program. Coexist is four pieces built on these:</p>
+<div class="tbl"><table>
+<thead><tr><th>Piece</th><th>Kind</th><th>Does</th></tr></thead>
+<tbody>
+<tr><td><code>coil.live.rt</code></td><td>Runtime library, in Coil</td><td>Headers, slot tables, migration, mirrors, readability, field-pointer decoding, var cells, history, waiting, safepoints, reclamation. It allocates through <code>(dyn Allocator)</code>.</td></tr>
+<tr><td><code>coil.live.lower</code></td><td>Semantic transform</td><td>Rewrites user code: field access becomes a guard plus a slow path; by-value live fields become owned pointers; <code>&amp;field</code> becomes a tagged pointer; every dereference checks the tag; calls go through var cells; it adds safepoint polls and frame records. It reads slot offsets and versions from session state.</td></tr>
+<tr><td><code>coil.live.edit</code></td><td>Edit policy: the entry expression of <code>jit-compile-with-entry!</code>, plus a checker</td><td>Computes the change set, runs the checks in <a href="#s19">§19</a>, registers versions, installs code, and commits (returns 0) or rejects (nonzero with a diagnostic).</td></tr>
+<tr><td><code>coil.live.ffi</code></td><td>Reader provider and checker</td><td>Checks every <code>extern</code> against the linked library's C header. It also masks field-pointer tags off arguments passed to C and pins what C holds.</td></tr>
+</tbody></table></div>
+<p>Coil does not yet provide everything this needs. <a href="#s21">§21</a> lists the gaps.</p>
+
+<!-- ============================================================ 5 -->
+<h2 id="s5"><span class="n">5</span>The edit transaction</h2>
+<p>An edit is a set of top-level forms. A form can define or redefine a function, struct, sum type, trait, impl, global, constant, alias or extern, or delete one. Deleting any definition only unbinds its name. The edit is applied in these steps, in this order.</p>
+<ol>
+  <li><b>Candidate program.</b> Apply the submitted forms to a copy of the committed program. For each changed live type, the new definition gets the next version number.</li>
+  <li><b>Re-elaborate.</b> Resolve every declaration the edit did not resubmit (aliases, constants, signatures, field types) again against the candidate. An alias or constant change then reaches data and code. A field keeps its old type if its existing values cannot be converted to the new type losslessly (<a href="#s9">§9</a>).</li>
+  <li><b>Typecheck the candidate.</b> Materialize any generic instances it now needs.</li>
+  <li><b>Affected functions.</b> These are the existing functions the edit does not redefine whose compiled form would differ against the candidate. That means their fingerprint changes, or they no longer typecheck (<a href="#s18">§18.6</a>).</li>
+  <li><b>Resubmitted functions.</b> A function the edit submits with unchanged source counts as submitted. If it does not compile, that is an error in the edit.</li>
+  <li><b>Classify errors.</b> Errors in submitted code reject the edit as <i>does not compile</i>. Errors in existing code do not reject: those functions become kept code.</li>
+  <li><b>Data checks.</b> For every changed struct, sum type and global type: check that a source exists wherever a value needs one (<a href="#s19">§19.2</a>), and check the version limit (<a href="#s19">§19.3</a>).</li>
+  <li><b>Apply.</b> Register the new type versions (<a href="#s6">§6</a>). Install new function code into var cells. Unbind deleted names.</li>
+  <li><b>Recompile or keep.</b> Recompile each affected function that still compiles from its unchanged source, and install it. Repeat until nothing changes (<a href="#s18">§18.6</a>). Record the others as kept code.</li>
+  <li><b>Commit.</b> The candidate becomes the program. New globals get storage and run their initializers. New constants are evaluated.</li>
+  <li><b>Wake.</b> Every waiting thread retries its operation (<a href="#s11">§11</a>).</li>
+  <li><b>Safepoint.</b> Migrate and reclaim (<a href="#s20">§20</a>).</li>
+</ol>
+<div class="must"><b class="k">Required</b>Steps 1 to 7 must have no effect the program can observe. A rejection at step 6 or 7 leaves the runtime exactly as it was. That means no registered version, no installed code, no changed slot table.</div>
+<div class="note"><b class="k">Model gap</b>The model stops the whole scenario at a rejection, so it never runs the program after a rejected edit. It also registers a type's version in step 8, per change, before checking the next change. A later change's rejection would leave that version behind; the model's reclaimer discards versions not in the program. Do what this spec says instead: run every check for every change first, then apply.</div>
+<div class="guide"><b class="k">Guidance</b>Run steps 7 to 9 inside the entry expression of <code>jit-compile-with-entry!</code>. Coil does not roll back the runtime effects of that expression, so do all checks before any mutation, then mutate, then return 0. Keep the slot tables in two places. The session state is what the transform reads for offsets when compiling. The runtime tables are what compiled code and the runtime read. Update both in step 8, from the same computation.</div>
+
+<!-- ============================================================ 6 -->
+<h2 id="s6"><span class="n">6</span>Type versions and slots</h2>
+<h3 id="s6-1"><span class="n">6.1</span>Tables</h3>
+<p>For each live type the runtime keeps:</p>
+<pre><code>TypeInfo   { id: u64, kind: struct | sum, name,
+             slots:    SlotId -&gt; Slot,
+             spaces:   SpaceName -&gt; Space,          ; struct: one space ""; sum: "" (tag) + one per variant
+             versions: u32 -&gt; VersionInfo,          ; only versions still needed (§20)
+             mirrors:  [Mirror],
+             tags:     VariantName -&gt; u32, free_tags: [u32] }
+Slot       { id: u14, space, offset: u32, size: u32, type, key,    ; key = "field" or "Variant.field"
+             since: version, retired_at?: version, default? }
+Space      { extent: u32, holes: [(offset, size)] }                ; holes kept sorted and merged
+VersionInfo{ version, slots: key -&gt; SlotId,
+             defaults: SlotId -&gt; constant, init_defaults: {SlotId}, ; a global's initializer is its default
+             fill: SlotId -&gt; Conv,                                  ; how an object reaching this version fills a slot
+             supersedes: SlotId -&gt; SlotId,
+             variants?: [VariantName],
+             meta: address }                                       ; [type id][offset of each slot], read by compiled code
+Mirror     { id, a: SlotId (older), b: SlotId (newer), fwd: [Conv]?, bwd: [Conv]? }
+Conv       = migrate(field, to_version) | lossless(from, to) | exact(from, to)</code></pre>
+<p>Slot ids are global across all types and fit in 14 bits, so that a field pointer can carry one (<a href="#s14">§14</a>). The id of a freed slot is reused. A global table maps each live slot id to its type.</p>
+
+<h3 id="s6-2"><span class="n">6.2</span>Registering a version</h3>
+<p>When version <i>n</i> of a type is registered, with previous version <i>p</i> and the edit's migration <i>M</i> (possibly empty), each field <i>f</i> of <i>n</i> gets a slot by the first rule that applies:</p>
+<ol>
+  <li><b>Same slot.</b> <i>p</i> has a field with the same key and the same type, and either <i>M</i> has no clause for <i>f</i>, or <i>M</i>'s clause is a plain read of the same field (<code>:y (load (field old y))</code>).</li>
+  <li><b>Revived slot.</b> <i>p</i> has no field with that key. A retired slot with the same key, space and type still exists, and <i>M</i> has no clause for <i>f</i>. The field takes back that slot and whatever values objects hold in it.</li>
+  <li><b>New slot.</b> Otherwise, take the first hole in the space that fits at the slot's alignment. If none fits, append at the space's extent. Then find the new slot's source slot:
+    <ul>
+      <li>the old field with the same key (a retyped or migrated field); else</li>
+      <li>a renamed field, if <i>M</i>'s clause for <i>f</i> is a plain read of old field <i>g</i> that <i>n</i> no longer has (same variant, for sums); else</li>
+      <li>the revived retired slot, if there is one; else none.</li>
+    </ul>
+    Set <code>fill[slot]</code> to <code>migrate</code> if <i>M</i> has a clause for <i>f</i>. Otherwise set it to <code>lossless</code> if the source's type converts losslessly to <i>f</i>'s type. Otherwise set nothing.
+    <ul>
+      <li>If the source is a revived slot and <i>M</i> has a clause, record <code>supersedes[new] = revived</code>. The field has a new meaning, and the old slot stops holding a current value once an object is migrated.</li>
+      <li>Otherwise, if there is a source, compute <code>bwd</code>. It is <code>exact(new → old)</code> when the field is invertible and one type converts losslessly to the other. The field is invertible when <i>M</i> has no clause for it, or the clause is a plain read of the source field.</li>
+      <li>If <code>fwd</code> or <code>bwd</code> exists, add a mirror between the source slot and the new one. If neither exists, the two are unrelated fields and there is no mirror.</li>
+    </ul>
+  </li>
+</ol>
+<p>Then:</p>
+<ul>
+  <li>Record <i>f</i>'s declared default, if it has one, on the version and on the slot. A retired slot keeps its default, because old code may still read it.</li>
+  <li>Every slot of <i>p</i> that <i>n</i> does not use gets <code>retired_at = n</code>, unless it already has one.</li>
+  <li>For a sum type, the tag slot <code>#tag</code> (u32, offset 0, space <code>""</code>) is shared by every version. Each variant name keeps its tag number while any registered version has that variant. A tag goes back on the free list only when no version has the variant. Each variant's payload space starts at offset 8.</li>
+  <li>Write the version's metadata table: <code>[type id][offset of each slot of the version]</code>.</li>
+</ul>
+<p>Reordering fields changes nothing. Renaming without a migration is a removal plus an addition.</p>
+
+<h3 id="s6-3"><span class="n">6.3</span>Slot sizes</h3>
+<div class="tbl"><table>
+<thead><tr><th>Field type</th><th>Slot size</th><th>Alignment</th></tr></thead>
+<tbody>
+<tr><td>scalar</td><td>its size</td><td>its size (at most 8)</td></tr>
+<tr><td>live struct or sum, by value</td><td>8: an owned pointer to a nested object (<a href="#s17">§17</a>)</td><td>8</td></tr>
+<tr><td><code>(array T n)</code></td><td><code>n × slot size of T</code></td><td>min(8, size)</td></tr>
+<tr><td>trait object <code>(dyn Tr)</code></td><td>16</td><td>8</td></tr>
+<tr><td>pointer, fn pointer, closure, slice pointer</td><td>8 per word</td><td>8</td></tr>
+</tbody></table></div>
+
+<!-- ============================================================ 7 -->
+<h2 id="s7"><span class="n">7</span>Object representation</h2>
+<p>A pointer to an object is the plain address of its first field. A 32-byte header sits in front of it.</p>
+<div class="strip-wrap"><div class="strip" role="img" aria-label="Object layout: four header words at offsets -32, -24, -16 and -8, then the pointer, then field slots and slack">
+  <div class="cell hdr"><b>type id</b><span>−32</span></div>
+  <div class="cell hdr"><b>version</b><span>−24</span></div>
+  <div class="cell hdr"><b>capacity</b><span>−16</span></div>
+  <div class="cell hdr"><b>ext</b><span>−8</span></div>
+  <div class="cell ptr">↑</div>
+  <div class="cell"><b>slot</b><span>+0</span></div>
+  <div class="cell"><b>slot</b><span>+8</span></div>
+  <div class="cell"><b>…</b><span></span></div>
+  <div class="cell slack"><b>slack</b><span>16 B</span></div>
+</div></div>
+<p class="cap">The pointer (↑) is what code and C see. <code>capacity</code> is the number of inline bytes after the pointer. <code>ext</code> is the extension chain (0 if none).</p>
+<div class="must"><b class="k">Required</b>
+<ul>
+  <li>A new object at version <i>v</i> is <code>32 + round8(extent(v)) + 16</code> bytes. <code>extent(v)</code> is the largest <code>offset + size</code> over <i>v</i>'s slots, and at least 8. Its capacity is the total minus 32, rounded down to 8. The whole body starts zeroed. The zero bytes are not values; they only make the slot storage defined for the runtime's own bookkeeping.</li>
+  <li>A slot at <code>offset + size ≤ capacity</code> is inline. Any other slot lives in an <b>extension chunk</b>: <code>[next][start offset][size]</code> followed by <code>size</code> bytes that cover the offsets from <code>start</code> to <code>start + size</code>. A chunk is allocated the first time an object needs a slot beyond its chunks. It covers from that slot's offset to the type's current extent, plus 16 bytes of slack. It comes from the object's own allocator (an arena object's chunks come from the arena) and is appended to the chain. Chunks never move and are freed with the object.</li>
+  <li>Each object records, per slot, whether it <b>holds a value</b>. For an array slot that holds nothing yet, it records which bytes have been written (<a href="#s8">§8</a>). For each mirror, it records a <b>shadow</b>: both sides' bytes as of the last sync (<a href="#s10">§10</a>).</li>
+</ul></div>
+<div class="guide"><b class="k">Guidance</b>Almost every object holds every slot of its version, has no chunks and has no mirrors. Make that case free: <code>ext = 0</code> means "no chunks, and every slot of my version holds a value". Anything else points <code>ext</code> at a small record <code>{chunks, holds bitmap (indexed by slot id within the type), partial byte sets, shadows}</code>. Allocate the record from the object's allocator the first time the object leaves the common case, such as when a migration cannot fill a slot or a mirror is created on its type. Free it with the object.</div>
+
+<!-- ============================================================ 8 -->
+<h2 id="s8"><span class="n">8</span>Field access</h2>
+<p>Code is compiled against one version of each live type it uses, so it knows each field's slot id, offset and <code>since</code> version as constants.</p>
+<h3 id="s8-1"><span class="n">8.1</span>Fast path</h3>
+<pre><code>; place of field f (slot s, offset k, since v_s) of object o, compiled against version v_c
+if  hdr(o).version &gt;= v_s
+and slot_flags[s] == 0            ; not mirrored, not retired
+and hdr(o).ext == 0               ; every slot of o's version holds a value, no chunks
+and k + size(s) &lt;= hdr(o).capacity
+then o + k                        ; load or store directly
+else live/slot_place(o, s, mode)  ; slow path below</code></pre>
+<p><code>slot_flags</code> is a global byte array indexed by slot id (16 KiB). The runtime sets a slot's flag when the slot becomes part of a mirror or is retired, and clears it when the slot is freed. Code compiled before a mirror existed still takes the slow path once the flag is set.</p>
+<div class="note"><b class="k">Model gap</b>The model always runs the slow path and counts how often the guard would fail. This fast path is how a real compiler would keep plain field access cheap. It is not validated.</div>
+<h3 id="s8-2"><span class="n">8.2</span>Slow path: <code>slot_place(o, s, mode)</code></h3>
+<ol>
+  <li>If <code>o</code>'s version is below <code>since(s)</code>, migrate <code>o</code> to the current version (<a href="#s9">§9.3</a>). This can wait.</li>
+  <li>If <code>s</code> is part of a mirror, sync that mirror (<a href="#s10">§10.2</a>).</li>
+  <li>If <code>o</code> does not hold a value in <code>s</code>:
+    <ol type="a">
+      <li>If <code>s</code> is a mirror's older side and the newer side holds a value, push the newer value back (<a href="#s10">§10.1</a>).</li>
+      <li>If it still holds nothing and <code>s</code> has a declared default, store the default. The slot now holds a value.</li>
+    </ol>
+  </li>
+  <li>Find the address: inline, or in a chunk. Allocate the chunk if needed.</li>
+  <li><b>Read:</b> if <code>o</code> still does not hold a value in <code>s</code>, wait (<a href="#s11">§11</a>). Otherwise load.</li>
+  <li><b>Write:</b> store, then run <i>after-write</i>:
+    <ul>
+      <li>For a write of one element of an array slot that holds nothing, add those bytes to the slot's written set. The slot holds a value once every byte is written.</li>
+      <li>Otherwise mark <code>s</code> as holding a value.</li>
+      <li>For every mirror with <code>s</code> on one side, push across to the other side (<a href="#s10">§10.1</a>).</li>
+    </ul>
+  </li>
+</ol>
+<p>Reaching into a by-value live field (<code>o.pos.x</code>) needs the field to hold a value. If it does not, the thread waits. Reading one element of an array field that holds nothing waits unless every byte of that element was written.</p>
+<div class="must"><b class="k">Required</b>What counts as holding a value:
+<ul>
+  <li><b>Set:</b>
+    <ul>
+      <li>a construction writes the slot. Coil's named construction writes every field of the builder's version, and <code>(primitive/zeroed T)</code> is an explicit program value, so it writes every slot too;</li>
+      <li>a store through a field place writes it;</li>
+      <li>a migration, lossless conversion or default fills it;</li>
+      <li>a mirror push carries a value into it;</li>
+      <li>an image is adopted: every slot of the image's version (<a href="#s16">§16</a>).</li>
+    </ul>
+  </li>
+  <li><b>Cleared:</b> a mirror push that cannot carry the value exactly; both sides of a mirror written behind the runtime's back; the slot is superseded; the slot is freed.</li>
+</ul>
+The language never zero-fills a slot to make it hold a value.</div>
+
+<!-- ============================================================ 9 -->
+<h2 id="s9"><span class="n">9</span>Where values come from</h2>
+<h3 id="s9-1"><span class="n">9.1</span>Sources, in order</h3>
+<p>When an object reaches a version with a slot it does not hold, the value comes from the first of these that exists, and from nothing else:</p>
+<ol>
+  <li><b>The edit's migration</b> for that field (or, for a sum type, the migration arm for the value's variant).</li>
+  <li><b>A lossless conversion</b> of the source slot, if the source slot holds a value.</li>
+  <li><b>The declared default</b>:
+    <ul>
+      <li>the field's own default;</li>
+      <li>for a global, its initializer, evaluated at that moment;</li>
+      <li>for a field whose type is a struct in which every field has a default (recursively), that struct built from those defaults. A struct that contains itself has no default.</li>
+    </ul>
+  </li>
+</ol>
+<p>If none exists, the object stays at its version (<a href="#s9">§9.3</a>). The edit that created this situation should already have been rejected (<a href="#s19">§19.2</a>). What remains are objects that could not have been counted, such as a value that code the edit did not know about builds later. Those wait.</p>
+
+<h3 id="s9-2"><span class="n">9.2</span>Lossless conversions</h3>
+<p>A conversion is lossless when every value of the source type is exactly one value of the target type:</p>
+<ul>
+  <li>the same type;</li>
+  <li>integer widening, where every value is representable. In the model these are u8 → i32, u32, i64; i32 → i64; u32 → i64. For Coil, generalize: iN → iM and uN → uM for M &gt; N, and uN → iM for M &gt; N;</li>
+  <li>integer → float, where the float's mantissa holds every value. The model has u8 → f32, f64 and i32, u32 → f64. Generalized: N ≤ 24 → f32, N ≤ 53 → f64;</li>
+  <li>f32 → f64;</li>
+  <li>arrays of the same length whose elements convert losslessly;</li>
+  <li>a scalar into a struct whose only field has exactly that type, and back out.</li>
+</ul>
+<p>The <b>exact inverse</b> of a lossless conversion carries a value back only if it round-trips. An integer must be inside the target's range. An f64 must equal its f32 rounding.</p>
+<div class="note"><b class="k">Model gap</b>The model's scalar set is u8, i32, u32, i64, f32, f64 and bool. The generalized rows above follow the same rule, but the model does not test them.</div>
+
+<h3 id="s9-3"><span class="n">9.3</span>Migrating an object: <code>migrate_to(o, target)</code></h3>
+<pre><code>ver = o.version
+if some version strictly between ver and target was reclaimed: wait      ; the path is gone
+for each registered version v in (ver, target], ascending:
+  before = versions[o.version]
+  if sum type:
+    arm = migration arm of v for o's variant
+    if arm exists: build the value from the old view by running arm,
+                   overwrite o in place with it (§17), continue
+    if o's variant is not in v: wait
+  todo = slots v needs for this value (struct: all; sum: tag + this variant's payload)
+         that are not in `before` and that o does not hold
+  for each slot in todo, decide how it is filled:
+    fill[slot] is migrate            -&gt; run the migration
+    fill[slot] is lossless and the source slot holds a value -&gt; convert
+    else declared default / initializer / struct default
+    else: wait, and change nothing in o
+  apply every fill; mark each slot as holding a value; clear any superseded slot;
+  snapshot each mirror touched
+  o.version = v</code></pre>
+<div class="must"><b class="k">Required</b>Each version step is all or nothing. A migration clause reads the object through the version just before the step. That version must still be registered, and <a href="#s20">§20</a> guarantees it is while any object is below it. Objects are migrated by field access, by the sweeper at every safepoint, and whenever code compiled for the current version inspects a sum value.</div>
+<div class="guide"><b class="k">Guidance</b>Proposed syntax. Field defaults: <code>(defstruct Player [(x f32) (hp i32 :default 100)])</code>. A construction may leave out a field that has a default. Struct migrations: <code>(migrate Player [old] :y (primitive/cast i32 (load (field old y))))</code>, where <code>old</code> has the previous version's type. Sum migrations: <code>(migrate Shape (Rect [w h] (Circle :r w)))</code>. The edit policy compiles each clause as a function <code>(prev-version view) → field value</code> and keeps it while the previous version is registered.</div>
+
+<!-- ============================================================ 10 -->
+<h2 id="s10"><span class="n">10</span>Mirrors</h2>
+<p>A mirror joins two slots that hold the same field as different versions see it, so old code and new code can both use one object.</p>
+<h3 id="s10-1"><span class="n">10.1</span>Pushing across</h3>
+<p>After a write to one side, or when a read finds one side empty and the other holding a value, the runtime pushes across. Old to new runs <code>fwd</code>. New to old runs <code>bwd</code>.</p>
+<ul>
+  <li>If the chain exists and every step gives an exact result for this value, write the result and mark the other side as holding a value.</li>
+  <li>Otherwise, mark the other side as holding <i>no</i> value. Code that reads it waits; it never sees a rounded or stale number.</li>
+  <li>Then record the shadow: both sides' bytes.</li>
+</ul>
+<p>A migration clause that is anything other than a plain read of the same field has no inverse. The old side of such a field becomes empty on the first write from new code.</p>
+<h3 id="s10-2"><span class="n">10.2</span>Syncing after raw writes</h3>
+<p>C code, or code writing through a plain pointer, can change a slot without the runtime knowing. Before a mirrored slot is used, compare both sides with the shadow:</p>
+<ul>
+  <li>Neither changed: nothing to do.</li>
+  <li>One side changed: push it across.</li>
+  <li>Both changed: neither is the current value. Mark both as holding nothing, and record a new shadow.</li>
+</ul>
+<h3 id="s10-3"><span class="n">10.3</span>Composing mirrors</h3>
+<p>When a slot in the middle of a chain of mirrors is freed (<a href="#s20">§20</a>), each incoming mirror is joined with each outgoing one. Only scalar <code>lossless</code> and <code>exact</code> steps compose. A chain containing a migration does not compose, because the migration reads a version that will be gone. A composed chain is the endpoint types plus at most one <code>exact</code> step per scalar kind, so its size is bounded no matter how many versions it spans.</p>
+<p>No re-entry: while the runtime is syncing or migrating an object, field access to that same object from inside the runtime does not trigger another sync.</p>
+
+<!-- ============================================================ 11 -->
+<h2 id="s11"><span class="n">11</span>Waiting</h2>
+<p>Where old code meets a value it cannot represent, it waits instead of inventing one. A thread waits when:</p>
+<ul>
+  <li>it reads a slot the object does not hold, such as a field removed before the object existed, or a retired field whose current value does not fit its old type;</li>
+  <li>it dereferences a field pointer into a slot that no longer exists (<a href="#s14">§14</a>);</li>
+  <li>an object it touches cannot migrate (<a href="#s9">§9.3</a>);</li>
+  <li>it matches a sum value whose variant it does not know and has no wildcard arm (<a href="#s12">§12</a>).</li>
+</ul>
+<div class="must"><b class="k">Required</b>
+<ul>
+  <li>A waiting operation has done nothing observable. Every slow path either completes or leaves memory as it found it. Migration checks every fill before it writes anything, and a read has no effect until it returns.</li>
+  <li>The waiting thread is parked at a safepoint. Its frames are roots.</li>
+  <li>After every committed edit, every waiting thread retries its operation from the start of that operation. For an assignment, that means the whole assignment. It may now succeed, for example because the edit gave a migration or replaced the code that was reading.</li>
+  <li>Other threads keep running. If every thread is waiting, the program idles until the next edit.</li>
+</ul></div>
+<p>A wait can be permanent: a frame that never returns, reading a field that nothing can give it. That is the price of not inventing a value (<a href="#s23">§23</a>).</p>
+<div class="guide"><b class="k">Guidance</b>Raise waiting as a runtime report the developer sees at the REPL. Name the thread, the function, the type and field, and why. For example: <i>"damage (kept code) waits: Player.y has no value as f32 (retyped to f64; 1e40 does not fit)"</i>. The fix is always an edit.</div>
+
+<!-- ============================================================ 12 -->
+<h2 id="s12"><span class="n">12</span>Sum types</h2>
+<ul>
+  <li>A sum value is an object whose first slot is the tag (u32 at offset 0). Payload fields are slots, one set per variant, under the same rules as struct fields.</li>
+  <li>A variant keeps its tag while any registered version has it, so reordering variants changes nothing.</li>
+  <li>A version's migration arm for variant <i>V</i> rebuilds every value of <i>V</i> when it reaches that version, whether the version removed <i>V</i> or kept it. It is written as a construction of any variant of the new version.</li>
+  <li>Adding a payload field follows <a href="#s9">§9</a>; the check in <a href="#s19">§19.2</a> counts only values of that variant.</li>
+  <li>Removing a variant needs an arm, but only if some value of that variant exists, or can be built (<a href="#s19">§19.2</a>).</li>
+</ul>
+<h3 id="s12-1"><span class="n">12.1</span><code>match</code></h3>
+<ol>
+  <li>If the code is compiled against the current version, first migrate the value to it. A removed variant is rebuilt by its arm, or the thread waits.</li>
+  <li>If the value's variant is one the code knows, take that arm.</li>
+  <li>If not, take the wildcard arm <code>(_ …)</code> if there is one. Otherwise wait.</li>
+</ol>
+<p>Reading a payload field of the wrong variant is a compiler bug, not a user-visible case: match has already selected the variant.</p>
+
+<!-- ============================================================ 13 -->
+<h2 id="s13"><span class="n">13</span>Building values</h2>
+<p>A construction builds the value at the version the building code was compiled against. The migrations fill in whatever that code does not know, the same as for any older value. Two exceptions make it build at the current version instead:</p>
+<ul>
+  <li><b>Compatible view.</b> Every field the code writes is the same slot in the current version. Every current field the code does not know has a default. For a sum, every variant the code knows still exists. And no version between them has a migration for a field the code does not know, because that field must get its migration, not its default.</li>
+  <li><b>Broken path.</b> A version between the code's and the current one was reclaimed. The code's writes reach the current slots through mirrors.</li>
+</ul>
+<p>The code's version must still be registered. Reachable code keeps its versions alive (<a href="#s20">§20</a>).</p>
+<p>New objects get their slots' defaults. A slot with no default holds nothing until the construction writes it, and Coil's construction writes every field of the builder's version.</p>
+<p><b>Builders keep versions open.</b> A value built at version <i>b</i> will migrate through every version after <i>b</i>. So while reachable code builds a type at <i>b</i> without a compatible view, versions <i>b</i> through current stay registered. This is what the 8-version limit bounds (<a href="#s19">§19.3</a>).</p>
+
+<!-- ============================================================ 14 -->
+<h2 id="s14"><span class="n">14</span>Field pointers</h2>
+<p>A pointer to an object is a plain address. A pointer <i>into</i> one is tagged. That means a pointer to a field, to an element of an array field, or to a by-value value held in a field:</p>
+<pre><code> 63  62  61 ............ 48  47 .................................. 0
+[ 0 | 1 |   slot id (14)   |              address (48)              ]</code></pre>
+<div class="must"><b class="k">Required</b>
+<ul>
+  <li><b>Every dereference</b> of any pointer checks bit 62. If it is clear, the pointer is a plain address. If it is set:
+    <ul>
+      <li>decode the slot id and address;</li>
+      <li>if no live type has that slot, wait;</li>
+      <li>otherwise find the object whose slot covers the address, inline (the object starts <code>offset + k</code> bytes before the address) or in one of its chunks. If there is none, wait;</li>
+      <li>otherwise run <code>slot_place</code> (<a href="#s8">§8.2</a>) and use the address with the tag masked off.</li>
+    </ul>
+  </li>
+  <li>A pointer to a by-value value held in a field is valid while the field still holds that value. When the field's slot dies, the nested value is released and the pointer waits.</li>
+  <li>Pointer comparison and arithmetic work on the address bits. Arithmetic keeps the tag, and the result must stay inside the same slot.</li>
+  <li>A tagged pointer in typed memory keeps its slot alive. Typed memory is object slots, globals, frames, and closure environments. Tagged words found by the conservative scan of byte buffers also keep their slot (<a href="#s20">§20</a>).</li>
+  <li>Passing a pointer to C (an <code>extern</code> argument) masks the tag and <b>pins</b> the slot: it cannot be freed while C may hold the address (<a href="#s16">§16</a>).</li>
+</ul></div>
+<p>The address space leaves 16 spare bits on arm64 (without top-byte-ignore features in use) and on x86-64, so no hardware support is needed. The check is a test and a branch.</p>
+
+<!-- ============================================================ 15 -->
+<h2 id="s15"><span class="n">15</span>Globals</h2>
+<ul>
+  <li>Every global has an initializer, as <code>(def NAME T VALUE)</code> already requires in Coil. No global is uninitialized or zero-filled.</li>
+  <li>A global is stored as a one-field object of a synthesized type <code>global NAME#gen { value: T }</code>. The initializer is the field's default. It runs once, when the global is created.</li>
+  <li>Changing only the initializer keeps the current value.</li>
+  <li>Changing the type adds a version of the synthesized type. The value comes from the migration, then a lossless conversion, then the new initializer.</li>
+  <li>Deleting a global unbinds its name. Defining it again later creates a new generation (<code>#gen</code>) with fresh storage.</li>
+  <li>A global's object is released once its generation is deleted and no code or pointer uses it.</li>
+</ul>
+<div class="note"><b class="k">Model gap</b><code>(primitive/alloc-static T)</code> with no initial value zero-fills its cell today. Under coexist that cell is only valid if the program treats zero as its own value. Either require an initial value for live types, or treat the call as <code>(zeroed T)</code>, which is an explicit program value. Jimmy may change Coil here; this spec follows <code>def</code>. Coil's JIT already maps each generation's <code>alloc-static</code> declarations onto their prior addresses, which is the storage part of this section.</div>
+
+<!-- ============================================================ 16 -->
+<h2 id="s16"><span class="n">16</span>Raw bytes, images, C</h2>
+<ul>
+  <li><code>(primitive/sizeof T)</code> for a live type is the image size of its current version: <code>32 + extent</code>.</li>
+  <li><b>Copying a live value's bytes</b> copies its image at the current version: header and fields. It first migrates the value if it can. If the object has chunks, the image is assembled into a runtime buffer.</li>
+  <li><b>Viewing bytes as a live type</b> (a cast of a byte pointer to <code>(ptr T)</code>) adopts an image:
+    <ul>
+      <li>If the first two words name <code>T</code> and a registered version, the bytes become an object of that version that holds every slot of it. It is then migrated like any other object.</li>
+      <li>Otherwise the bytes are given a header at the code's version. The buffer must have room for the header and the fields, or it is the program's error, as in C.</li>
+    </ul>
+  </li>
+  <li>Images count as values. An image of an older version in a byte buffer, or in bytes C has declared it holds, can make an edit need a migration (<a href="#s19">§19.2</a>), and it keeps its version registered.</li>
+  <li>Untyped bytes carry no type. Reinterpreting a 4-byte f32 buffer as f64 after an alias change is the program's own raw-memory misuse. Coexist cannot prevent it.</li>
+</ul>
+<h3 id="s16-1"><span class="n">16.1</span>C interop</h3>
+<ul>
+  <li>C sees a plain pointer to the first field, so a live struct passed by pointer has the fields where C expects them, as long as the offsets match the C declaration.</li>
+  <li><b>Frozen C-layout types</b>: a struct marked <code>:c-layout</code> is not live. It has no header, no slots and no versions. Changing it is an ordinary redefinition, and existing values are not converted. Changing it while values exist is rejected as <i>needs migration</i> unless a migration is given, which rebuilds each value. Arrays that C reads must be of frozen types, because an array of live structs holds owned pointers (<a href="#s17">§17</a>).</li>
+  <li><b>Pins.</b> An address passed to C is pinned for the duration of the call. C code that keeps an address must say so with <code>live/hold</code> and later <code>live/release</code>. A held address pins the slot, keeps the object's version registered, and roots any code address passed with it.</li>
+  <li><b>Code for C.</b> Taking a raw code address of a function (a C callback) roots that code until C releases it. Since the address is raw, C keeps calling that code even after the function is redefined. To follow redefinitions, pass a trampoline that calls through the var cell.</li>
+  <li><b>Extern checks.</b> Every <code>extern</code> must match the linked library's header. <code>coil.live.ffi</code> reads C headers through a reader provider. A mismatch rejects the edit as <i>does not compile</i>.</li>
+</ul>
+<div class="note"><b class="k">Model gap</b>The model adds every address ever passed to foreign code to a pinned set that never shrinks. That grows without bound in a long-running program, which violates rule 4. This spec replaces it with call-scoped pins plus explicit hold and release. The model does not test that replacement.</div>
+
+<!-- ============================================================ 17 -->
+<h2 id="s17"><span class="n">17</span>Allocators and ownership</h2>
+<ul>
+  <li><b>By-value live values held in a slot or array element</b> are separate nested objects, owned by their container, and the slot holds a pointer to them. This is what lets a nested struct gain fields without its container moving. A nested object is freed with its container, or when its slot dies.</li>
+  <li><b>Copying</b> a live value by value (assignment, argument passing, return) copies deeply, in place. It copies the source's version, every slot the source holds including retired slots old code still reads, the hold flags, the partial written sets and the shadows. When the destination overlaps the source, as when a returned value lands where the callee's frame was, the source is moved aside first.</li>
+  <li><b>Stack values</b> are objects in the thread's stack, with a header. They die when the frame is gone. The reclaimer treats objects above a thread's stack pointer as dead, and releases their chunks and nested objects.</li>
+  <li><b>Heap</b>: <code>alloc/heap</code> through <code>(dyn Allocator)</code>.</li>
+  <li><b>Arenas</b>: objects and their chunks come from the arena, and blocks never move. <code>free_all</code> releases every object of the arena. Using one afterwards is the program's own error.</li>
+  <li><b>Pools</b> (per-type): slots are sized for the version when the pool was created. An object of a later version keeps what does not fit in extension chunks.</li>
+  <li><b>Freeing</b> an object releases its chunks, its <code>ext</code> record and its nested objects.</li>
+</ul>
+<div class="guide"><b class="k">Guidance</b>A per-type allocator (a <code>(dyn Allocator)</code> per live type) lets the sweeper and the edit check enumerate every value of a type without a global object table. The model keeps a table of every object, keyed by address, which a real runtime should not need. Stack objects can be found through frame records instead (<a href="#s21">§21</a>).</div>
+
+<!-- ============================================================ 18 -->
+<h2 id="s18"><span class="n">18</span>Functions</h2>
+<h3 id="s18-1"><span class="n">18.1</span>Var cells</h3>
+<p>Every runtime function is called through a 16-byte var cell <code>[code address][function type id]</code>. Defining a function with any signature writes the new code and type into its cell. It then appends <code>(type, code)</code> to the function's history. Function types are interned; the type id indexes a table of signatures.</p>
+<h3 id="s18-2"><span class="n">18.2</span>Calls</h3>
+<pre><code>; call site compiled for signature S, to function N
+cell = &amp;var_N
+if cell.type_id == id(S): call cell.code             ; the usual case
+else: call live/latest(N, S)                         ; newest history entry of N with type S</code></pre>
+<p>A call site compiled for an older signature therefore reaches the newest code the function had with that signature. For a site whose first parameter is the receiver (<code>Self</code>), the receiver's type is ignored when matching. If history has no entry of type <code>S</code>, the reclaimer has a bug. That must be an internal error, never a silent fallback.</p>
+<div class="must"><b class="k">Required</b>A function type id stays reserved while any var cell <i>or any reachable code</i> refers to it. A call site that compares the cell's type id against a constant must never see that id reused for another signature.</div>
+<div class="note"><b class="k">Model gap</b>The model compares signatures structurally at each call. It frees a type id when no cell uses it, which would be unsafe for compiled sites that compare ids. The requirement above closes that gap.</div>
+<h3 id="s18-3"><span class="n">18.3</span>Function values, trait objects, closures, generics</h3>
+<ul>
+  <li><b>A function value is the var cell's address.</b> Calling it follows <a href="#s18-2">§18.2</a>, with the value's static type as <code>S</code>. Stored function values therefore see redefinitions.</li>
+  <li><b>Trait objects</b> <code>(dyn Tr)</code> are <code>(data pointer, type index)</code>. A method call finds the var <code>Type.method</code> and calls it as in <a href="#s18-2">§18.2</a>. Calling a method some impl lacks does not compile.</li>
+  <li><b>Closures</b> (<code>coil.closure</code>): an environment <code>[code][captures…]</code>. A closure keeps the body it was made with. Redefining the function it was written in does not change existing closures. <code>NAME-set-code!</code> stays the explicit way to change one.</li>
+  <li><b>Generics</b>: each instance has its own var (<code>name&lt;args&gt;</code>). Redefining a generic reinstalls every existing instance. A kept generic template can still be instantiated, against the program it was compiled with.</li>
+  <li><b>Deleting</b> a function unbinds its name. Code already compiled against it keeps calling it until that code is unreachable.</li>
+</ul>
+<h3 id="s18-4"><span class="n">18.4</span>Raw code addresses</h3>
+<p>See <a href="#s16-1">§16.1</a>. <code>fnptr-of</code> in Coil code yields the var cell (a function value). Only a value crossing to C becomes a raw code address.</p>
+<h3 id="s18-5"><span class="n">18.5</span>Frames already running</h3>
+<p>A frame keeps running the code it entered with until it returns. Its next call goes through the var, so it picks up new code at the next call. A loop that never returns and never calls the redefined function keeps its old code forever. That frame is also a builder at its old versions (<a href="#s19">§19.3</a>).</p>
+<h3 id="s18-6"><span class="n">18.6</span>Recompile or keep</h3>
+<p>The <b>fingerprint</b> of a function is everything the compiler resolved when compiling it:</p>
+<ul>
+  <li>its declared signature, resolved again against the current program;</li>
+  <li>each callee and the signature it was called at;</li>
+  <li>each live type and version used;</li>
+  <li>each constant value inlined, and each alias expanded;</li>
+  <li>the drop glue of its parameters.</li>
+</ul>
+<p>An edit <b>affects</b> an existing function when its fingerprint against the candidate differs from its fingerprint when last compiled, or when it no longer typechecks.</p>
+<div class="must"><b class="k">Required</b>
+<ul>
+  <li>An affected function whose unchanged source compiles is <b>recompiled</b> against the candidate, under a fresh implementation identity. It is installed into its var in step 9 of <a href="#s5">§5</a>.</li>
+  <li>This repeats to a fixpoint:
+    <ul>
+      <li>generic templates are recompiled first;</li>
+      <li>a function recompiled earlier in the same edit whose fingerprint changed again is recompiled again;</li>
+      <li>functions affected by what was just recompiled are added.</li>
+    </ul>
+    If it does not settle within 50 rounds, that is an internal error.</li>
+  <li>An affected function whose source no longer compiles is <b>kept</b>. Its var keeps its old code, which stays compiled against its old versions. This is not a rejection. The edit reports each kept function and the reason.</li>
+</ul></div>
+
+<!-- ============================================================ 19 -->
+<h2 id="s19"><span class="n">19</span>Rejections</h2>
+<p>An edit is rejected for exactly three reasons. Each has its own category, so a tool can tell them apart.</p>
+<h3 id="s19-1"><span class="n">19.1</span><span class="pill bad">does not compile</span></h3>
+<ul>
+  <li>Submitted code, including unchanged functions resubmitted in the edit, has a type error.</li>
+  <li>An <code>extern</code> disagrees with the library's header.</li>
+  <li>The edit uses a name the same edit deletes, or deletes something twice.</li>
+  <li>Submitted code calls a method an impl lacks.</li>
+</ul>
+<h3 id="s19-2"><span class="n">19.2</span><span class="pill old">needs migration</span></h3>
+<p>For each changed live type, compute:</p>
+<ul>
+  <li><b>missing</b>: the fields of the new version with no source. A field has a source if it has an old field with the same key and type, a migration clause, a lossless conversion from the old same-key field, a default, an initializer, or a struct default.</li>
+  <li><b>removed</b>, for sum types only: the variants the new version drops with no migration arm.</li>
+</ul>
+<p>If either is non-empty, reject the edit if <b>any value needs one</b>. These values count:</p>
+<ol>
+  <li><b>Live objects of the type.</b> For a sum type, only values of a variant that is removed or has a missing field. An object is exempt from a missing field if a revived retired slot for that field already holds a value in it. Only live objects count: stack objects below their thread's stack pointer, not dead temporaries.</li>
+  <li><b>Images</b> of an older version in the program's byte buffers or in bytes C holds. For a sum type, the variant is the tag word after the header.</li>
+  <li><b>Values that old code can build.</b> This covers kept code and every function with a running frame. If such code constructs the type (or the affected variant), the edit is rejected, because the values it will build later need the source too.</li>
+</ol>
+<p>The rejection message names the fields and variants, and says which values need them: a count of existing values, a count of images, and the names of the functions that build them.</p>
+<p>An edit that adds a field with no default to a type with no values is accepted.</p>
+<h3 id="s19-3"><span class="n">19.3</span><span class="pill new">old code in use</span></h3>
+<p>Builders of a type are:</p>
+<ul>
+  <li>kept code and running frames that construct it;</li>
+  <li>the oldest version at which reachable code constructed it, recorded at the last safepoint. This catches code reachable only through a stale call site, a function value or a closure.</li>
+</ul>
+<p>A builder compiled against version <i>b</i> that does not have a compatible view of the new version <i>n</i> holds versions <i>b+1 … n</i> open. If that span is more than <code>CHAIN_LIMIT</code> (8), reject. The message names the code, for example <i>"struct Player: loop_forever still runs code that builds Player as of v3, 9 versions ago; redefine it (or let it finish) before changing Player again"</i>. This is the same idea as Erlang allowing two versions of a module, with a larger window.</p>
+<div class="note"><b class="k">Model gap</b>No scenario in the catalog hits this rejection (0 of 2,237). It is covered by the churn test and by construction. Test it directly.</div>
+
+<!-- ============================================================ 20 -->
+<h2 id="s20"><span class="n">20</span>Safepoints and reclamation</h2>
+<h3 id="s20-1"><span class="n">20.1</span>Safepoints</h3>
+<p>Every thread polls at function entry and at loop back edges. It also parks at a safepoint whenever it waits (<a href="#s11">§11</a>). The runtime stops the world after every committed edit, and periodically, then runs the steps below with every thread parked.</p>
+<div class="note"><b class="k">Model gap</b>The model runs a safepoint only after each edit and each probe. Polls at calls and back edges are standard, but untested here.</div>
+<h3 id="s20-2"><span class="n">20.2</span>Roots</h3>
+<ul>
+  <li>Every live frame: its code, and its typed locals and temporaries, including temporaries of a statement still running.</li>
+  <li>Every live object's slots for its version, scanned precisely by slot type.</li>
+  <li>Globals, which are objects.</li>
+  <li>What C holds: pinned and held addresses, raw code addresses, held byte buffers.</li>
+  <li>Byte buffers, scanned conservatively. Any aligned word that equals a var cell address, equals a closure environment address, or has bit 62 set, counts as a reference.</li>
+</ul>
+<h3 id="s20-3"><span class="n">20.3</span>Steps, in order</h3>
+<ol>
+  <li><b>Drop dead values.</b> Stack objects whose frame is gone or above their thread's stack pointer, images in freed buffers, and nested objects whose holder is dead.</li>
+  <li><b>Scan values</b> (<a href="#s20-2">§20.2</a>). Collect: function values, each with its static type, or no type if found in bytes; trait-object types; closure environments reachable, following their captures; tagged field pointers (their slot ids); plain pointers.</li>
+  <li><b>Free closure environments</b> no scanned value names.</li>
+  <li><b>Mark reachable code.</b>
+    <ul>
+      <li>Roots: the code in every bound var cell, every frame's code, every closure body with a live environment, and code C holds.</li>
+      <li>From each marked function, follow its uses. For a direct call or function reference to <code>N</code> at signature <code>S</code>, mark the latest history entry of <code>N</code> with type <code>S</code>. For a call through a function value of type <code>S</code>, mark the latest entry of type <code>S</code> of every name. For a trait call of method <code>m</code>, mark every <code>*.m</code> at that signature.</li>
+      <li>Also mark: for every type that has live objects, the latest entry of each of its methods, since new code may call them; for each function value found, the latest entry of its static type, or its whole history if its type is unknown; for each trait-object type found, the current code of all its methods.</li>
+      <li>While marking, record every <code>(type, version)</code> the marked code uses. For each type, also record the oldest version marked code constructs it at, skipping builders with a compatible view. That record becomes the builder record for <a href="#s19-3">§19.3</a>.</li>
+    </ul>
+  </li>
+  <li><b>Sweep.</b> Migrate every object to its type's current version. An object that cannot migrate stays where it is, and keeps its version alive.</li>
+  <li><b>Release code.</b> Drop every history entry not marked, and free its code. Free a var cell when its name is unbound, nothing names it, and it has no history left. Free closure bodies no environment uses. Free function-type ids no cell and no reachable code uses.</li>
+  <li><b>Release type versions.</b> Keep version <i>v</i> only if it is in the program's history (not from a rejected edit), and at least one of these holds:
+    <ul>
+      <li>it is current;</li>
+      <li>an object is at <i>v</i>;</li>
+      <li>marked code was compiled against <i>v</i>;</li>
+      <li>an image at <i>v</i> is in a byte buffer or held by C;</li>
+      <li><i>v</i> is at or after the oldest version marked code builds at.</li>
+    </ul>
+    Otherwise free <i>v</i>'s metadata table and its migration code.</li>
+  <li><b>Release slots.</b> A slot is dead if no remaining version uses it, no pinned or held address points into it, and no scanned tagged pointer names it. For each dead slot, oldest first:
+    <ul>
+      <li>compose the mirrors through it (<a href="#s10-3">§10.3</a>);</li>
+      <li>clear it in every object's hold flags, and drop shadows of mirrors that no longer exist;</li>
+      <li>release the nested objects it held;</li>
+      <li>free its id, clear its flag, and add its space as a hole. Merge adjacent holes. A hole at the end of a space shrinks the extent.</li>
+    </ul>
+  </li>
+  <li><b>Release tags</b> of variants no remaining version has.</li>
+  <li><b>Release types</b> with no versions and no objects, and the global objects of deleted generations.</li>
+</ol>
+<div class="must"><b class="k">Required</b>The churn test in <a href="#s24">§24</a> must stay flat. In the model, 300 edits that change every kind of definition at once hold 2,488 bytes after every sampled edit from 1 to 271, and 2,464 after edit 300. The same program with reclamation off grows to 68,312 bytes.</div>
+
+<!-- ============================================================ 21 -->
+<h2 id="s21"><span class="n">21</span>What Coil must add</h2>
+<p>Based on what <code>coil guide</code> documents today. Items the guide may not describe fully are marked as needing confirmation with the compiler.</p>
+<div class="tbl"><table>
+<thead><tr><th>Need</th><th>Today</th><th>What to add</th></tr></thead>
+<tbody>
+<tr><td>Redefining a function with a different signature</td><td><code>coil.repl</code> rejects a changed signature. JIT bindings are static; metaprograms may publish fresh identities through <code>Var</code> cells.</td><td>A coexist publish policy in place of <code>(coil.repl/publish)</code>: typed cells with history (<a href="#s18">§18</a>). This is library and transform work.</td></tr>
+<tr><td>Recompiling unchanged affected functions</td><td>The session keeps checked bodies but no source journal. The <code>coil.repl</code> policy never resubmits accepted bodies.</td><td>The policy keeps each runtime definition's <code>Code</code> in session state and resubmits affected ones under fresh identities in the same transaction.</td></tr>
+<tr><td>Deciding "recompile" or "keep" without failing the edit</td><td>A candidate that does not typecheck is rejected as a whole.</td><td><b>Compiler support:</b> typecheck one body against the candidate and report failure without rejecting the candidate, like <code>:type EXPR</code> for a whole definition. Also a fingerprint export, or a checker that computes it from <code>code-decl</code>, <code>type-of</code> and <code>binding-of</code>.</td></tr>
+<tr><td>Freeing old native code</td><td>Native definitions are owned until <code>jit-reset!</code>. <code>:jit/retain false</code> drops metadata roots, but old code stays callable.</td><td><b>Compiler support:</b> release one implementation's native code and metadata on request, for <a href="#s20">§20</a> step 6. Without it, rule 4 fails for code.</td></tr>
+<tr><td>Stack roots</td><td>No documented stack maps.</td><td>Frame records emitted by <code>coil.live.lower</code>: a per-thread shadow stack of <code>{code id, pointer to live typed locals}</code>. Or compiler stack maps.</td></tr>
+<tr><td>Safepoint polls, parking</td><td><code>coil.thread</code> and <code>coil.atomic</code> exist.</td><td>Polls emitted by the transform, and a stop-the-world protocol in <code>coil.live.rt</code>.</td></tr>
+<tr><td>Field access guards, by-value boxing, tagged pointers, masking before loads</td><td>Transforms can rewrite the whole checked program. Reflection covers <code>offsetof</code>, <code>field-count</code> and <code>code-variant-*</code>.</td><td><code>coil.live.lower</code>. Every <code>load</code> and <code>store!</code> through a pointer gets the bit-62 test. Needs confirmation: that a transform can reach every dereference, including ones inside stdlib generics instantiated at user types.</td></tr>
+<tr><td>Field defaults and migrations</td><td>Construction requires every field. There is no migration form.</td><td>Surface syntax (<a href="#s9-3">§9.3</a>), handled by the transform and the edit policy.</td></tr>
+<tr><td>Extern checks</td><td>Reader providers can read foreign sources.</td><td>A C-header provider and checker in <code>coil.live.ffi</code>.</td></tr>
+<tr><td>Transactional edits</td><td><code>jit-compile-with-entry!</code> commits on 0. Runtime effects of the entry expression are not rolled back.</td><td>Check everything before mutating (<a href="#s5">§5</a>).</td></tr>
+</tbody></table></div>
+
+<!-- ============================================================ 22 -->
+<h2 id="s22"><span class="n">22</span>Parameters</h2>
+<div class="tbl"><table>
+<thead><tr><th>Name</th><th class="num">Value</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>H</code></td><td class="num">32</td><td>Header bytes before an object pointer: type id, version, capacity, ext.</td></tr>
+<tr><td><code>SLACK</code></td><td class="num">16</td><td>Spare bytes after an object's fields, and after a chunk's.</td></tr>
+<tr><td>chunk header</td><td class="num">24</td><td><code>[next][start offset][size]</code></td></tr>
+<tr><td><code>CHAIN_LIMIT</code></td><td class="num">8</td><td>Versions old builder code may hold open. A policy constant.</td></tr>
+<tr><td>slot id bits</td><td class="num">14</td><td>At most 16,384 live slots across all types.</td></tr>
+<tr><td>tag flag</td><td class="num">bit 62</td><td>Set on field pointers.</td></tr>
+<tr><td>address bits</td><td class="num">0–47</td><td>User-space addresses on arm64 and x86-64.</td></tr>
+<tr><td>sum tag</td><td class="num">u32 @ 0</td><td>Payload spaces start at offset 8.</td></tr>
+<tr><td>var cell</td><td class="num">16</td><td><code>[code address][function type id]</code></td></tr>
+<tr><td>recompile rounds</td><td class="num">50</td><td>Beyond this, recompiling is an internal error.</td></tr>
+</tbody></table></div>
+
+<!-- ============================================================ 23 -->
+<h2 id="s23"><span class="n">23</span>Known limitations</h2>
+<ul>
+  <li><b>Waits can be permanent.</b> A frame that never returns and reads a value nothing can give it waits forever. That is the cost of not inventing a value.</li>
+  <li><b>Hidden field pointers.</b> A field pointer hidden in C memory the runtime cannot see does not keep its slot. If the field is removed, dereferencing it waits.</li>
+  <li><b>Tag reuse.</b> Slot ids are 14 bits and are reused. A field pointer hidden from every scan, across a reuse, could be taken for a pointer into the new slot. Pointers in typed memory and byte buffers are safe, because they keep their slot.</li>
+  <li><b>Tagged words reaching C.</b> A pointer passed to C as an argument is masked. One stored inside a struct or buffer that C reads arrives tagged, and C must mask it.</li>
+  <li><b>Raw bytes.</b> Reinterpreting untyped bytes as another type is not protected (the one edit-caused fault in the model's catalog).</li>
+  <li><b>The 8-version limit.</b> A loop that never returns and builds a type that keeps changing will eventually block edits to that type, until the loop is restructured to call recompiled code.</li>
+  <li><b>C layout.</b> <code>sizeof</code> of a live type includes the header, and arrays of live types hold owned pointers. C that needs contiguous structs must use frozen <code>:c-layout</code> types.</li>
+  <li><b>Cost.</b> Every call has one indirection. Every field access has a guard. Every pointer dereference has a tag test. Coexist trades these for never faulting.</li>
+</ul>
+
+<!-- ============================================================ 24 -->
+<h2 id="s24"><span class="n">24</span>Conformance</h2>
+<h3 id="s24-1"><span class="n">24.1</span>The scenario catalog</h3>
+<p>The model's catalog is the oracle. Each scenario is a small program in the model's language, followed by edits and probes, and the expected outcome is what <code>claude:coexist</code> gives. Port the scenarios to Coil and compare scenario by scenario, not only in total.</p>
+<pre><code>cd model
+bun src/engine/runall.ts claude:coexist             # the totals below
+bun src/engine/runall.ts claude:coexist waiting      # list the scenarios with an outcome
+bun run ui                                          # browse every scenario and outcome (localhost:4477)</code></pre>
+<div class="tbl"><table>
+<thead><tr><th>Outcome</th><th class="num">Scenarios</th><th>Expected</th></tr></thead>
+<tbody>
+<tr><td>Ran to completion</td><td class="num">1,910</td><td></td></tr>
+<tr><td>Rejected: needs migration</td><td class="num">147</td><td>Each names the fields and the values needing them.</td></tr>
+<tr><td>Rejected: does not compile</td><td class="num">134</td><td>50 are edits. 84 are probes that no longer compile after an accepted edit, such as a probe using a deleted name.</td></tr>
+<tr><td>Waiting</td><td class="num">27</td><td>26 are one situation: <code>Rect</code> renamed to <code>Box</code> with a migration while kept code <code>area</code> still names <code>Rect</code>. One is an old generic instance reading a field the value never had.</td></tr>
+<tr><td>Abort</td><td class="num">16</td><td>All from <code>fn.body.fails</code>, a body whose own assert fails. The same in every composition.</td></tr>
+<tr><td>Fault</td><td class="num">3</td><td>Two use an object after <code>arena_free_all</code>, which is the program's own bug. One reinterprets f32 bytes as f64 (<a href="#s16">§16</a>).</td></tr>
+<tr><td>Rejected: old code in use</td><td class="num">0</td><td>Test it separately (<a href="#s19-3">§19.3</a>).</td></tr>
+</tbody></table></div>
+<h3 id="s24-2"><span class="n">24.2</span>Memory</h3>
+<pre><code>bun src/engine/churn.ts claude:coexist 300                      # flat
+COEXIST_KEEP_ALL=1 bun src/engine/churn.ts claude:coexist 300   # the same with reclamation off
+SERIES=1 bun src/engine/churn.ts claude:coexist 300             # bytes after every edit</code></pre>
+<p>The churn program makes 300 edits that alternate every kind of change at once:</p>
+<ul>
+  <li>a field retyped with a migration, and another added and removed;</li>
+  <li>a sum variant added and removed;</li>
+  <li>a global retyped with a migration;</li>
+  <li>an alias retargeted;</li>
+  <li>a function retyped, and a helper replaced.</li>
+</ul>
+<p>Throughout, it holds live objects, a stored field pointer, a function value in a global, and a paused frame that reads old views. A conforming implementation's memory after edit 300 must equal its memory after edit 1, within a constant. That frame must still read the right values at the end.</p>
+<h3 id="s24-3"><span class="n">24.3</span>Tests the catalog does not cover</h3>
+<ul>
+  <li>Rollback: a rejected edit after an earlier change in the same edit leaves the runtime unchanged (<a href="#s5">§5</a>).</li>
+  <li>The 8-version limit, with a builder in a loop that never returns.</li>
+  <li>Function-type ids are not reused while compiled sites refer to them (<a href="#s18-2">§18.2</a>).</li>
+  <li>C pins released after calls, and <code>live/hold</code> / <code>live/release</code> (<a href="#s16-1">§16.1</a>).</li>
+  <li>The generalized lossless conversions (<a href="#s9-2">§9.2</a>).</li>
+  <li>The fast-path guard agrees with the slow path on every catalog scenario (<a href="#s8-1">§8.1</a>).</li>
+  <li>Safepoints between arbitrary instructions, with several threads.</li>
+</ul>
+
+<p class="foot">Coexist, implementation specification, draft 1. Derived from <code>model/src/engine/decisions/claude.ts</code> at commit <code>74945c0</code> on <code>claude-semantic</code>. Coil facts are from <code>coil guide</code>. Where they disagree, the compiler wins and this spec needs a correction.</p>
+</div>
