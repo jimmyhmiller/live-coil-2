@@ -1,0 +1,86 @@
+;;; Submitting an edit to a live program's session.
+;;;
+;;; An edit is one submission with the transaction entry `(live/commit)`, except
+;;; when it changes a struct: `live` lays the changed struct out from the sizes
+;;; and offsets the running program has, and a transform has no way to ask the
+;;; program. It refuses the edit with what to ask (the condition
+;;; `live/needs-layouts` and a probe, an expression); the probe is run, as a
+;;; transaction entry that refuses its candidate; and the edit is submitted
+;;; again with the numbers the probe left.
+(module live.edit)
+(import "coil.alloc" :use *)
+(import "coil.primitive" :as primitive)
+(import "coil.slice" :use *)
+(import "coil.str" :use *)
+(import "coil.fmt" :use *)
+(import "coil.jit" :as jit)
+
+(export submit!)
+
+;;; What follows MARK on its line in TEXT, or "" when TEXT does not have MARK.
+(defn after [(text (slice u8)) (mark (slice u8))] (-> (slice u8))
+  (match (find text mark)
+    (None [] "")
+    (Some [at]
+          (let [from (+ at (len mark))
+                rest (subslice text from (len text))]
+            (match (find rest "\n")
+              (Some [end] (subslice rest 0 end))
+              (None [] rest))))))
+
+(defn joined [(a (dyn Allocator)) (x (slice u8)) (y (slice u8)) (z (slice u8))]
+  (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (push-str! (mut out) x)
+    (push-str! (mut out) y)
+    (push-str! (mut out) z)
+    (finish! (mut out))))
+
+;;; SOURCE with `(live/layouts (N…))` after it: the numbers a probe left at
+;;; ADDRESS, how many and then each.
+(defn with-layouts [(a (dyn Allocator)) (source (slice u8)) (address i64)]
+  (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)
+        count (primitive/load (primitive/cast (ptr i64) address))]
+    (push-str! (mut out) source)
+    (push-str! (mut out) "\n(live/layouts (")
+    (for [i 0 count]
+      (when (> i 0) (push-str! (mut out) " ") 0)
+      (push-i64! (mut out)
+                 (primitive/load (primitive/cast (ptr i64) (+ address (* 8 (+ i 1)))))))
+    (push-str! (mut out) "))")
+    (finish! (mut out))))
+
+;;; Submit SOURCE, an edit, to SESSION. Answers what
+;;; `jit/jit-compile-with-entry!` answers for the edit, and leaves the session's
+;;; diagnostic and condition as the last submission it made left them: the
+;;; edit's own, or the probe's when the probe does not compile (an added
+;;; field's type the program does not have, most often).
+(defn submit! [(session (ptr jit/JitSession)) (a (dyn Allocator)) (source (slice u8))]
+  (-> i64)
+  (let [status (jit/jit-compile-with-entry! session source "(live/commit)")]
+    (if (or (= status 0) (!= (jit/jit-condition-kind session) 2))
+        status
+        (let [asked (after (jit/jit-diagnostic session) "live: probe ")]
+          (match (find asked " ")
+            (None [] status)
+            (Some [space]
+                  (let [module (joined a "(module " (subslice asked 0 space) ")")
+                        entry (joined a (subslice asked (+ space 1) (len asked)) "" "")
+                        ; refused by the entry: what it answers is where the
+                        ; numbers are
+                        address (jit/jit-compile-with-entry! session module entry)
+                        ran
+                          (match (find (jit/jit-diagnostic session)
+                                       "the transaction entry rejected the candidate")
+                            (Some [_] true)
+                            (None [] false))]
+                    (free a module)
+                    (free a entry)
+                    (if (not ran)
+                        1
+                        (let [again (with-layouts a source address)
+                              result
+                                (jit/jit-compile-with-entry! session again "(live/commit)")]
+                          (free a again)
+                          result)))))))))

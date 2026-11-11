@@ -47,15 +47,53 @@ the server):
 - An expression runs on a thread of its own and replies with its value as `{}`
   prints it.
 - A refused edit replies `eval-error` with `ex` its category: `does-not-compile`
-  with Coil's diagnostic, or `not-implemented` for a change to a struct, sum
-  type, trait, alias, global or constant the program already defines. When the
+  with Coil's diagnostic, or `not-implemented` for a change to a sum type,
+  trait, alias, global or constant the program already defines. When the
   program's state file is missing or is another build's, every `eval` replies
   `state-unavailable` and says where it looked.
 
 What is live: every `defn` of the program (generic or not, with pattern or
-constant type parameters) and every method of its impls. A `defn*`, a function
-that takes or returns `Code`, and a function with a calling convention of its
-own (`:cc`) are compiled as written.
+constant type parameters), every method of its impls, and every struct. A
+`defn*`, a function that takes or returns `Code`, and a function with a calling
+convention of its own (`:cc`) are compiled as written.
+
+### Changing a struct
+
+Send the struct again with other fields. The reply says `(changed Point)`, and
+then what became of each function and method that uses the struct:
+`(recompiled area)` when it still typechecks, `(paused sum "…")` when it does
+not. A paused function waits for a definition that does.
+
+- The struct's objects stay the size they were, and a field it keeps (same name
+  and type) stays where it was. So the objects the program already holds, in
+  the heap, on a stack, inside other structs and in collections, are objects of
+  the changed struct, and code compiled before the edit and after it read the
+  same ones.
+- A field the edit adds is zero bytes in every object built before the edit.
+  Nothing runs to give it a value.
+- A removed field's bytes are left unused, and a field whose type changes is a
+  new field.
+- Every struct is built with spare room after its fields: 16 bytes, or 8 bytes
+  for every two fields when that is more. That room is all a session has. An
+  edit that needs more is rejected, and so is a field aligned more strictly
+  than the struct was built with; build the program again to get either.
+- Adding a field stops every construction of the struct from typechecking, so
+  the functions that construct it are paused until they are sent again.
+- The impls and derives of the struct are declared again for it. A derive of
+  the struct written in another module is not.
+- A struct that fixes its own layout (`:layout`, `:size`, `:align`), has hidden
+  fields, is generic, or is passed to or returned from an `extern` by value is
+  left exactly as written, and an edit to it is `not-implemented`.
+- A field's type has to be one the program already has: define a new type in
+  one edit and add the field in the next. An edit changes the structs of one
+  module.
+- A struct that is written to a file or a socket as its bytes is bigger in a
+  live build than in a plain one.
+
+An edit that changes a struct is three submissions, which `live.edit/submit!`
+makes (the nREPL server uses it): the edit, refused with what `live` has to
+know; a probe that answers with the sizes and offsets the program has; and the
+edit again with those numbers.
 
 ## Tests
 

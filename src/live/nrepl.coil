@@ -23,6 +23,7 @@
 (import "coil.jit" :as jit)
 (import "live.bencode" :use *)
 (import "live.rt" :as rt)
+(import "live.edit" :as edit)
 
 (export start!)
 
@@ -367,8 +368,7 @@
         ; the entry names `live`, which a module of a live program may not
         ; have imported itself
         source (text3 a "(module " ns (text3 a ")\n(import \"live\")\n" body ""))
-        status
-          (jit/jit-compile-with-entry! (field s session) source "(live/commit)")]
+        status (edit/submit! (field s session) a source)]
     (alloc/free a source)
     (alloc/free a body)
     (alloc/free a retired)

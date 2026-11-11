@@ -29,6 +29,7 @@
 (import "coil.fs" :as fs)
 (import "coil.time" :as time)
 (import "coil.jit" :as jit)
+(import "live.edit" :as edit)
 
 (defstruct Run
   [(a (dyn Allocator))
@@ -89,9 +90,7 @@
               0)
           (or (= directive "edit") (starts-with directive "module "))
             (let [rc
-                    (jit/jit-compile-with-entry! (field r session)
-                                                 source
-                                                 "(live/commit)")]
+                    (edit/submit! (field r session) a source)]
               (if (= rc 0)
                   0
                   (fail! r
@@ -101,9 +100,7 @@
           (starts-with directive "reject ")
             (let [want (trim (subslice directive 7 (len directive)))
                   rc
-                    (jit/jit-compile-with-entry! (field r session)
-                                                 source
-                                                 "(live/commit)")]
+                    (edit/submit! (field r session) a source)]
               (cond (= rc 0) (fail! r line "the edit was accepted" "")
                     (not (has? (jit/jit-diagnostic (field r session)) want))
                       (fail! r
@@ -114,9 +111,7 @@
           (starts-with directive "unsupported ")
             (let [want (trim (subslice directive 12 (len directive)))
                   rc
-                    (jit/jit-compile-with-entry! (field r session)
-                                                 source
-                                                 "(live/commit)")]
+                    (edit/submit! (field r session) a source)]
               (cond (= rc 0) (fail! r line "the edit was accepted" "")
                     (!= (jit/jit-condition-kind (field r session)) 1)
                       (fail! r

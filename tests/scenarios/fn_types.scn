@@ -168,7 +168,7 @@
 (defn G [] (-> i64) (F 1 2 3))
 ;;@ expect (G) = 6
 
-;;@ scenario type.struct.field.add: changing a struct is not supported yet, is refused as that, and changes nothing (SPEC.md A3, not-implemented)
+;;@ scenario type.global.change: changing a global is not supported yet, is refused as that, and changes nothing (SPEC.md A3, not-implemented)
 ;;@ edit
 (module app) (import "live")
 (defstruct Point [(x i64) (y i64)])
@@ -176,9 +176,6 @@
 (defn area [(p (ptr Point))] (-> i64) (* (.x p) (.y p)))
 (defn measure [] (-> i64) (let [(mut p) (Point :x 3 :y 4)] (+ (area (mut p)) limit)))
 ;;@ expect (measure) = 22
-;;@ unsupported live does not support changing a struct yet: `Point`
-(module app)
-(defstruct Point [(x i64) (y i64) (z i64)])
 ;;@ unsupported live does not support changing a global yet: `limit`
 (module app)
 (def limit i64 20)
