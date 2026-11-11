@@ -40,7 +40,8 @@
         report-length
         start-nrepl!
         expression
-        lowered)
+        lowered
+        not-implemented)
 
 ;;; The transaction entry of an edit. The transform replaces it with the edit's
 ;;; cell updates.
@@ -828,6 +829,53 @@
       0))
   0)
 
+;;; The condition (`primitive/code-session-condition!`) of an edit live refuses
+;;; because it does not support that kind of edit yet: what the transport
+;;; replies `not-implemented` for (SPEC.md A3).
+(defn not-implemented [] (-> i64)
+  1)
+
+;;; The kind of definition F, a form of an edit to MODULE, changes that live
+;;; cannot change yet: a struct, sum type, trait, alias, global or constant the
+;;; accepted program already defines there. "" for any other form. Defining
+;;; one for the first time is an ordinary definition.
+(defn unsupported-change [(module Code) (f Code)] (-> (slice u8))
+  (if (not (and (primitive/code-list? f)
+                (>= (primitive/code-count f) 2)
+                (primitive/code-sym? (primitive/code-nth f 1))
+                (let [head (primitive/code-nth f 0)]
+                  (or (primitive/code-eq head `defstruct)
+                      (primitive/code-eq head `defsum)
+                      (primitive/code-eq head `deftrait)
+                      (primitive/code-eq head `defalias)
+                      (primitive/code-eq head `def)
+                      (primitive/code-eq head `const)))))
+      ""
+      (match (primitive/definition-kind (qualified module (primitive/code-nth f 1)))
+        (primitive/KindNotInProgram [] "")
+        (primitive/KindNoProgram [] "")
+        (primitive/KindIs [kind]
+                          (match kind
+                            (primitive/Struct [] "struct")
+                            (primitive/Sum [] "sum type")
+                            (primitive/Trait [] "trait")
+                            (primitive/Alias [] "alias")
+                            (primitive/Def [] "global")
+                            (primitive/Const [] "constant")
+                            (_ ""))))))
+
+;;; Refuse F, which changes a KIND live cannot change yet: the edit is rejected
+;;; and changes nothing.
+(defn refuse-unsupported! [(f Code) (kind (slice u8))] (-> i64)
+  (primitive/code-session-condition! (not-implemented))
+  (primitive/report f
+                    (primitive/code-str "live does not support changing a "
+                                        kind
+                                        " yet: `"
+                                        (primitive/code-source (primitive/code-nth f 1))
+                                        "` is already defined, and this edit would change it"))
+  0)
+
 ;;; The text the transaction entry is lowered with where it reports what the
 ;;; edit did; the transform over the checked program puts the report there.
 (defn report-placeholder [] (-> (slice u8))
@@ -867,6 +915,8 @@
               (delete-form? f) (lower-deletion! (mut l) (mut entries) f)
               (live-defn? f) (lower-definition! (mut l) (mut entries) f)
               (impl-form? f) (lower-impl! (mut l) (mut entries) f)
+              (> (len (unsupported-change (.module l) f)) 0)
+                (refuse-unsupported! f (unsupported-change (.module l) f))
               :else (do (primitive/code-list-push! (.out l) f) 0))))
     ; Only an edit writes cells, and it writes them in its transaction entry.
     ; A module compiled for the first time defines its functions, whose cells

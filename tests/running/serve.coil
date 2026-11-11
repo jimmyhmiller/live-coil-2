@@ -1,0 +1,21 @@
+;;; The entry of a program tests/running/run.py builds: it loads the scenario's
+;;; module `app`, serves nREPL, prints the port, and runs until its standard
+;;; input closes.
+(module serve)
+(import "live")
+(import "live.nrepl")
+(import "app")
+(import "coil.primitive" :as primitive)
+(import "coil.io" :use *)
+
+(defn* main [] (-> i64)
+  (let [port (live/start-nrepl! "127.0.0.1" 0)
+        (mut byte) (primitive/zeroed (array i8 1))]
+    (if (< port 0)
+        1
+        (do
+          (println "{}" port)
+          (loop (match (read-some (stdin) (primitive/cast (ptr i8) (mut byte)) 1)
+                  (Ok [n] (if (<= n 0) (break) 0))
+                  (Err [_] (break))))
+          0))))

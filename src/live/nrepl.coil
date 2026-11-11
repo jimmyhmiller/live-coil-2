@@ -329,13 +329,21 @@
         status
           (jit/jit-compile-with-entry! (field s session) source "(live/commit)")]
     (alloc/free a source)
-    (if (= status 0)
-        (answer! c id session ns (rt/last-report))
-        (refuse! c
-                 id
-                 session
-                 "does-not-compile"
-                 (jit/jit-diagnostic (field s session))))))
+    (cond (= status 0) (answer! c id session ns (rt/last-report))
+          ; the condition live's transform gives an edit of a kind it does not
+          ; support yet (`live/not-implemented`)
+          (= (jit/jit-condition-kind (field s session)) 1)
+            (refuse! c
+                     id
+                     session
+                     "not-implemented"
+                     (jit/jit-diagnostic (field s session)))
+          :else
+            (refuse! c
+                     id
+                     session
+                     "does-not-compile"
+                     (jit/jit-diagnostic (field s session))))))
 
 ;;; Start CODE, the address of a compiled expression, on a thread of its own,
 ;;; which replies to the request ID when it returns.

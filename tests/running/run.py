@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Run scenario files against running programs (RULES.md 9, SPEC.md A3).
+
+    tests/running/run.py [-j N] FILE.scn…        (compiler from $COIL, else `coil`)
+
+The files are the ones tests/scenarios.coil runs in a session. Here each
+scenario is a program: its first edit is built ahead of time with
+`coil build --emit-state`, the program is started, and every later step
+reaches it over nREPL while it runs.
+
+    ;;@ scenario NAME      a new program
+    ;;@ edit               the first is the program's source; a later one is
+                           sent as an edit, which the program accepts
+    ;;@ reject TEXT        the edit is refused, and the reason contains TEXT
+    ;;@ unsupported TEXT   the edit is one live does not support yet: refused
+                           as `not-implemented`, and the reason contains TEXT
+    ;;@ report TEXT        the last edit's reply is exactly TEXT
+    ;;@ reports TEXT       the last edit's reply contains TEXT
+    ;;@ expect EXPR = N    EXPR, in module app, prints N
+    ;;@ fails EXPR ~ TEXT  EXPR does not compile; the reason contains TEXT
+    ;;@ wait               let the program's threads run for a moment
+
+The build of a program replies nothing, so a report step that follows a
+scenario's first edit has nothing to check and is passed over.
+
+Exit 0 when every step of every scenario held.
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+import nrepl  # noqa: E402
+
+COIL = os.environ.get("COIL") or shutil.which("coil")
+
+
+def scenarios(path: Path):
+    """Each scenario of PATH: its name and its steps (line, directive, source)."""
+    name, steps, current = None, [], None
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        if line.startswith(";;@ "):
+            directive = line[4:].strip()
+            if directive.startswith("scenario"):
+                if name is not None:
+                    yield name, steps
+                name, steps, current = directive[8:].strip(), [], None
+            else:
+                current = [number, directive, []]
+                steps.append(current)
+        elif current is not None:
+            current[2].append(line)
+    if name is not None:
+        yield name, steps
+
+
+def module_body(source: str) -> str:
+    """SOURCE without the `(module app)` it starts with: the request names the module."""
+    text = source.lstrip()
+    assert text.startswith("(module app)"), source
+    return text[len("(module app)"):].strip()
+
+
+def run_scenario(path: Path, name: str, steps) -> list[str]:
+    failures: list[str] = []
+
+    def fail(line, what, detail=""):
+        failures.append(f"FAIL {path} [{name}] line {line}: {what}"
+                        + (f"\n     {detail}" if detail else ""))
+
+    first = next((i for i, s in enumerate(steps) if s[1] == "edit"), None)
+    before_edit = [s for s in steps[:first] if s[1].split()[0] in ("reject", "unsupported", "expect", "fails")] \
+        if first is not None else steps
+    program = '(module app) (import "live")\n' if (first is None or before_edit) \
+        else "\n".join(steps[first][2]) + "\n"
+    built_from = None if (first is None or before_edit) else first
+
+    with tempfile.TemporaryDirectory(prefix="live-running-") as raw:
+        work = Path(raw)
+        (work / "app.coil").write_text(program)
+        shutil.copy(HERE / "serve.coil", work / "serve.coil")
+        env = dict(os.environ, COIL_NAMESPACE_ROOTS=f"{ROOT / 'src'}:{work}")
+        build = subprocess.run([COIL, "build", str(work / "serve.coil"), "-o", str(work / "program"),
+                                "--emit-state", str(work / "program.state"), "--quiet"],
+                               cwd=work, env=env, capture_output=True, text=True, timeout=600)
+        if build.returncode != 0:
+            line = steps[built_from][0] if built_from is not None else 0
+            fail(line, "the program did not build", (build.stdout + build.stderr)[-2000:])
+            return failures
+        process = subprocess.Popen([str(work / "program")], cwd=work, stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            port_line = process.stdout.readline().strip()
+            if not port_line.isdigit():
+                fail(0, "the program did not serve nREPL", port_line + process.stderr.read()[-2000:])
+                return failures
+            client = nrepl.Client(int(port_line))
+            last_reply = None  # of the last edit sent; None for the build
+            for index, (line, directive, lines) in enumerate(steps):
+                kind, _, rest = directive.partition(" ")
+                source = "\n".join(lines)
+                try:
+                    if kind == "edit":
+                        if index == built_from:
+                            last_reply = None
+                            continue
+                        reply = client.eval(module_body(source), ns="app")
+                        last_reply = reply
+                        if "eval-error" in reply.get("status", []):
+                            fail(line, "the edit was refused", reply.get("err", ""))
+                    elif kind == "reject":
+                        reply = client.eval(module_body(source), ns="app")
+                        if "eval-error" not in reply.get("status", []):
+                            fail(line, "the edit was accepted", reply.get("value", ""))
+                        elif rest not in reply.get("err", ""):
+                            fail(line, f"the reason does not contain {rest!r}", reply.get("err", ""))
+                    elif kind == "unsupported":
+                        reply = client.eval(module_body(source), ns="app")
+                        if "eval-error" not in reply.get("status", []):
+                            fail(line, "the edit was accepted", reply.get("value", ""))
+                        elif reply.get("ex") != "not-implemented":
+                            fail(line, f"the edit was refused as {reply.get('ex')!r}, not as not-implemented",
+                                 reply.get("err", ""))
+                        elif rest not in reply.get("err", ""):
+                            fail(line, f"the reason does not contain {rest!r}", reply.get("err", ""))
+                    elif kind in ("report", "reports"):
+                        if last_reply is None:
+                            continue
+                        got = last_reply.get("value", "")
+                        if (kind == "report" and got != rest) or (kind == "reports" and rest not in got):
+                            fail(line, f"the report is {got!r}", f"wanted {rest!r}")
+                    elif kind == "expect":
+                        expression, _, wanted = rest.rpartition(" = ")
+                        reply = client.eval(expression, ns="app")
+                        if "eval-error" in reply.get("status", []):
+                            fail(line, expression, reply.get("err", ""))
+                        elif reply.get("value") != wanted.strip():
+                            fail(line, expression, f"got {reply.get('value')!r}, wanted {wanted.strip()!r}")
+                    elif kind == "fails":
+                        expression, _, wanted = rest.partition(" ~ ")
+                        reply = client.eval(expression, ns="app")
+                        if "eval-error" not in reply.get("status", []):
+                            fail(line, f"{expression} compiled", reply.get("value", ""))
+                        elif wanted not in reply.get("err", ""):
+                            fail(line, f"the reason does not contain {wanted!r}", reply.get("err", ""))
+                    elif kind == "wait":
+                        time.sleep(0.2)
+                    else:
+                        fail(line, f"unknown step {directive!r}")
+                except (OSError, ConnectionError) as error:
+                    fail(line, f"no reply to {directive!r}: {error}",
+                         f"program exit {process.poll()}")
+                    break
+            client.close()
+        finally:
+            try:
+                process.stdin.close()
+                process.wait(timeout=5)
+            except (subprocess.TimeoutExpired, OSError):
+                process.kill()
+                process.wait()
+    return failures
+
+
+def main() -> int:
+    arguments = sys.argv[1:]
+    jobs = 4
+    if arguments[:1] == ["-j"]:
+        jobs, arguments = int(arguments[1]), arguments[2:]
+    if not COIL or not arguments:
+        print(__doc__)
+        return 2
+    work = [(Path(f), name, steps) for f in arguments for name, steps in scenarios(Path(f))]
+    failed = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        for failures in pool.map(lambda w: run_scenario(*w), work):
+            for failure in failures:
+                print(failure, flush=True)
+            failed += len(failures)
+    print(f"{len(work)} running scenarios, {failed} failed steps")
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -9,6 +9,8 @@
 ;;;     ;;@ edit                     the source that follows is an accepted edit
 ;;;     ;;@ reject TEXT              the source that follows is rejected, and the
 ;;;                                  diagnostic contains TEXT
+;;;     ;;@ unsupported TEXT         the source that follows is an edit live does
+;;;                                  not support yet: refused as that, with TEXT
 ;;;     ;;@ report TEXT              the last edit's report is exactly TEXT
 ;;;     ;;@ reports TEXT             the last edit's report contains TEXT
 ;;;     ;;@ expect EXPR = N          EXPR, in module app, evaluates to N
@@ -105,6 +107,24 @@
                       (fail! r
                              line
                              "the rejection does not say what was expected"
+                             (jit/jit-diagnostic (field r session)))
+                    :else 0))
+          (starts-with directive "unsupported ")
+            (let [want (trim (subslice directive 12 (len directive)))
+                  rc
+                    (jit/jit-compile-with-entry! (field r session)
+                                                 source
+                                                 "(live/commit)")]
+              (cond (= rc 0) (fail! r line "the edit was accepted" "")
+                    (!= (jit/jit-condition-kind (field r session)) 1)
+                      (fail! r
+                             line
+                             "the edit was refused, but not as one live does not support yet"
+                             (jit/jit-diagnostic (field r session)))
+                    (not (has? (jit/jit-diagnostic (field r session)) want))
+                      (fail! r
+                             line
+                             "the refusal does not say what was expected"
                              (jit/jit-diagnostic (field r session)))
                     :else 0))
           (starts-with directive "report ")
