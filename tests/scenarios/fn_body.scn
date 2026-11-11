@@ -1,0 +1,48 @@
+;;@ scenario fn.body @ f.idle: a same-signature redefinition reaches a caller compiled before it (your fn-var answer; coexist 18.1)
+;;@ edit
+(module app) (import "live")
+(defn damage [(health i64) (amount i64)] (-> i64) (- health amount))
+(defn fight [] (-> i64) (damage 100 5))
+;;@ report ((defined damage) (defined fight))
+;;@ expect (fight) = 95
+;;@ edit
+(module app)
+(defn damage [(health i64) (amount i64)] (-> i64) (- health (* 2 amount)))
+;;@ report ((redefined damage))
+;;@ expect (fight) = 90
+
+;;@ scenario fn.add @ f.idle: adding a function is allowed, and nothing else changes
+;;@ edit
+(module app) (import "live")
+(defn damage [(health i64) (amount i64)] (-> i64) (- health amount))
+;;@ edit
+(module app)
+(defn heal [(health i64) (amount i64)] (-> i64) (+ health amount))
+;;@ report ((defined heal))
+;;@ expect (heal (damage 100 5) 3) = 98
+
+;;@ scenario fn.param.add @ f.idle: a type change is accepted, the caller pauses, and is fixed by redefining it (A1; jimmy-pause-example)
+;;@ edit
+(module app) (import "live")
+(defn F [(x i64)] (-> bool) (> x 1))
+(defn G [] (-> bool) (F 2))
+;;@ expect (if (G) 1 0) = 1
+;;@ edit
+(module app)
+(defn F [(x i64) (y i64)] (-> bool) (> x y))
+;;@ reports (retyped F) (paused G "in 'app.G': 'app.F' expects 2 args, got 1")
+;;@ expect (if (F 2 3) 1 0) = 0
+;;@ edit
+(module app)
+(defn G [] (-> bool) (F 2 3))
+;;@ report ((redefined G))
+;;@ expect (if (G) 1 0) = 0
+
+;;@ scenario fn.body.fails: a submitted body that does not typecheck is rejected with Coil's diagnostic, and nothing changes (coexist 19.1, I6)
+;;@ edit
+(module app) (import "live")
+(defn damage [(health i64) (amount i64)] (-> i64) (- health amount))
+;;@ reject error: in 'app.damage':
+(module app)
+(defn damage [(health i64) (amount i64)] (-> i64) (- health true))
+;;@ expect (damage 100 5) = 95

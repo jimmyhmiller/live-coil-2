@@ -33,7 +33,7 @@
 (import "coil.str" :use *)
 (import "live.rt" :as rt)
 
-(export commit delete last-report)
+(export commit delete last-report report-address report-length)
 
 ;;; The transaction entry of an edit. The transform replaces it with the edit's
 ;;; cell updates.
@@ -50,6 +50,14 @@
 ;;; `(deleted f)`, `(recompiled g)` and `(paused g "the checker's message")`.
 (defn last-report [] (-> (slice u8))
   (rt/last-report))
+
+;;; Where the last report's text is and how long it is, for a host that drives
+;;; a session and reads values back as integers.
+(defn report-address [] (-> i64)
+  (primitive/cast i64 (data (rt/last-report))))
+
+(defn report-length [] (-> i64)
+  (len (rt/last-report)))
 
 ; ---- the session's record of what is live --------------------------------------
 ; The state kept across submissions is `(ENTRIES RECHECK REPORT)`.

@@ -18,4 +18,10 @@ for t in "${tests[@]}"; do
   else echo "FAIL $t (exit $rc)"; printf '%s\n' "$out" | tail -25 | sed 's/^/     /'; fail=1
   fi
 done
+# The scenarios: tests/scenarios/*.scn, run by tests/scenarios.coil.
+if [ $# = 0 ]; then
+  out=$(COIL_NAMESPACE_ROOTS=src:tests "$COIL" run tests/scenarios.coil -- tests/scenarios/*.scn 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -40
+  [ "$rc" = 0 ] || fail=1
+fi
 exit $fail

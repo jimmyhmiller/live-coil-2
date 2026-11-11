@@ -1,0 +1,212 @@
+;;; Runs scenario files: real programs taking real edits (RULES.md 9).
+;;;
+;;;     coil run tests/scenarios.coil FILE.scn…
+;;;
+;;; A file holds scenarios. Each starts a new session, and is a list of steps,
+;;; one per `;;@` line, some followed by Coil source up to the next step:
+;;;
+;;;     ;;@ scenario NAME            a new session; NAME says what is checked
+;;;     ;;@ edit                     the source that follows is an accepted edit
+;;;     ;;@ reject TEXT              the source that follows is rejected, and the
+;;;                                  diagnostic contains TEXT
+;;;     ;;@ report TEXT              the last edit's report is exactly TEXT
+;;;     ;;@ reports TEXT             the last edit's report contains TEXT
+;;;     ;;@ expect EXPR = N          EXPR, in module app, evaluates to N
+;;;     ;;@ fails EXPR ~ TEXT        EXPR does not compile; the diagnostic contains TEXT
+;;;     ;;@ wait                     let the program's threads run for a moment
+;;;
+;;; Exit 0 when every step of every scenario held.
+(module live.tests.scenarios)
+(import "coil.alloc" :use *)
+(import "coil.primitive" :as primitive)
+(import "coil.slice" :use *)
+(import "coil.str" :use *)
+(import "coil.arraylist" :use *)
+(import "coil.fs" :as fs)
+(import "coil.time" :as time)
+(import "coil.jit" :as jit)
+
+(defstruct Run
+  [(a (dyn Allocator))
+   (session jit/JitSession)
+   (open bool)
+   (file (slice u8))
+   (scenario (slice u8))
+   (failed i64)
+   (scenarios i64)])
+
+(defn has? [(text (slice u8)) (part (slice u8))] (-> bool)
+  (match (find text part) (Some [_] true) (None [] false)))
+
+(defn fail! [(r (ptr Run)) (line i64) (what (slice u8)) (detail (slice u8))]
+  (-> i64)
+  (println "FAIL {} [{}] line {}: {}" (.file r) (.scenario r) line what)
+  (when (> (len detail) 0) (println "     {}" detail))
+  (set! (.failed r) (+ (.failed r) 1))
+  0)
+
+(defn value [(r (ptr Run)) (expression (slice u8))] (-> i64)
+  (jit/jit-compile-with-entry! (field r session) "(module app)" expression))
+
+;;; Whether the last `value` was a compile error, not a value.
+(defn uncompiled? [(r (ptr Run)) (got i64)] (-> bool)
+  (and (!= got 0)
+       (not (has? (jit/jit-diagnostic (field r session))
+                  "the transaction entry rejected the candidate"))))
+
+;;; What the last edit reported; "" when the program cannot say.
+(defn report [(r (ptr Run))] (-> (slice u8))
+  (let [at (value r "(live/report-address)")
+        bad (uncompiled? r at)
+        n (value r "(live/report-length)")]
+    (if (or bad (uncompiled? r n))
+        ""
+        (slice::new (primitive/cast (ptr u8) at) n))))
+
+(defn close! [(r (ptr Run))] (-> i64)
+  (when (.open r)
+    (jit/jit-reset! (field r session))
+    (set! (.open r) false)
+    0)
+  0)
+
+;;; One step: DIRECTIVE is the text after `;;@ `, SOURCE what followed it.
+(defn step! [(r (ptr Run)) (line i64) (directive (slice u8)) (source (slice u8))]
+  (-> i64)
+  (let [a (.a r)]
+    (cond (starts-with directive "scenario")
+            (do
+              (close! r)
+              (set! (.scenario r) (trim (subslice directive 8 (len directive))))
+              (set! (.session r) (jit/jit-session-new a))
+              (jit/jit-session-set-quiet! (field r session) true)
+              (set! (.open r) true)
+              (set! (.scenarios r) (+ (.scenarios r) 1))
+              0)
+          (= directive "edit")
+            (let [rc
+                    (jit/jit-compile-with-entry! (field r session)
+                                                 source
+                                                 "(live/commit)")]
+              (if (= rc 0)
+                  0
+                  (fail! r
+                         line
+                         "the edit was rejected"
+                         (jit/jit-diagnostic (field r session)))))
+          (starts-with directive "reject ")
+            (let [want (trim (subslice directive 7 (len directive)))
+                  rc
+                    (jit/jit-compile-with-entry! (field r session)
+                                                 source
+                                                 "(live/commit)")]
+              (cond (= rc 0) (fail! r line "the edit was accepted" "")
+                    (not (has? (jit/jit-diagnostic (field r session)) want))
+                      (fail! r
+                             line
+                             "the rejection does not say what was expected"
+                             (jit/jit-diagnostic (field r session)))
+                    :else 0))
+          (starts-with directive "report ")
+            (let [want (trim (subslice directive 7 (len directive)))
+                  got (report r)]
+              (if (= got want) 0 (fail! r line "the report differs" got)))
+          (starts-with directive "reports ")
+            (let [want (trim (subslice directive 8 (len directive)))
+                  got (report r)]
+              (if (has? got want) 0 (fail! r line "the report lacks it" got)))
+          (starts-with directive "expect ")
+            (let [body (subslice directive 7 (len directive))]
+              (match (find-last body " = ")
+                (None [] (fail! r line "expect needs `EXPR = N`" ""))
+                (Some [at]
+                      (match (parse-int (trim (subslice body (+ at 3) (len body))))
+                        (None [] (fail! r line "expect needs an integer" ""))
+                        (Some [want]
+                              (let [got (value r (subslice body 0 at))]
+                                (if (and (= got want) (not (uncompiled? r got)))
+                                    0
+                                    (let [(mut sb) (StrBuf::new a)]
+                                      (format! (mut sb) "got {}" got)
+                                      (when (uncompiled? r got)
+                                        (push-str! (mut sb) "\n     ")
+                                        (push-str! (mut sb)
+                                                   (jit/jit-diagnostic (field r
+                                                                              session))))
+                                      (fail! r
+                                             line
+                                             (subslice body 0 at)
+                                             (str (load sb)))))))))))
+          (starts-with directive "fails ")
+            (let [body (subslice directive 6 (len directive))]
+              (match (find-last body " ~ ")
+                (None [] (fail! r line "fails needs `EXPR ~ TEXT`" ""))
+                (Some [at]
+                      (let [want (trim (subslice body (+ at 3) (len body)))
+                            _run (value r (subslice body 0 at))]
+                        (if (has? (jit/jit-diagnostic (field r session)) want)
+                            0
+                            (fail! r
+                                   line
+                                   "the expression's diagnostic differs"
+                                   (jit/jit-diagnostic (field r session))))))))
+          (= directive "wait")
+            (match (time/sleep (time/Duration :sec 0 :nsec 250000000))
+              (Ok [_] 0)
+              (Err [_] (fail! r line "could not sleep" "")))
+          :else (fail! r line "unknown step" directive))))
+
+;;; The last place PART begins in TEXT.
+(defn find-last [(text (slice u8)) (part (slice u8))] (-> (Option i64))
+  (let [(mut found) (None [i64])
+        n (len part)]
+    (for [i 0 (+ (- (len text) n) 1)]
+      (when (= (subslice text i (+ i n)) part) (set! found (Some i)) 0))
+    (load found)))
+
+(defn run-file! [(r (ptr Run)) (path (slice u8))] (-> i64)
+  (let [a (.a r)]
+    (set! (.file r) path)
+    (match (fs/read-file a path)
+      (Err [_] (fail! r 0 "cannot read the file" ""))
+      (Ok [text]
+          (let [lines (split a text "\n")
+                (mut directive) ""
+                (mut at) 0
+                (mut source) (StrBuf::new a)]
+            (for [i 0 (len lines)]
+              (let [line (get lines i)]
+                (if (starts-with line ";;@ ")
+                    (do
+                      (when (> (len (load directive)) 0)
+                        (step! r (load at) (load directive) (str (load source)))
+                        0)
+                      (set! directive (trim (subslice line 4 (len line))))
+                      (set! at (+ i 1))
+                      (set! source (StrBuf::new a))
+                      0)
+                    (do
+                      (push-str! (mut source) line)
+                      (push-str! (mut source) "\n")
+                      0))))
+            (when (> (len (load directive)) 0)
+              (step! r (load at) (load directive) (str (load source)))
+              0)
+            (close! r)
+            0)))))
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [a (malloc-allocator)
+        (mut r)
+          (Run
+            :a a
+            :session (primitive/zeroed jit/JitSession)
+            :open false
+            :file ""
+            :scenario ""
+            :failed 0
+            :scenarios 0)]
+    (for [i 1 (primitive/cast i64 argc)]
+      (run-file! (mut r) (from-cstr (primitive/load (primitive/index argv i)))))
+    (println "{} scenarios, {} failed steps" (.scenarios r) (.failed r))
+    (if (= (.failed r) 0) 0 1)))
