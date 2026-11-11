@@ -1,0 +1,60 @@
+(module live.tests.fn-reject-host)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as primitive)
+(import "coil.slice" :use *)
+(import "coil.str" :use *)
+(import "coil.jit" :as jit)
+
+; Coexist 5 and 19.1, invariant I6: an edit whose submitted code does not
+; compile is rejected with Coil's own diagnostic, and leaves no trace: not a
+; cell written, not a function retyped, not a dependent paused.
+
+(defn edit [(s (ptr jit/JitSession)) (source (slice u8))] (-> i64)
+  (jit/jit-compile-with-entry! s source "(live/commit)"))
+
+(defn value [(s (ptr jit/JitSession)) (expression (slice u8))] (-> i64)
+  (jit/jit-compile-with-entry! s "(module app)" expression))
+
+(defn says? [(s (ptr jit/JitSession)) (part (slice u8))] (-> bool)
+  (match (find (jit/jit-diagnostic s) part) (Some [_] true) (None [] false)))
+
+(defn main [] (-> i64)
+  (let [(mut s) (jit/jit-session-new (malloc-allocator))]
+    (jit/jit-session-set-quiet! (mut s) true)
+    (assert (= (edit (mut s)
+                     "(module app) (import \"live\")
+       (defn F [(x i64)] (-> i64) (+ x 1))
+       (defn G [] (-> i64) (F 2))")
+               0))
+    (assert (= (value (mut s) "(G)") 3))
+
+    ; a body that does not typecheck: Coil's diagnostic, at the submitted source
+    (assert (!= (edit (mut s) "(module app) (defn F [(x i64)] (-> i64) (+ x true))") 0))
+    (assert (says? (mut s) "error: in 'app.F': "))
+    (assert (says? (mut s) "(defn F [(x i64)] (-> i64) (+ x true))"))
+    (assert (= (value (mut s) "(G)") 3))
+
+    ; a good redefinition and a bad one in one edit: neither happens
+    (assert (!= (edit (mut s)
+                      "(module app)
+       (defn F [(x i64)] (-> i64) (+ x 100))
+       (defn G [] (-> i64) (F true))")
+                0))
+    (assert (= (value (mut s) "(G)") 3))
+    (assert (= (value (mut s) "(F 1)") 2))
+
+    ; a type change submitted with a caller that does not compile against it:
+    ; rejected, so F keeps its type and G is not paused
+    (assert (!= (edit (mut s)
+                      "(module app)
+       (defn F [(x i64) (y i64)] (-> i64) (+ x y))
+       (defn G [] (-> i64) (F 2))")
+                0))
+    (assert (says? (mut s) "error: in 'app.G': 'app.F' expects 2 args, got 1"))
+    (assert (= (value (mut s) "(G)") 3))
+
+    ; and the session still takes edits
+    (assert (= (edit (mut s) "(module app) (defn F [(x i64)] (-> i64) (+ x 10))") 0))
+    (assert (= (value (mut s) "(G)") 12))
+    (println "rejections leave no trace: ok")
+    0))

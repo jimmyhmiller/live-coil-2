@@ -206,6 +206,13 @@
                                                                          suffix)
                                                   (primitive/int->str (primitive/code-session-submission)))))
 
+;;; A new name for an implementation of the live function NAME. It is spelled as
+;;; NAME is and is a different identifier, so Coil's diagnostics for the body the
+;;; user submitted name the function the user wrote, and nothing the user writes
+;;; can name it.
+(defn implementation-name [(name Code)] (-> Code)
+  (primitive/fresh-identifier (primitive/code-source name)))
+
 ;;; The names F's type parameters bind: `T` of `T` and of `(T Bound)`.
 (defn type-arguments [(f Code)] (-> Code)
   (let [out (primitive/code-list-new)]
@@ -290,6 +297,17 @@
                                                                          ".")
                                                   name)))
 
+;;; Whether OWNER, a definition as the compiler answers it, is the identifier
+;;; NAME of MODULE. An implementation is displayed as its function is and is
+;;; another identifier (`implementation-name`): the compiler answers with the
+;;; identifier, and this compares identity, not spelling.
+(defn names? [(owner Code) (module Code) (name Code)] (-> bool)
+  (primitive/bound-identifier=? owner
+                                (primitive/datum->syntax name
+                                                         (primitive/code-str (primitive/code-symbol (primitive/code-symbol module
+                                                                                                                           ".")
+                                                                                                    name)))))
+
 ;;; The live functions whose current implementation depends on MODULE.NAME, as
 ;;; their entries: the compiler's dependents, of which the ones that are current
 ;;; implementations are kept.
@@ -304,9 +322,8 @@
       (let [owner (primitive/code-nth (primitive/code-nth owners i) 0)]
         (for [k 0 (primitive/code-count entries)]
           (let [e (primitive/code-nth entries k)]
-            (when (same-text? owner
-                              (qualified (entry-module e)
-                                         (entry-implementation e)))
+
+            (when (names? owner (entry-module e) (entry-implementation e))
               (primitive/code-list-push! out e)
               0)))))
     (primitive/code-list-done out)))
@@ -385,7 +402,7 @@
             dname (entry-name e)]
         (unless (or (same-text? dname name) (submits? (.forms l) dname))
           (let [source (entry-source e)
-                implementation (numbered dname "--v")]
+                implementation (implementation-name dname)]
             (primitive/code-list-push! (.out l)
                                        `(retire-defn ~(entry-implementation e)))
             (primitive/code-list-push! (.out l)
@@ -409,7 +426,7 @@
   (-> i64)
   (let [name (primitive/code-nth f 1)
         module (.module l)
-        implementation (numbered name "--v")
+        implementation (implementation-name name)
         signature (signature-of f)
         known (entry-of (load entries) module name)
         same (and (entry? known) (same-text? (entry-signature known) signature))]
