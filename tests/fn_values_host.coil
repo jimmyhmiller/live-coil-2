@@ -1,0 +1,82 @@
+(module live.tests.fn-values-host)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as primitive)
+(import "coil.slice" :use *)
+(import "coil.str" :use *)
+(import "coil.jit" :as jit)
+
+; Function values, generic functions, struct parameters, named calls, deletion,
+; and what an edit reports.
+
+(defn edit [(s (ptr jit/JitSession)) (source (slice u8))] (-> i64)
+  (let [r (jit/jit-compile-with-entry! s source "(live/commit)")]
+    (when (!= r 0) (println "edit failed:\n{}\n{}" source (jit/jit-diagnostic s)))
+    r))
+
+(defn value [(s (ptr jit/JitSession)) (expression (slice u8))] (-> i64)
+  (jit/jit-compile-with-entry! s "(module app)" expression))
+
+;;; What the last edit reported.
+(defn report [(s (ptr jit/JitSession))] (-> (slice u8))
+  (let [at (value s "(primitive/cast i64 (data (live/last-report)))")
+        n (value s "(len (live/last-report))")]
+    (slice::new (primitive/cast (ptr u8) at) n)))
+
+(defn main [] (-> i64)
+  (let [(mut s) (jit/jit-session-new (malloc-allocator))]
+    (jit/jit-session-set-quiet! (mut s) true)
+    (assert (= (edit (mut s)
+                     "(module app) (import \"live\")
+       (import \"coil.primitive\" :as primitive)
+       (import \"coil.slice\" :use *)
+       (import \"coil.cc\" :as cc)
+       (defstruct Point [(x i64) (y i64)])
+       (defn area [(p Point) (k i64)] (-> i64) (* k (* (.x p) (.y p))))
+       (defn pick [T] [(a T) (b T)] (-> T) a)
+       (defn use-pick [] (-> i64) (pick 1 2))
+       (defn score [(x i64)] (-> i64) (+ x 1))
+       (defn* saved [] (-> (ptr (fnptr (cc/C) [i64] i64))) (primitive/alloc-static (fnptr (cc/C) [i64] i64)))
+       (defn* save [] (-> i64) (primitive/store! (saved) (primitive/fnptr-of score)) 0)
+       (defn* call-saved [(x i64)] (-> i64) (primitive/call-ptr (primitive/load (saved)) x))")
+               0))
+    (assert (= (report (mut s))
+               "((defined area) (defined pick) (defined use-pick) (defined score))"))
+    ; a struct by value, and a named call
+    (assert (= (value (mut s) "(area (Point :x 3 :y 4) 2)") 24))
+    (assert (= (value (mut s) "(area :p (Point :x 3 :y 4) :k 1)") 12))
+
+    ; a function value is the function's cell: it follows a redefinition
+    (assert (= (value (mut s) "(save)") 0))
+    (assert (= (value (mut s) "(call-saved 1)") 2))
+    (assert (= (edit (mut s) "(module app) (defn score [(x i64)] (-> i64) (+ x 10))") 0))
+    (assert (= (report (mut s)) "((redefined score))"))
+    (assert (= (value (mut s) "(call-saved 1)") 11))
+    ; and one of the old type keeps calling the function of that type
+    (assert (= (edit (mut s) "(module app) (defn score [(x i64) (y i64)] (-> i64) (+ x y))") 0))
+    (assert (= (report (mut s)) "((retyped score))"))
+    (assert (= (value (mut s) "(call-saved 1)") 11))
+    (assert (= (value (mut s) "(score 1 2)") 3))
+
+    ; a generic: an instance made before the edit runs the new body, and so does
+    ; one made after it
+    (assert (= (value (mut s) "(use-pick)") 1))
+    (assert (= (edit (mut s) "(module app) (defn pick [T] [(a T) (b T)] (-> T) b)") 0))
+    (assert (= (value (mut s) "(use-pick)") 2))
+    (assert (= (value (mut s) "(if (pick false true) 5 6)") 5))
+    (assert (= (edit (mut s) "(module app) (defn pick [T] [(a T) (b T)] (-> T) a)") 0))
+    (assert (= (value (mut s) "(use-pick)") 1))
+    (assert (= (value (mut s) "(if (pick false true) 5 6)") 6))
+
+    ; deleting a function pauses what calls it, and says so
+    (assert (= (edit (mut s) "(module app) (live/delete pick)") 0))
+    (assert (starts-with (report (mut s)) "((deleted pick) (paused use-pick "))
+    (value (mut s) "(pick 1 2)")
+    (assert (match (find (jit/jit-diagnostic (mut s)) "call to undefined function 'pick'")
+              (Some [_] true)
+              (None [] false)))
+    ; defining it again does not wake use-pick: that waits to be redefined itself
+    (assert (= (edit (mut s) "(module app) (defn pick [T] [(a T) (b T)] (-> T) b)") 0))
+    (assert (= (edit (mut s) "(module app) (defn use-pick [] (-> i64) (pick 1 2))") 0))
+    (assert (= (value (mut s) "(use-pick)") 2))
+    (println "values, generics, deletion, reports: ok")
+    0))

@@ -1,0 +1,64 @@
+(module live.tests.fn-recompile-host)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.slice" :use *)
+(import "coil.str" :use *)
+(import "coil.time" :as time)
+(import "coil.jit" :as jit)
+
+; SPEC.md A2: a caller that still typechecks after a callee's type changes is
+; recompiled, from its accepted source, and is not paused.
+; Coexist 18.5: a frame already running keeps the code it entered with, and the
+; old code it calls.
+
+(defn edit [(s (ptr jit/JitSession)) (source (slice u8))] (-> i64)
+  (jit/jit-compile-with-entry! s source "(live/commit)"))
+
+(defn value [(s (ptr jit/JitSession)) (expression (slice u8))] (-> i64)
+  (jit/jit-compile-with-entry! s "(module app)" expression))
+
+(defn nap [] (-> i64)
+  (match (time/sleep (time/Duration :sec 0 :nsec 300000000)) (Ok [_] 0) (Err [_] 1)))
+
+(defn main [] (-> i64)
+  (let [(mut s) (jit/jit-session-new (malloc-allocator))]
+    (jit/jit-session-set-quiet! (mut s) true)
+    (assert (= (edit (mut s)
+                     "(module app) (import \"live\")
+       (import \"coil.primitive\" :as primitive)
+       (import \"coil.thread\" :as thread)
+       (import \"coil.time\" :as time)
+       (defn scale [(x i64)] (-> i64) (* x 10))
+       (defn twice [] (-> i64) (+ (scale 2) (scale 2)))
+       (defn* go [] (-> (ptr i64)) (primitive/alloc-static i64))
+       (defn* answer [] (-> (ptr i64)) (primitive/alloc-static i64))
+       (defn slow [] (-> i64)
+         (let [before (scale 1)]
+           (loop (if (!= (primitive/load (go)) 0)
+                     (break)
+                     (do (time/sleep (time/Duration :sec 0 :nsec 10000000)) 0)))
+           (+ before (scale 1))))
+       (defn* worker [(arg (ptr i8))] (-> (ptr i8))
+         (primitive/store! (answer) (slow))
+         arg)
+       (defn* start [] (-> i64)
+         (primitive/cast i64
+                         (thread/Thread::spawn (primitive/alloc-static thread/Thread)
+                                               (primitive/fnptr-of worker)
+                                               (primitive/cast (ptr i8) 0))))")
+               0))
+    (assert (= (value (mut s) "(twice)") 40))
+    ; a frame of `slow` is running, between its two calls of scale
+    (assert (= (value (mut s) "(start)") 0))
+    (nap)
+    ; scale takes an i32 now and multiplies by 100. `twice` passes a literal,
+    ; which is an i32 as readily: it still typechecks, so it is recompiled
+    (assert (= (edit (mut s) "(module app) (defn scale [(x i32)] (-> i64) (* (primitive/cast i64 x) 100))") 0))
+    (assert (= (value (mut s) "(twice)") 400))
+    ; the running frame finishes in the code it entered with, calling the old scale
+    (assert (= (value (mut s) "(do (primitive/store! (go) 1) 0)") 0))
+    (nap)
+    (assert (= (value (mut s) "(primitive/load (answer))") 20))
+    ; and the next call of `slow` runs the recompiled one
+    (assert (= (value (mut s) "(slow)") 200))
+    (println "recompile and running frames: ok")
+    0))

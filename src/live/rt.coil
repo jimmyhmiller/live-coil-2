@@ -4,7 +4,7 @@
 (import "coil.primitive" :as primitive)
 (import "coil.sync" :as sync)
 
-(export publish-begin! publish-end! await-redefinition)
+(export publish-begin! publish-end! await-redefinition last-report)
 
 ;;; Every edit publishes its var cells while holding `lock` and then notifies
 ;;; `published`, so a thread waiting on a paused function sees a cell change it
@@ -38,9 +38,19 @@
       0)
     (must "live: the publish lock could not be taken" (lock! (field g lock)))))
 
-;;; The edit's cells are written: wake every thread waiting on a paused function.
-(defn publish-end! [] (-> i64)
+;;; What the last published edit did, as the text of a list of records such as
+;;; `(redefined f)`, `(recompiled g)` and `(paused h "why")`.
+(defn report-cell [] (-> (ptr (slice u8)))
+  (primitive/alloc-static (slice u8)))
+
+(defn last-report [] (-> (slice u8))
+  (primitive/load (report-cell)))
+
+;;; The edit's cells are written and REPORT says what it did: wake every thread
+;;; waiting on a paused function.
+(defn publish-end! [(report (slice u8))] (-> i64)
   (let [g (gate)]
+    (primitive/store! (report-cell) report)
     (must "live: waiting threads could not be notified"
           (notify-all! (field g published)))
     (must "live: the publish lock could not be released"
