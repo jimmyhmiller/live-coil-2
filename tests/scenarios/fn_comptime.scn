@@ -1,3 +1,20 @@
+;;@ scenario fn.body @ f.comptime: a compile-time value computed with the function keeps its old value ("Keeps old value")
+;;@ edit
+(module app) (import "live")
+(defn build [(x i64)] (-> i64) (* x 3))
+(const TABLE i64 (comptime (build 2)))
+(defn read [] (-> i64) TABLE)
+;;@ expect (read) = 6
+;;@ edit
+(module app)
+(defn build [(x i64)] (-> i64) (* x 5))
+;;@ expect (read) = 6
+;;@ expect (build 2) = 10
+;;@ edit
+(module app)
+(const LATER i64 (comptime (build 2)))
+(defn read2 [] (-> i64) LATER)
+;;@ expect (read2) = 10
 ;;@ scenario D: first body uses *, comptime, redefine with +
 ;;@ edit
 (module app) (import "live")

@@ -1,0 +1,79 @@
+;;@ scenario impl.method.body: an inherent method's body is redefined; a caller compiled before runs it (an impl edit that only changes bodies is function redefinitions)
+;;@ edit
+(module app) (import "live")
+(defstruct Point [(x i64) (y i64)])
+(impl Point
+  (total [(p Point)] (-> i64) (+ (.x p) (.y p)))
+  (origin [] (-> Point) (Point :x 0 :y 0)))
+(defn use [] (-> i64) (total (Point :x 3 :y 4)))
+;;@ report ((defined total) (defined origin) (defined use))
+;;@ expect (use) = 7
+;;@ edit
+(module app)
+(impl Point
+  (total [(p Point)] (-> i64) (* (.x p) (.y p)))
+  (origin [] (-> Point) (Point :x 1 :y 1)))
+;;@ report ((redefined total) (redefined origin))
+;;@ expect (use) = 12
+;;@ expect (total (Point::origin)) = 1
+
+;;@ scenario impl.method.body @ f.dyn: reached through a trait object made before the edit (coexist 18.3)
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(deftrait Area [Self] (area [(self (ptr Self))] (-> i64)))
+(defstruct Square [(side i64)])
+(impl Area Square (area [(self (ptr Square))] (-> i64) (* (.side self) (.side self))))
+(defn* shape [] (-> (ptr Square)) (primitive/alloc-static Square))
+(defn through-dyn [(a (dyn Area))] (-> i64) (area a))
+(defn measure [] (-> i64)
+  (primitive/store! (primitive/field (shape) side) 3)
+  (through-dyn (primitive/make-dyn Area (shape))))
+;;@ expect (measure) = 9
+;;@ edit
+(module app)
+(impl Area Square (area [(self (ptr Square))] (-> i64) (* 4 (.side self))))
+;;@ report ((redefined area))
+;;@ expect (measure) = 12
+
+;;@ scenario impl.method.sig: a method's signature changes; a caller that no longer typechecks pauses (A1), one that does is recompiled (A2)
+;;@ edit
+(module app) (import "live")
+(defstruct Point [(x i64) (y i64)])
+(impl Point (scaled [(p Point) (k i64)] (-> i64) (* k (.x p))))
+(defn use [] (-> i64) (scaled (Point :x 3 :y 4) 2))
+(defn other [] (-> i64) 5)
+;;@ expect (use) = 6
+;;@ edit
+(module app)
+(impl Point (scaled [(p Point)] (-> i64) (.x p)))
+;;@ reports (retyped scaled) (paused use "in 'app.use':
+;;@ expect (other) = 5
+;;@ expect (scaled (Point :x 3 :y 4)) = 3
+;;@ edit
+(module app)
+(defn use [] (-> i64) (scaled (Point :x 3 :y 4)))
+;;@ expect (use) = 3
+
+;;@ scenario impl.generic.body: a generic impl's method, at an instance made before the edit and one made after
+;;@ edit
+(module app) (import "live")
+(defstruct Box [T] [(v T)])
+(impl [T] (Box T) (pick [(b (Box T)) (other T)] (-> T) (.v b)))
+(defn use [] (-> i64) (pick (Box :v 1) 2))
+;;@ expect (use) = 1
+;;@ edit
+(module app)
+(impl [T] (Box T) (pick [(b (Box T)) (other T)] (-> T) other))
+;;@ expect (use) = 2
+;;@ expect (if (pick (Box :v false) true) 1 0) = 1
+
+;;@ scenario impl.method.fails: a method body that does not typecheck is rejected, and nothing changes
+;;@ edit
+(module app) (import "live")
+(defstruct Point [(x i64) (y i64)])
+(impl Point (total [(p Point)] (-> i64) (+ (.x p) (.y p))))
+;;@ reject argument 2 to '+' has type bool but expected i64
+(module app)
+(impl Point (total [(p Point)] (-> i64) (+ (.x p) true)))
+;;@ expect (total (Point :x 3 :y 4)) = 7

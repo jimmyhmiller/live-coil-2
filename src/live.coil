@@ -263,31 +263,28 @@
         (primitive/code-list-push! out binder)))
     (primitive/code-list-done out)))
 
-;;; The function type of F's cell: `(fnptr-of IMPLEMENTATION)`'s, which takes a
-;;; struct, sum or array by reference.
-(defn cell-type [(m Code) (f Code)] (-> Code)
-  (let [params (primitive/code-nth f (params-at f))
-        types (primitive/code-list-new)]
-    (for [i 0 (primitive/code-count params)]
-      (primitive/code-list-push! types
-                                 (reload/rr-abi-param-type m
-                                                           (reload/rr-param-type (primitive/code-nth params
-                                                                                                     i)))))
-    `(fnptr (cc/C) [~@(primitive/code-list-done types)]
-            ~(primitive/code-nth (primitive/code-nth f (+ (params-at f) 1)) 1))))
-
 ;;; `(defn IMPLEMENTATION …)`: F under the name its cell holds it by.
 (defn implementation-of [(implementation Code) (f Code)] (-> Code)
   `(defn ~implementation ~@(reload/rr-body f 2 (primitive/code-count f))))
 
+;;; The address of IMPLEMENTATION, an implementation of F, as a cell holds it.
+(defn code-of [(implementation Code) (f Code)] (-> Code)
+  `(primitive/cast (ptr i8)
+                   (primitive/fnptr-of ~implementation ~@(instance-of f))))
+
 ;;; The accessor of F's cell: static storage, one per instance of a generic,
-;;; that starts out holding IMPLEMENTATION.
-(defn cell-of [(m Code) (cell Code) (implementation Code) (f Code)] (-> Code)
-  (let [type (cell-type m f)]
-    `(defn ~cell ~@(type-parameters f) [] (-> (ptr ~type))
-       (primitive/alloc-static ~type
-                               (primitive/fnptr-of ~implementation
-                                                   ~@(instance-of f))))))
+;;; that starts out holding IMPLEMENTATION's address.
+(defn cell-of [(cell Code) (implementation Code) (f Code)] (-> Code)
+  `(defn ~cell ~@(type-parameters f) [] (-> (ptr (ptr i8)))
+     (primitive/alloc-static (ptr i8) ~(code-of implementation f))))
+
+;;; A call of what the cell named CELL holds, as the function named SELF with F's
+;;; signature calls it: the address is called as a function of SELF's own type
+;;; (`live.rt/held`), which is the type of every implementation the cell holds.
+(defn call-through [(cell Code) (self Code) (f Code)] (-> Code)
+  `(primitive/call-ptr (rt/held (primitive/fnptr-of ~self ~@(instance-of f))
+                                (~cell ~@(instance-of f)))
+                       ~@(arguments f)))
 
 ;;; F as its callers name it: a call through its cell.
 (defn stub-of [(cell Code) (f Code)] (-> Code)
@@ -296,8 +293,7 @@
      ~@(type-parameters f)
      ~(primitive/code-nth f (params-at f))
      ~(primitive/code-nth f (+ (params-at f) 1))
-     (primitive/call-ptr (primitive/load (~cell ~@(instance-of f)))
-                         ~@(arguments f))))
+     ~(call-through cell (primitive/code-nth f 1) f)))
 
 ;;; MODULE.NAME, as the compiler names a definition.
 (defn qualified [(module Code) (name Code)] (-> Code)
@@ -316,13 +312,14 @@
                                                                                                                            ".")
                                                                                                     name)))))
 
-;;; The live functions whose current implementation depends on MODULE.NAME, as
-;;; their entries: the compiler's dependents, of which the ones that are current
-;;; implementations are kept.
-(defn dependent-entries [(entries Code) (module Code) (name Code)] (-> Code)
+;;; The live functions and methods whose current implementation depends on
+;;; TARGET, a definition as the compiler names it, as their entries: the
+;;; compiler's dependents, of which the ones that are current implementations
+;;; are kept.
+(defn dependent-entries [(entries Code) (target Code)] (-> Code)
   (let [out (primitive/code-list-new)
         owners
-          (match (meta/dependents (qualified module name))
+          (match (meta/dependents target)
             (primitive/Answer [records] records)
             (primitive/NotInProgram [] `())
             (primitive/NoProgram [] `()))]
@@ -336,17 +333,114 @@
               0)))))
     (primitive/code-list-done out)))
 
-;;; Whether M defines or deletes the live function NAME in this submission.
-(defn submits? [(m Code) (name Code)] (-> bool)
-  (let [(mut found) false]
+;;; The keys of the live functions and methods M defines or deletes in this
+;;; submission: what it does not also check again as dependents.
+(defn submitted-keys [(m Code)] (-> Code)
+  (let [out (primitive/code-list-new)]
     (for [i 1 (primitive/code-count m)]
       (let [f (primitive/code-nth m i)]
-        (when (or (and (live-defn? f) (same-text? (primitive/code-nth f 1) name))
-                  (and (delete-form? f)
-                       (same-text? (primitive/code-nth f 1) name)))
-          (set! found true)
-          0)))
+        (cond (or (live-defn? f) (delete-form? f))
+                (do (primitive/code-list-push! out (primitive/code-nth f 1)) 0)
+              (impl-form? f)
+                (for [k (impl-methods-at f) (primitive/code-count f)]
+                  (primitive/code-list-push! out
+                                             (method-key f
+                                                         (primitive/code-nth (primitive/code-nth f
+                                                                                                 k)
+                                                                             0))))
+              :else 0)))
+    (primitive/code-list-done out)))
+
+(defn submits? [(keys Code) (key Code)] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (primitive/code-count keys)]
+      (when (same-text? (primitive/code-nth keys i) key) (set! found true) 0))
     (load found)))
+
+; ---- impls ---------------------------------------------------------------------
+; `(impl [T…]? Trait? Type (METHOD [PARAM…] (-> RET) BODY…)…)`. A method is live
+; as a function is: the method in the impl is the stub, and its cell holds an
+; implementation, a function with the method's parameters and body. Its entry's
+; source is that function as a `defn`, so everything above reads a method as it
+; reads a function; its key is the method's name and the impl's header.
+
+(defn method-form? [(x Code)] (-> bool)
+  (and (primitive/code-list? x)
+       (>= (primitive/code-count x) 3)
+       (primitive/code-sym? (primitive/code-nth x 0))
+       (primitive/code-vector? (primitive/code-nth x 1))
+       (let [ret (primitive/code-nth x 2)]
+         (and (primitive/code-list? ret)
+              (> (primitive/code-count ret) 0)
+              (primitive/code-eq (primitive/code-nth ret 0) `->)))))
+
+(defn impl-form? [(f Code)] (-> bool)
+  (and (primitive/code-list? f)
+       (> (primitive/code-count f) 2)
+       (primitive/code-eq (primitive/code-nth f 0) `impl)))
+
+;;; Where F's header begins after its type parameters, if it has any.
+(defn impl-header-at [(f Code)] (-> i64)
+  (if (primitive/code-vector? (primitive/code-nth f 1)) 2 1))
+
+;;; Whether the impl F has no trait: its header is a type alone.
+(defn inherent? [(f Code)] (-> bool)
+  (let [at (impl-header-at f)]
+    (or (>= (+ at 1) (primitive/code-count f))
+        (method-form? (primitive/code-nth f (+ at 1))))))
+
+;;; Where F's methods begin.
+(defn impl-methods-at [(f Code)] (-> i64)
+  (+ (impl-header-at f) (if (inherent? f) 1 2)))
+
+;;; The key of the method NAME of the impl F: unique to the impl's header.
+(defn method-key [(f Code) (name Code)] (-> Code)
+  (primitive/syntax->datum (primitive/code-symbol (primitive/code-symbol name
+                                                                         " of ")
+                                                  (primitive/code-source `(~@(reload/rr-body f
+                                                                                             1
+                                                                                             (impl-methods-at f)))))))
+
+;;; The method M of the impl F as a function: `(defn NAME [T…]? PARAMS RET BODY…)`
+;;; with the impl's type parameters.
+(defn method-definition [(f Code) (m Code)] (-> Code)
+  `(defn ~(primitive/code-nth m 0)
+     ~@(if (= (impl-header-at f) 2) `(~(primitive/code-nth f 1)) `())
+     ~@(reload/rr-body m 1 (primitive/code-count m))))
+
+;;; The forms that retire the impl F declares, as an accepted impl is replaced.
+(defn impl-retirement [(f Code)] (-> Code)
+  `(~(if (inherent? f) `retire-inherent `retire-impl)
+      ~@(reload/rr-body f 1 (impl-methods-at f))))
+
+;;; The compiler's name for the method NAME of the impl F, which is how it
+;;; answers a method as a dependency: `inherent$TYPE$NAME`, or
+;;; `TRAIT$TYPE$NAME`, with TYPE and TRAIT qualified. An empty list when the
+;;; type or trait is not one the session has accepted, and so has no dependents.
+(defn method-target [(f Code) (name Code)] (-> Code)
+  (let [at (impl-header-at f)
+        type-form (primitive/code-nth f (if (inherent? f) at (+ at 1)))
+        type-head
+          (if (primitive/code-list? type-form)
+              (primitive/code-nth type-form 0)
+              type-form)]
+    (match (primitive/code-type-ref type-head)
+      (primitive/NamesNoType [] `())
+      (primitive/NamesType [type]
+                           (if (inherent? f)
+                               `(~(primitive/syntax->datum (primitive/code-symbol (primitive/code-symbol (primitive/code-symbol "inherent$"
+                                                                                                                                type)
+                                                                                                         "$")
+                                                                                  name)))
+                               (match (primitive/code-decl (primitive/code-nth f at))
+                                 (primitive/Declared [_ _ trait _]
+                                                     `(~(primitive/syntax->datum (primitive/code-symbol (primitive/code-symbol (primitive/code-symbol (primitive/code-symbol trait
+                                                                                                                                                             "$")
+                                                                                                                                      type)
+                                                                                                               "$")
+                                                                                        name))))
+                                 (primitive/DeclUnresolved [] `())
+                                 (primitive/DeclAmbiguous [] `())))))))
 
 ;;; The type arguments of each instance of the generic NAME the session has
 ;;; made, as vectors: the compiler's report of its specializations.
@@ -373,7 +467,11 @@
    (out CodeBuilder)
    (updates CodeBuilder)
    (recheck CodeBuilder)
-   (report CodeBuilder)])
+   (report CodeBuilder)
+   ; the keys this submission defines or deletes itself
+   (submitted Code)
+   ; how many method cells this module's lowering has named
+   (cells i64)])
 
 ;;; The updates that put IMPLEMENTATION in the cell named CELL of a live
 ;;; function whose definition is F: one store, or for a generic one for each
@@ -385,44 +483,49 @@
       (let [instances (instances-of cell)]
         (primitive/code-list-push! (.out l) `(retire-defn ~cell))
         (primitive/code-list-push! (.out l)
-                                   (cell-of (.forms l) cell implementation f))
+                                   (cell-of cell implementation f))
         (for [i 0 (primitive/code-count instances)]
           (let [instance (primitive/code-nth instances i)]
             (primitive/code-list-push! (.updates l)
                                        `(primitive/store! (~cell ~instance)
-                                                          (primitive/fnptr-of ~implementation
-                                                                              ~instance)))))
+                                                          (primitive/cast (ptr i8)
+                                                                          (primitive/fnptr-of ~implementation
+                                                                                              ~instance))))))
         0)
       (do
         (primitive/code-list-push! (.updates l)
                                    `(primitive/store! (~cell)
-                                                      (primitive/fnptr-of ~implementation)))
+                                                      (primitive/cast (ptr i8)
+                                                                      (primitive/fnptr-of ~implementation))))
         0)))
 
-;;; Add the dependents of MODULE.NAME, whose stub this edit retires, to the
-;;; submission again from their accepted source, each as a new implementation
-;;; its cell is to hold; the checker then says which still typecheck.
-(defn recheck-dependents! [(l (ptr Lowering)) (entries (mut Code)) (name Code)]
-  (-> i64)
-  (let [dependents (dependent-entries (load entries) (.module l) name)]
+;;; Add the dependents of TARGET, a stub this edit retires, to the submission
+;;; again from their accepted source, each as a new implementation its cell is
+;;; to hold; the checker then says which still typecheck. SELF is the key of
+;;; the definition being edited, which is not its own dependent.
+(defn recheck-dependents! [(l (ptr Lowering))
+                           (entries (mut Code))
+                           (target Code)
+                           (self Code)] (-> i64)
+  (let [dependents (dependent-entries (load entries) target)]
     (for [d 0 (primitive/code-count dependents)]
       (let [e (primitive/code-nth dependents d)
-            dname (entry-name e)]
-        (unless (or (same-text? dname name) (submits? (.forms l) dname))
+            key (entry-name e)]
+        (unless (or (same-text? key self) (submits? (.submitted l) key))
           (let [source (entry-source e)
-                implementation (implementation-name dname)]
+                implementation (implementation-name (primitive/code-nth source 1))]
             (primitive/code-list-push! (.out l)
                                        `(retire-defn ~(entry-implementation e)))
             (primitive/code-list-push! (.out l)
                                        (implementation-of implementation source))
             (install! l (entry-cell e) implementation source)
             (primitive/code-list-push! (.recheck l)
-                                       `(~(.module l) ~implementation ~dname))
+                                       `(~(entry-module e) ~implementation ~key))
             (set! entries
                   (entries-with (load entries)
-                                (.module l)
-                                dname
-                                `(~(.module l) ~dname
+                                (entry-module e)
+                                key
+                                `(~(entry-module e) ~key
                                    ~implementation
                                    ~(entry-signature e)
                                    ~source
@@ -459,10 +562,10 @@
           ; against the old ones keeps them, and what they hold.
           (when (entry? known)
             (primitive/code-list-push! (.out l) `(retire-defn ~name))
-            (recheck-dependents! l (mut entries) name)
+            (recheck-dependents! l (mut entries) (qualified module name) name)
             0)
           (primitive/code-list-push! (.out l)
-                                     (cell-of (.forms l) cell implementation f))
+                                     (cell-of cell implementation f))
           (primitive/code-list-push! (.out l) (stub-of cell f))
           (primitive/code-list-push! (.report l)
                                      (if (entry? known)
@@ -488,10 +591,167 @@
           (primitive/code-list-push! (.out l) `(retire-defn ~name))
           (primitive/code-list-push! (.out l)
                                      `(retire-defn ~(entry-implementation known)))
-          (recheck-dependents! l (mut entries) name)
+          (recheck-dependents! l
+                               (mut entries)
+                               (qualified (.module l) name)
+                               name)
           (primitive/code-list-push! (.report l) `(deleted ~name))
           (set! entries (entries-with (load entries) (.module l) name `()))
           0)))
+  0)
+
+;;; The entries of ENTRIES that are methods of the impl F.
+(defn impl-entries [(entries Code) (module Code) (f Code)] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (for [i 0 (primitive/code-count entries)]
+      (let [e (primitive/code-nth entries i)
+            name (primitive/code-nth (entry-source e) 1)]
+        (when (and (same-text? (entry-module e) module)
+                   (same-text? (entry-name e) (method-key f name)))
+          (primitive/code-list-push! out e)
+          0)))
+    (primitive/code-list-done out)))
+
+;;; A name for the cell of a method called NAME: methods of different impls
+;;; share names, so it also carries how many this submission has named.
+(defn method-cell-name [(l (ptr Lowering)) (name Code)] (-> Code)
+  (set! (.cells l) (+ (.cells l) 1))
+  (numbered (primitive/code-symbol (primitive/code-symbol name "--method")
+                                   (primitive/int->str (.cells l)))
+            "--cell"))
+
+;;; The method NAME of the impl F as its callers dispatch to it: a call through
+;;; its cell.
+;;; The name of the function that stands for the type of what the method cell
+;;; named CELL holds.
+(defn method-type-name [(cell Code)] (-> Code)
+  (primitive/syntax->datum (primitive/code-symbol cell "--type")))
+
+;;; A function with DEFINITION's signature that is never called. A stub reads
+;;; its cell as a function of its own type by pointing at itself; a method
+;;; cannot be pointed at, so a method's stub points at this, which lives as long
+;;; as the cell does.
+(defn method-type [(cell Code) (definition Code)] (-> Code)
+  `(defn ~(method-type-name cell)
+     ~@(type-parameters definition)
+     ~(primitive/code-nth definition (params-at definition))
+     ~(primitive/code-nth definition (+ (params-at definition) 1))
+     (panic "live: a function that only stands for a method cell's type was called")))
+
+(defn method-stub [(cell Code) (definition Code)] (-> Code)
+  `(~(primitive/code-nth definition 1)
+      ~(primitive/code-nth definition (params-at definition))
+      ~(primitive/code-nth definition (+ (params-at definition) 1))
+      ~(call-through cell (method-type-name cell) definition)))
+
+;;; Lower the impl F. When it has the methods the accepted impl of its header
+;;; has, each with the signature it had, the edit changes bodies only: each
+;;; cell is given its new implementation and the impl stays. Otherwise the impl
+;;; is declared again, with a stub for each method: a method whose signature is
+;;; unchanged keeps its cell, and what depended on one that changed or is gone
+;;; is checked again.
+(defn lower-impl! [(l (ptr Lowering)) (entries (mut Code)) (f Code)] (-> i64)
+  (let [module (.module l)
+        first (impl-methods-at f)
+        known (impl-entries (load entries) module f)
+        (mut bodies-only)
+          (= (primitive/code-count known) (- (primitive/code-count f) first))
+        stubs (primitive/code-list-new)]
+    (for [k first (primitive/code-count f)]
+      (let [m (primitive/code-nth f k)
+            e (entry-of (load entries) module (method-key f (primitive/code-nth m 0)))]
+        (unless (and (method-form? m)
+                     (entry? e)
+                     (same-text? (entry-signature e)
+                                 (signature-of (method-definition f m))))
+          (set! bodies-only false)
+          0)))
+    (unless (load bodies-only)
+      (when (> (primitive/code-count known) 0)
+        (primitive/code-list-push! (.out l) (impl-retirement f))
+        0)
+      ; a method the accepted impl had and this one lacks is deleted
+      (for [i 0 (primitive/code-count known)]
+        (let [e (primitive/code-nth known i)
+              name (primitive/code-nth (entry-source e) 1)
+              (mut kept) false]
+          (for [k first (primitive/code-count f)]
+            (when (same-text? (primitive/code-nth (primitive/code-nth f k) 0) name)
+              (set! kept true)
+              0))
+          (unless (load kept)
+            (primitive/code-list-push! (.out l)
+                                       `(retire-defn ~(entry-implementation e)))
+            (let [target (method-target f name)]
+              (when (> (primitive/code-count target) 0)
+                (recheck-dependents! l
+                                     (mut entries)
+                                     (primitive/code-nth target 0)
+                                     (entry-name e))
+                0))
+            (primitive/code-list-push! (.report l) `(deleted ~name))
+            (set! entries (entries-with (load entries) module (entry-name e) `()))
+            0)))
+      0)
+    (for [k first (primitive/code-count f)]
+      (let [m (primitive/code-nth f k)]
+        (if (not (method-form? m))
+            (do
+              (primitive/report m "live: an impl holds methods, each a name, its parameters, its return and its body")
+              0)
+            (let [name (primitive/code-nth m 0)
+                  key (method-key f name)
+                  definition (method-definition f m)
+                  signature (signature-of definition)
+                  implementation (implementation-name name)
+                  e (entry-of (load entries) module key)
+                  same (and (entry? e) (same-text? (entry-signature e) signature))
+                  cell (if same (entry-cell e) (method-cell-name l name))]
+              (primitive/code-list-push! (.out l)
+                                         (implementation-of implementation definition))
+              (when (entry? e)
+                (primitive/code-list-push! (.out l)
+                                           `(retire-defn ~(entry-implementation e)))
+                0)
+              (if same
+                  (do
+                    (install! l cell implementation definition)
+                    (primitive/code-list-push! (.report l) `(redefined ~name))
+                    0)
+                  (do
+                    (when (entry? e)
+                      (let [target (method-target f name)]
+                        (when (> (primitive/code-count target) 0)
+                          (recheck-dependents! l
+                                               (mut entries)
+                                               (primitive/code-nth target 0)
+                                               key)
+                          0))
+                      0)
+                    (primitive/code-list-push! (.out l)
+                                               (cell-of cell
+                                                        implementation
+                                                        definition))
+                    (primitive/code-list-push! (.out l)
+                                               (method-type cell definition))
+                    (primitive/code-list-push! (.report l)
+                                               (if (entry? e)
+                                                   `(retyped ~name)
+                                                   `(defined ~name)))
+                    0))
+              (primitive/code-list-push! stubs (method-stub cell definition))
+              (set! entries
+                    (entries-with (load entries)
+                                  module
+                                  key
+                                  `(~module ~key ~implementation ~signature ~definition
+                                      ~cell)))
+              0))))
+    (unless (load bodies-only)
+      (primitive/code-list-push! (.out l)
+                                 `(impl ~@(reload/rr-body f 1 first)
+                                    ~@(primitive/code-list-done stubs)))
+      0))
   0)
 
 ;;; The text the transaction entry is lowered with where it reports what the
@@ -512,13 +772,16 @@
             :out (primitive/code-list-new)
             :updates (primitive/code-list-new)
             :recheck recheck
-            :report report)]
+            :report report
+            :submitted (submitted-keys m)
+            :cells 0)]
     (primitive/code-list-push! (.out l) (.module l))
     (for [i 1 (primitive/code-count m)]
       (let [f (primitive/code-nth m i)]
         (cond (commit-entry? f) 0
               (delete-form? f) (lower-deletion! (mut l) (mut entries) f)
               (live-defn? f) (lower-definition! (mut l) (mut entries) f)
+              (impl-form? f) (lower-impl! (mut l) (mut entries) f)
               :else (do (primitive/code-list-push! (.out l) f) 0))))
     ; the entry: publish every cell this edit writes, under the gate
     (for [i 1 (primitive/code-count m)]
@@ -596,22 +859,17 @@
 
 ;;; F, the checked definition of an implementation, as a pause: it parks the
 ;;; calling thread until the cell of the live function E holds something else,
-;;; then calls through the cell (A1). It has F's signature, so the cell keeps
-;;; the type it had.
+;;; then calls what it holds (A1). It has F's signature, so it is a function the
+;;; cell may hold.
 (defn pause-of [(f Code) (e Code)] (-> Code)
   (let [implementation (primitive/code-nth f 1)
         source (entry-source e)
         instance (instance-of source)]
     `(~@(reload/rr-body f 0 (+ (params-at f) 2))
         (do
-          (rt/await-redefinition (primitive/cast (ptr i64)
-                                                 (~(entry-cell e) ~@instance))
-                                 (primitive/cast i64
-                                                 (primitive/cast (ptr i8)
-                                                                 (primitive/fnptr-of ~implementation
-                                                                                     ~@instance))))
-          (primitive/call-ptr (primitive/load (~(entry-cell e) ~@instance))
-                              ~@(arguments source))))))
+          (rt/await-redefinition (~(entry-cell e) ~@instance)
+                                 ~(code-of implementation source))
+          ~(call-through (entry-cell e) implementation source)))))
 
 ;;; F with the report's placeholder replaced by TEXT, a string.
 (defn with-report [(f Code) (text Code)] (-> Code)
@@ -651,7 +909,12 @@
                                            (if (= (primitive/code-count r) 0)
                                                f
                                                (let [error (first-error f)
-                                                     name (primitive/code-nth r 2)]
+                                                     key (primitive/code-nth r 2)
+                                                     name
+                                                       (primitive/code-nth (entry-source (entry-of entries
+                                                                                                   module
+                                                                                                   key))
+                                                                           1)]
                                                  (if (= (primitive/code-count error)
                                                         0)
                                                      (do
@@ -665,7 +928,7 @@
                                                        (pause-of f
                                                                  (entry-of entries
                                                                            module
-                                                                           name)))))))))
+                                                                           key)))))))))
             (primitive/code-list-push! pending (primitive/code-list-done forms))))
         (let [done (primitive/code-list-done pending)
               words (primitive/code-source (primitive/code-list-done report))
