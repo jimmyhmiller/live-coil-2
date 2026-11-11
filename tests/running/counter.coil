@@ -1,0 +1,34 @@
+;;; A live program for tests/running: it counts until it is told to stop, and
+;;; prints what `step` answers each time round.
+(module counter)
+(import "live")
+(import "live.nrepl")
+(import "coil.io" :use *)
+(import "coil.time" :as time)
+
+(defn step [] (-> i64)
+  1)
+
+(defn running? [] (-> bool)
+  true)
+
+(defn pause-briefly [] (-> i64)
+  (match (time/Duration::millis 20)
+    (Ok [d] (do (time/sleep d) 0))
+    (Err [_] 0)))
+
+(defn main [] (-> i64)
+  (let [port (live/start-nrepl! "127.0.0.1" 0)
+        (mut total) 0]
+    (if (< port 0)
+        1
+        (do
+          (println "serving {}" port)
+          (loop (if (running?)
+                    (do
+                      (set! total (+ (load total) (step)))
+                      (println "step {}" (step))
+                      (pause-briefly))
+                    (break)))
+          (println "stopped at {}" (load total))
+          0))))

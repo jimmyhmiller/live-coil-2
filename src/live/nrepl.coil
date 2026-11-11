@@ -1,0 +1,571 @@
+;;; The nREPL transport of a live program (SPEC.md A3): bencode over loopback
+;;; TCP. A definition sent to it is one edit of the running program. An
+;;; expression runs on a thread of its own, against the program as it is.
+;;;
+;;; The program was built with `coil build --emit-state`, which wrote the
+;;; compiler state the build's session served. The first request makes a
+;;; session and gives it that state, so each edit is compiled as the next
+;;; submission of the session that compiled the program.
+(module live.nrepl)
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.slice" :use *)
+(import "coil.str" :use *)
+(import "coil.io" :use *)
+(import "coil.fs" :as fs)
+(import "coil.os" :as os)
+(import "coil.mem" :as mem)
+(import "coil.socket" :as socket)
+(import "coil.thread" :as thread)
+(import "coil.sync" :as sync)
+(import "coil.jit" :as jit)
+(import "live.bencode" :use *)
+(import "live.rt" :as rt)
+
+(export start!)
+
+;;; The one server of the process.
+(defstruct Server
+  [(listener socket/TcpListener)
+   ; held while the session compiles: one submission at a time
+   (lock sync/Mutex)
+   (session jit/JitSession)
+   ; whether the session exists and has the program's state
+   (adopted bool)
+   ; why it does not, when making it failed
+   (unavailable (slice u8))
+   ; the module a form is submitted to when its request names none
+   (module (slice u8))
+   ; how many expressions have been compiled: each has a name of its own
+   (expressions i64)])
+
+(defn server [] (-> (ptr Server))
+  (primitive/alloc-static Server))
+
+;;; A client. Its reader thread and every expression of its still running use
+;;; it; the last to finish closes it.
+(defstruct Connection
+  [(socket socket/TcpConnection)
+   ; held while a reply is written, and while `users` changes
+   (lock sync/Mutex)
+   (users i64)])
+
+(defn must [(what Code) (r Code)] (-> Code)
+  `(match ~r
+     (Ok [value] value)
+     (Err [_] (panic ~what))))
+
+;;; X, Y and Z joined, owned by A.
+(defn text3 [(a (dyn Allocator)) (x (slice u8)) (y (slice u8)) (z (slice u8))]
+  (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (push-str! (mut out) x)
+    (push-str! (mut out) y)
+    (push-str! (mut out) z)
+    (finish! (mut out))))
+
+(defn copy [(text (slice u8))] (-> (slice u8))
+  (text3 (alloc/malloc-allocator) text "" ""))
+
+;;; N bytes from A.
+(defn bytes! [(a (dyn Allocator)) (n i64)] (-> (slice u8))
+  (match (alloc/alloc-bytes a n 1)
+    (Some [memory] memory)
+    (None [] (panic "live.nrepl: out of memory"))))
+
+; ---- where the program's state is ------------------------------------------------
+
+(defn self-path-abi [] (-> Code)
+  (os/os-pick
+    `(do
+       (extern readlink :as "readlink" :cc (cc/C) [(ptr i8) (ptr i8) u64] (-> i64))
+       ;;; The path of the running executable, or "" when it cannot be read.
+       (defn ~(primitive/syntax->datum `self-path) [(a (dyn Allocator))] (-> (slice u8))
+         (let [buffer (bytes! a 4096)
+               n (readlink c"/proc/self/exe" (primitive/cast (ptr i8) (data buffer)) 4096)]
+           (if (<= n 0) "" (subslice buffer 0 n)))))
+    `(do
+       (extern _NSGetExecutablePath :as "_NSGetExecutablePath" :cc (cc/C) [(ptr i8) (ptr u32)] (-> i32))
+       ;;; The path of the running executable, or "" when it cannot be read.
+       (defn ~(primitive/syntax->datum `self-path) [(a (dyn Allocator))] (-> (slice u8))
+         (let [buffer (bytes! a 4096)
+               (mut size) (: 4096 u32)]
+           (if (!= (_NSGetExecutablePath (primitive/cast (ptr i8) (data buffer))
+                                         (mut size))
+                   (: 0 i32))
+               ""
+               (from-cstr (primitive/cast (ptr i8) (data buffer)))))))
+    (primitive/error "live.nrepl serves a native program")))
+
+(self-path-abi)
+
+;;; The file `coil build --emit-state` wrote for this program: the path in
+;;; `LIVE_STATE` when it is set, else the executable's own path with `.state`.
+(defn state-path [(a (dyn Allocator))] (-> (slice u8))
+  (match (os/get-env a "LIVE_STATE")
+    (Ok [found]
+        (match found
+          (Some [text] (.bytes text))
+          (None [] (text3 a (self-path a) ".state" ""))))
+    (Err [_] (text3 a (self-path a) ".state" ""))))
+
+;;; Make the session and give it the program's state, once. Called with the
+;;; server's lock held. False, with `unavailable` saying why, when it cannot.
+(defn ready? [(s (ptr Server))] (-> bool)
+  (cond (.adopted s) true
+        (> (len (.unavailable s)) 0) false
+        :else
+          (let [a (alloc/malloc-allocator)
+                path (state-path a)]
+            (match (fs/read-file a path)
+              (Err [_]
+                   (do
+                     (set! (.unavailable s)
+                           (text3 a
+                                     "live: the program's compiler state is not at "
+                                     path
+                                     "; build the program with `coil build --emit-state` (or set LIVE_STATE)"))
+                     false))
+              (Ok [bytes]
+                  (do
+                    (set! (.session s) (jit/jit-session-new a))
+                    (jit/jit-session-set-quiet! (field s session) true)
+                    (if (= (jit/jit-session-adopt! (field s session) bytes) 0)
+                        (do (set! (.adopted s) true) true)
+                        (do
+                          (set! (.unavailable s)
+                                (text3 a
+                                          "live: the compiler state at "
+                                          path
+                                          (text3 a
+                                                 " is not this program's: "
+                                                 (jit/jit-diagnostic (field s
+                                                                            session))
+                                                 "")))
+                          false))))))))
+
+; ---- replies -----------------------------------------------------------------------
+
+(defn retain! [(c (ptr Connection))] (-> i64)
+  (must "live.nrepl: a connection's lock could not be taken" (lock! (field c lock)))
+  (set! (.users c) (+ (.users c) 1))
+  (must "live.nrepl: a connection's lock could not be released"
+        (unlock! (field c lock))))
+
+;;; One user of C is done; the last closes it.
+(defn release! [(c (ptr Connection))] (-> i64)
+  (must "live.nrepl: a connection's lock could not be taken" (lock! (field c lock)))
+  (set! (.users c) (- (.users c) 1))
+  (let [last (= (.users c) 0)]
+    (when last (socket/TcpConnection::close! (field c socket)) 0)
+    (must "live.nrepl: a connection's lock could not be released"
+          (unlock! (field c lock)))
+    (when last
+      (must "live.nrepl: a connection's lock could not be destroyed"
+            (destroy! (field c lock)))
+      (alloc/free [Connection] (alloc/malloc-allocator) (slice::new c 1))
+      0)
+    0))
+
+;;; Write BYTES, a whole reply, to C. A client that has gone is not an error
+;;; the program can act on: what is left is dropped.
+(defn send! [(c (ptr Connection)) (bytes (slice u8))] (-> i64)
+  (must "live.nrepl: a connection's lock could not be taken" (lock! (field c lock)))
+  (let [(mut sent) 0]
+    (loop (if (>= (load sent) (len bytes))
+              (break)
+              (match (socket/TcpConnection::write (field c socket)
+                                                  (primitive/cast (ptr i8)
+                                                                  (primitive/index (data bytes)
+                                                                                   (load sent)))
+                                                  (- (len bytes) (load sent)))
+                (Err [_] (break))
+                (Ok [n] (if (<= n 0) (break) (set! sent (+ (load sent) n))))))))
+  (must "live.nrepl: a connection's lock could not be released"
+        (unlock! (field c lock))))
+
+;;; A reply to the request ID of SESSION, begun: its keys come in sorted order.
+(defn reply-to [(a (dyn Allocator)) (id (slice u8))] (-> Reply)
+  (let [(mut reply) (reply-new a)]
+    (when (> (len id) 0) (reply-string! (mut reply) "id" id) 0)
+    (load reply)))
+
+(defn reply-session! [(reply (ptr Reply)) (session (slice u8))] (-> i64)
+  (when (> (len session) 0) (reply-string! reply "session" session) 0)
+  0)
+
+;;; Reply that the edit or expression was refused: status `eval-error`, EX its
+;;; category and ERR the reason (SPEC.md A3).
+(defn refuse! [(c (ptr Connection))
+               (id (slice u8))
+               (session (slice u8))
+               (ex (slice u8))
+               (err (slice u8))] (-> i64)
+  (let [a (alloc/malloc-allocator)
+        (mut reply) (reply-new a)]
+    (reply-string! (mut reply) "err" err)
+    (reply-string! (mut reply) "ex" ex)
+    (when (> (len id) 0) (reply-string! (mut reply) "id" id) 0)
+    (reply-session! (mut reply) session)
+    (reply-status-2! (mut reply) "eval-error" "done")
+    (let [bytes (reply-finish! (mut reply))]
+      (send! c bytes)
+      (alloc/free a bytes)
+      0)))
+
+;;; Reply with VALUE, and that the request is done.
+(defn answer! [(c (ptr Connection))
+               (id (slice u8))
+               (session (slice u8))
+               (ns (slice u8))
+               (value (slice u8))] (-> i64)
+  (let [a (alloc/malloc-allocator)
+        (mut reply) (reply-to a id)]
+    (reply-string! (mut reply) "ns" ns)
+    (reply-session! (mut reply) session)
+    (reply-status! (mut reply) "done")
+    (reply-string! (mut reply) "value" value)
+    (let [bytes (reply-finish! (mut reply))]
+      (send! c bytes)
+      (alloc/free a bytes)
+      0)))
+
+; ---- eval ----------------------------------------------------------------------------
+
+;;; The head of FORM, the text of one form: what follows its `(` up to the
+;;; first delimiter, and "" when it is not a list.
+(defn head-of [(form (slice u8))] (-> (slice u8))
+  (let [(mut at) 0]
+    ; leading space and comments
+    (loop (if (>= (load at) (len form))
+              (break)
+              (let [c (cast i64 (get form (load at)))]
+                (cond (or (= c 32) (= c 9) (= c 10) (= c 13))
+                        (set! at (+ (load at) 1))
+                      (= c 59)
+                        (loop (if (or (>= (load at) (len form))
+                                      (= (cast i64 (get form (load at))) 10))
+                                  (break)
+                                  (set! at (+ (load at) 1))))
+                      :else (break)))))
+    (if (or (>= (load at) (len form)) (!= (cast i64 (get form (load at))) 40))
+        ""
+        (let [start (+ (load at) 1)
+              (mut end) (+ (load at) 1)]
+          (loop (if (>= (load end) (len form))
+                    (break)
+                    (let [c (cast i64 (get form (load end)))]
+                      (if (or (= c 32)
+                              (or (= c 9)
+                                  (or (= c 10)
+                                      (or (= c 13)
+                                          (or (= c 40)
+                                              (or (= c 41)
+                                                  (or (= c 91)
+                                                      (or (= c 93) (= c 34)))))))))
+                          (break)
+                          (set! end (+ (load end) 1))))))
+          (subslice form start (load end))))))
+
+;;; Whether CODE, the text of one top-level form, is a definition: a form the
+;;; program is edited with, and not an expression to run. Coil's top-level
+;;; forms are named `def…`, with the few exceptions listed.
+(defn definition? [(code (slice u8))] (-> bool)
+  (let [head (head-of code)]
+    (or (starts-with head "def")
+        (or (= head "impl")
+            (or (= head "const")
+                (or (= head "import")
+                    (or (= head "export")
+                        (or (= head "extern")
+                            (or (= head "derive")
+                                (or (= head "declare")
+                                    (or (= head "transform")
+                                        (or (= head "checker")
+                                            (or (= head "static-assert")
+                                                (= head "live/delete"))))))))))))))
+
+;;; An expression that was compiled and is to run: on a thread of its own, so
+;;; one that waits (a call of a paused function parks, SPEC.md A1) holds
+;;; neither the session nor the client's other requests.
+(defstruct Running
+  [(connection (ptr Connection))
+   (code (ptr i8))
+   (id (slice u8))
+   (session (slice u8))
+   (ns (slice u8))])
+
+(defn run-expression [(argument (ptr i8))] (-> (ptr i8))
+  (let [a (alloc/malloc-allocator)
+        run (primitive/cast (ptr Running) argument)
+        (mut out) (StrBuf::new a)]
+    (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr StrBuf)] i64)
+                                        (.code run))
+                        (mut out))
+    (answer! (.connection run) (.id run) (.session run) (.ns run) (str (load out)))
+    (free! (mut out))
+    (release! (.connection run))
+    (alloc/free a (.id run))
+    (alloc/free a (.session run))
+    (alloc/free a (.ns run))
+    (alloc/free [Running] a (slice::new run 1))
+    (primitive/cast (ptr i8) 0)))
+
+;;; An edit: CODE, a definition, submitted to the module NS. Called with the
+;;; server's lock held.
+(defn edit! [(c (ptr Connection))
+             (id (slice u8))
+             (session (slice u8))
+             (ns (slice u8))
+             (code (slice u8))] (-> i64)
+  (let [s (server)
+        a (alloc/malloc-allocator)
+        source
+          (text3 a
+                    "(module "
+                    ns
+                    (text3 a ")\n" code "\n"))
+        status
+          (jit/jit-compile-with-entry! (field s session) source "(live/commit)")]
+    (alloc/free a source)
+    (if (= status 0)
+        (answer! c id session ns (rt/last-report))
+        (refuse! c
+                 id
+                 session
+                 "does-not-compile"
+                 (jit/jit-diagnostic (field s session))))))
+
+;;; Start CODE, the address of a compiled expression, on a thread of its own,
+;;; which replies to the request ID when it returns.
+(defn run! [(c (ptr Connection))
+            (id (slice u8))
+            (session (slice u8))
+            (ns (slice u8))
+            (code (ptr i8))] (-> i64)
+  (let [a (alloc/malloc-allocator)
+        run
+          (alloc/box! a
+                      Running
+                      (Running
+                        :connection c
+                        :code code
+                        :id (copy id)
+                        :session (copy session)
+                        :ns (copy ns)))
+        (mut worker) (primitive/zeroed thread/Thread)]
+    (retain! c)
+    (when (!= (thread/Thread::spawn (mut worker)
+                                    (primitive/fnptr-of run-expression)
+                                    (primitive/cast (ptr i8) run))
+              (: 0 i32))
+      (panic "live.nrepl: the thread of an expression could not be started"))
+    (pthread_detach (.handle worker))
+    0))
+
+;;; An expression: CODE is compiled in the module NS as a function of its own,
+;;; which then runs. Called with the server's lock held.
+(defn evaluate! [(c (ptr Connection))
+                 (id (slice u8))
+                 (session (slice u8))
+                 (ns (slice u8))
+                 (code (slice u8))] (-> i64)
+  (let [s (server)
+        a (alloc/malloc-allocator)
+        (mut name) (StrBuf::new a)]
+    (set! (.expressions s) (+ (.expressions s) 1))
+    (push-str! (mut name) "live--expression-")
+    (push-i64! (mut name) (.expressions s))
+    (let [source
+            (text3 a
+                      "(module "
+                      ns
+                      (text3 a
+                                ")\n(live/expression "
+                                (str (load name))
+                                (text3 a "\n" code "\n)\n")))
+          status (jit/jit-compile! (field s session) source)
+          qualified (text3 a ns "." (str (load name)))]
+      (alloc/free a source)
+      (if (!= status 0)
+          (refuse! c
+                   id
+                   session
+                   "does-not-compile"
+                   (jit/jit-diagnostic (field s session)))
+          (let [address (jit/jit-symbol-address (field s session) qualified)]
+            (when (= (primitive/cast i64 address) 0)
+              (panic "live.nrepl: an expression the session compiled has no address"))
+            (run! c id session ns address)))
+      (alloc/free a qualified)
+      (free! (mut name))
+      0)))
+
+;;; `eval`: one edit, or one expression.
+(defn eval! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
+  (let [s (server)
+        id (.id request)
+        session (.session request)
+        ns (if (> (len (.ns request)) 0) (.ns request) (.module s))]
+    (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+    (cond (not (ready? s))
+            (refuse! c id session "not-implemented" (.unavailable s))
+          (definition? (.code request)) (edit! c id session ns (.code request))
+          :else (evaluate! c id session ns (.code request)))
+    (must "live.nrepl: the session's lock could not be released"
+          (unlock! (field s lock)))))
+
+(extern pthread_detach :cc (cc/C) [(ptr i8)] (-> i32))
+
+; ---- requests ----------------------------------------------------------------------
+
+(defn describe! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
+  (let [a (alloc/malloc-allocator)
+        (mut reply) (reply-to a (.id request))
+        (mut ops) (primitive/zeroed (array (slice u8) 4))]
+    (set! (primitive/index (mut ops) 0) "clone")
+    (set! (primitive/index (mut ops) 1) "close")
+    (set! (primitive/index (mut ops) 2) "describe")
+    (set! (primitive/index (mut ops) 3) "eval")
+    (reply-ops! (mut reply)
+                (slice::new (primitive/cast (ptr (slice u8)) (mut ops)) 4))
+    (reply-session! (mut reply) (.session request))
+    (reply-status! (mut reply) "done")
+    (let [bytes (reply-finish! (mut reply))]
+      (send! c bytes)
+      (alloc/free a bytes)
+      0)))
+
+;;; `clone`: the program is one world, and every nREPL session is a view of it.
+(defn clone! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
+  (let [a (alloc/malloc-allocator)
+        (mut reply) (reply-to a (.id request))]
+    (reply-string! (mut reply) "new-session" "live")
+    (reply-session! (mut reply) (.session request))
+    (reply-status! (mut reply) "done")
+    (let [bytes (reply-finish! (mut reply))]
+      (send! c bytes)
+      (alloc/free a bytes)
+      0)))
+
+(defn done! [(c (ptr Connection)) (request (ptr Request)) (status (slice u8))]
+  (-> i64)
+  (let [a (alloc/malloc-allocator)
+        (mut reply) (reply-to a (.id request))]
+    (reply-session! (mut reply) (.session request))
+    (if (= status "done")
+        (reply-status! (mut reply) "done")
+        (reply-status-2! (mut reply) status "done"))
+    (let [bytes (reply-finish! (mut reply))]
+      (send! c bytes)
+      (alloc/free a bytes)
+      0)))
+
+(defn dispatch! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
+  (let [op (.op request)]
+    (cond (= op "eval") (eval! c request)
+          (= op "describe") (describe! c request)
+          (= op "clone") (clone! c request)
+          (= op "close") (done! c request "done")
+          :else (done! c request "unknown-op"))))
+
+; ---- connections -------------------------------------------------------------------
+
+;;; The most a request may be: a form is source text, and a megabyte of it is
+;;; more than any editor sends.
+(const REQUEST-LIMIT 1048576)
+
+(defn read-requests [(argument (ptr i8))] (-> (ptr i8))
+  (let [a (alloc/malloc-allocator)
+        c (primitive/cast (ptr Connection) argument)
+        buffer (bytes! a REQUEST-LIMIT)
+        (mut request) (primitive/zeroed Request)
+        (mut used) 0]
+    (block :client
+      (loop
+        (when (>= (load used) REQUEST-LIMIT) (break :client 0))
+        (match (socket/TcpConnection::read (field c socket)
+                                           (primitive/cast (ptr i8)
+                                                           (primitive/index (data buffer)
+                                                                            (load used)))
+                                           (- REQUEST-LIMIT (load used)))
+          (Err [_] (break :client 0))
+          (Ok [n]
+              (do
+                (when (<= n 0) (break :client 0))
+                (set! used (+ (load used) n))
+                (loop
+                  (let [taken
+                          (decode-request (subslice buffer 0 (load used))
+                                          (mut request))]
+                    (cond (= taken 0) (break)
+                          (< taken 0) (break :client 0)
+                          :else
+                            (do
+                              (dispatch! c (mut request))
+                              (mem/move (data buffer)
+                                        (primitive/index (data buffer) taken)
+                                        (- (load used) taken))
+                              (set! used (- (load used) taken))))))))))
+      0)
+    (alloc/free a buffer)
+    (release! c)
+    (primitive/cast (ptr i8) 0)))
+
+(defn accept-clients [(argument (ptr i8))] (-> (ptr i8))
+  (let [s (server)
+        a (alloc/malloc-allocator)]
+    (loop
+      (let [c (alloc/box! a Connection (primitive/zeroed Connection))]
+        (match (socket/TcpListener::accept (field s listener) (field c socket))
+          (Err [_]
+               (do (alloc/free [Connection] a (slice::new c 1)) (break)))
+          (Ok [_]
+              (let [(mut reader) (primitive/zeroed thread/Thread)]
+                (must "live.nrepl: a connection's lock could not be made"
+                      (sync/Mutex::init (field c lock)))
+                (set! (.users c) 1)
+                (if (= (thread/Thread::spawn (mut reader)
+                                             (primitive/fnptr-of read-requests)
+                                             (primitive/cast (ptr i8) c))
+                       (: 0 i32))
+                    (do (pthread_detach (.handle reader)) 0)
+                    (release! c)))))))
+    (primitive/cast (ptr i8) 0)))
+
+;;; Serve nREPL at HOST and PORT (0 picks a free one) on a thread of its own,
+;;; and write the port bound to `.nrepl-port` in the working directory. MODULE
+;;; is the module a form is submitted to when its request names none. Answers
+;;; the port, or -1 with the reason on standard error.
+(defn start! [(host (slice u8)) (port i64) (module (slice u8))] (-> i64)
+  (let [s (server)
+        a (alloc/malloc-allocator)]
+    (set! (.module s) module)
+    (must "live.nrepl: the session's lock could not be made"
+          (sync/Mutex::init (field s lock)))
+    (match (socket/TcpListener::listen a (field s listener) host port true 16)
+      (Err [e] (do (eprintln "live: nREPL cannot listen: {}" e) -1))
+      (Ok [_]
+          (match (socket/TcpListener::port (field s listener))
+            (Err [e] (do (eprintln "live: nREPL has no port: {}" e) -1))
+            (Ok [bound]
+                (let [(mut text) (StrBuf::new a)
+                      (mut acceptor) (primitive/zeroed thread/Thread)]
+                  (push-i64! (mut text) bound)
+                  (push-str! (mut text) "\n")
+                  (match (fs/write-file a ".nrepl-port" (str (load text)))
+                    (Err [_]
+                         (do
+                           (eprintln "live: .nrepl-port could not be written")
+                           0))
+                    (Ok [_] 0))
+                  (free! (mut text))
+                  (if (= (thread/Thread::spawn (mut acceptor)
+                                               (primitive/fnptr-of accept-clients)
+                                               (primitive/cast (ptr i8) 0))
+                         (: 0 i32))
+                      (do (pthread_detach (.handle acceptor)) bound)
+                      (do
+                        (eprintln "live: the nREPL thread could not be started")
+                        -1)))))))))

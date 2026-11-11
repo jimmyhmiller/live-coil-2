@@ -33,7 +33,14 @@
 (import "coil.str" :use *)
 (import "live.rt" :as rt)
 
-(export commit delete last-report report-address report-length)
+(export commit
+        delete
+        last-report
+        report-address
+        report-length
+        start-nrepl!
+        expression
+        lowered)
 
 ;;; The transaction entry of an edit. The transform replaces it with the edit's
 ;;; cell updates.
@@ -44,6 +51,36 @@
 ;;; defined. A live function that calls it no longer typechecks, and is paused.
 (defn delete [(name Code)] (-> Code)
   (primitive/error "live/delete is a top-level form of a submission whose entry is (live/commit)"))
+
+;;; `(lowered)`, a top-level form the transform leaves in a module it lowered.
+;;; It is nothing.
+(defn lowered [] (-> Code)
+  `(do))
+
+;;; The name of the function each live module has that answers the module's
+;;; own name.
+(defn module-namer [] (-> (slice u8))
+  "live--module")
+
+;;; `(live/start-nrepl! HOST PORT)`: serve nREPL at HOST and PORT (0 picks a
+;;; free one) on a thread of its own, and write the port bound to `.nrepl-port`
+;;; in the working directory (SPEC.md A3). A form sent without a namespace is
+;;; submitted to the module this is written in. Answers the port, or -1.
+;;;
+;;; The server is the module `live.nrepl`, which the module that starts it
+;;; imports as well: it holds a compiler session, and a live module that serves
+;;; nothing does not load one.
+(defn start-nrepl! [(host Code) (port Code)] (-> Code)
+  (let [here (primitive/code-call-site)]
+    `(~(primitive/datum->syntax here "live.nrepl/start!") ~host
+        ~port
+        (~(primitive/datum->syntax here (module-namer))))))
+
+;;; `(live/expression NAME VALUE)`, a top-level form the nREPL transport
+;;; submits: the function NAME, which writes VALUE as it is printed.
+(defn expression [(name Code) (value Code)] (-> Code)
+  `(defn* ~name [(out (ptr StrBuf))] (-> i64)
+     (rt/answer out ~value)))
 
 ;;; What the last published edit did, as the text of a list of records in the
 ;;; order it did them: `(defined f)`, `(redefined f)`, `(retyped f)`,
@@ -206,6 +243,39 @@
     (for [i 1 (primitive/code-count m)]
       (when (commit-entry? (primitive/code-nth m i)) (set! found true) 0))
     (load found)))
+
+;;; Whether M imports this module: a program's module is live when it does, and
+;;; its functions are live from the build on.
+(defn imports-live? [(m Code)] (-> bool)
+  (let [(mut found) false]
+    (for [i 1 (primitive/code-count m)]
+      (let [f (primitive/code-nth m i)]
+        (when (and (primitive/code-list? f)
+                   (>= (primitive/code-count f) 2)
+                   (primitive/code-eq (primitive/code-nth f 0) `import)
+                   (primitive/code-string? (primitive/code-nth f 1))
+                   (= (primitive/code-str (primitive/code-nth f 1)) "live"))
+          (set! found true)
+          0)))
+    (load found)))
+
+;;; Whether M holds `(lowered)`, which lowering a module adds to it: a transform
+;;; is run again on what it returned, and a module is lowered once.
+(defn lowered? [(m Code)] (-> bool)
+  (let [(mut found) false]
+    (for [i 1 (primitive/code-count m)]
+      (let [f (primitive/code-nth m i)]
+        (when (and (primitive/code-list? f)
+                   (= (primitive/code-count f) 1)
+                   (primitive/code-eq (primitive/code-nth f 0) `lowered))
+          (set! found true)
+          0)))
+    (load found)))
+
+;;; Whether this submission makes M's definitions live: it is an edit, or M is
+;;; a module of a live program being compiled for the first time.
+(defn lowers? [(m Code)] (-> bool)
+  (and (not (lowered? m)) (or (commits? m) (imports-live? m))))
 
 ;;; NAME with SUFFIX and this submission's number: a name no other submission
 ;;; makes, spelled so a later one can name it.
@@ -471,7 +541,9 @@
    ; the keys this submission defines or deletes itself
    (submitted Code)
    ; how many method cells this module's lowering has named
-   (cells i64)])
+   (cells i64)
+   ; how many cell writes are in `updates`
+   (writes i64)])
 
 ;;; The updates that put IMPLEMENTATION in the cell named CELL of a live
 ;;; function whose definition is F: one store, or for a generic one for each
@@ -486,6 +558,7 @@
                                    (cell-of cell implementation f))
         (for [i 0 (primitive/code-count instances)]
           (let [instance (primitive/code-nth instances i)]
+            (set! (.writes l) (+ (.writes l) 1))
             (primitive/code-list-push! (.updates l)
                                        `(primitive/store! (~cell ~instance)
                                                           (primitive/cast (ptr i8)
@@ -493,6 +566,7 @@
                                                                                               ~instance))))))
         0)
       (do
+        (set! (.writes l) (+ (.writes l) 1))
         (primitive/code-list-push! (.updates l)
                                    `(primitive/store! (~cell)
                                                       (primitive/cast (ptr i8)
@@ -774,8 +848,19 @@
             :recheck recheck
             :report report
             :submitted (submitted-keys m)
-            :cells 0)]
+            :cells 0
+            :writes 0)]
     (primitive/code-list-push! (.out l) (.module l))
+    ; a module compiled for the first time can say which module it is
+    (primitive/code-list-push! (.out l) `(lowered))
+    (when (and (imports-live? m) (not (commits? m)))
+      (primitive/code-list-push! (.out l)
+                                 `(defn* ~(primitive/syntax->datum (primitive/code-symbol (module-namer)))
+                                    []
+                                    (-> (slice u8))
+                                    ~(primitive/code-nth `(~(primitive/code-source (.module l)))
+                                                         0)))
+      0)
     (for [i 1 (primitive/code-count m)]
       (let [f (primitive/code-nth m i)]
         (cond (commit-entry? f) 0
@@ -783,6 +868,13 @@
               (live-defn? f) (lower-definition! (mut l) (mut entries) f)
               (impl-form? f) (lower-impl! (mut l) (mut entries) f)
               :else (do (primitive/code-list-push! (.out l) f) 0))))
+    ; Only an edit writes cells, and it writes them in its transaction entry.
+    ; A module compiled for the first time defines its functions, whose cells
+    ; start out holding them.
+    (when (and (not (commits? m)) (> (.writes l) 0))
+      (primitive/report (primitive/code-nth m 0)
+                        "live: a submission that redefines a live function has the transaction entry (live/commit)")
+      0)
     ; the entry: publish every cell this edit writes, under the gate
     (for [i 1 (primitive/code-count m)]
       (let [f (primitive/code-nth m i)]
@@ -803,7 +895,7 @@
 (defn lower [(modules Code)] (-> Code)
   (let [(mut active) false]
     (for [i 0 (primitive/code-count modules)]
-      (when (commits? (primitive/code-nth modules i)) (set! active true) 0))
+      (when (lowers? (primitive/code-nth modules i)) (set! active true) 0))
     (if (not (and (load active) (primitive/code-session-active?)))
         `(do ~@modules)
         (let [state (primitive/code-session-state (empty-state))
@@ -814,7 +906,7 @@
           (for [i 0 (primitive/code-count modules)]
             (let [m (primitive/code-nth modules i)]
               (primitive/code-list-push! out
-                                         (if (commits? m)
+                                         (if (lowers? m)
                                              (lower-module m
                                                            (mut entries)
                                                            recheck

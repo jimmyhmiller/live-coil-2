@@ -1,0 +1,164 @@
+;;; The part of bencode nREPL uses (SPEC.md A3). A request is a dictionary whose
+;;; keys and values are byte strings; a reply is a dictionary of strings and one
+;;; list of strings, its status.
+(module live.bencode)
+(import "coil.alloc" :use [Allocator])
+(import "coil.primitive" :as primitive)
+(import "coil.slice" :use *)
+(import "coil.str" :use *)
+
+(export Request
+        decode-request
+        Reply
+        reply-new
+        reply-string!
+        reply-status!
+        reply-status-2!
+        reply-ops!
+        reply-finish!)
+
+;;; The keys of a request this server reads. A key it does not read is skipped.
+(defstruct Request
+  [(id (slice u8))
+   (session (slice u8))
+   (op (slice u8))
+   (code (slice u8))
+   (ns (slice u8))])
+
+(defn request-empty [] (-> Request)
+  (Request :id "" :session "" :op "" :code "" :ns ""))
+
+; What reading a string left in the cursor when it could not: the input stops
+; before the string ends, or is not bencode.
+(const INCOMPLETE -2)
+
+(const MALFORMED -1)
+
+;;; The decimal number at CURSOR, which is moved past it; -1 when there is none
+;;; or it does not fit.
+(defn decimal [(input (slice u8)) (cursor (ptr i64))] (-> i64)
+  (let [(mut n) 0
+        (mut digits) 0]
+    (block :number
+      (loop (if (>= (load cursor) (len input))
+                (break)
+                (let [c (cast i64 (get input (load cursor)))]
+                  (if (or (< c 48) (> c 57))
+                      (break)
+                      (do
+                        (when (> (load n) (/ (- 9223372036854775807 (- c 48)) 10))
+                          (break :number -1))
+                        (set! n (+ (* (load n) 10) (- c 48)))
+                        (set! digits (+ (load digits) 1))
+                        (store! cursor (+ (load cursor) 1)))))))
+      (if (= (load digits) 0) -1 (load n)))))
+
+;;; The byte string at CURSOR (`LENGTH:BYTES`), which is moved past it. When it
+;;; cannot be read the cursor is INCOMPLETE or MALFORMED and the answer is "".
+;;; A read from a socket can end anywhere, so an input that stops short is not
+;;; an error.
+(defn decode-string [(input (slice u8)) (cursor (ptr i64))] (-> (slice u8))
+  (if (>= (load cursor) (len input))
+      (do (store! cursor INCOMPLETE) "")
+      (let [n (decimal input cursor)]
+        (cond (< n 0) (do (store! cursor MALFORMED) "")
+              (>= (load cursor) (len input)) (do (store! cursor INCOMPLETE) "")
+              (!= (cast i64 (get input (load cursor))) 58)
+                (do (store! cursor MALFORMED) "")
+              :else
+                (let [start (+ (load cursor) 1)]
+                  (if (> n (- (len input) start))
+                      (do (store! cursor INCOMPLETE) "")
+                      (do
+                        (store! cursor (+ start n))
+                        (subslice input start (+ start n)))))))))
+
+(defn request-set! [(request (ptr Request)) (key (slice u8)) (value (slice u8))]
+  (-> i64)
+  (cond (= key "id") (set! (.id request) value)
+        (= key "session") (set! (.session request) value)
+        (= key "op") (set! (.op request) value)
+        (= key "code") (set! (.code request) value)
+        (= key "ns") (set! (.ns request) value)
+        :else 0)
+  0)
+
+;;; Read one request from the start of INPUT into REQUEST. Answers how many
+;;; bytes it took, 0 when INPUT does not hold a whole request yet, or -1 when
+;;; INPUT is not one. REQUEST's strings are views of INPUT.
+(defn decode-request [(input (slice u8)) (request (ptr Request))] (-> i64)
+  (cond (= (len input) 0) 0
+        (!= (cast i64 (get input 0)) 100) -1
+        :else
+          (let [(mut cursor) 1]
+            (store! request (request-empty))
+            (block :result
+              (loop
+                (cond (>= (load cursor) (len input)) (break :result 0)
+                      (= (cast i64 (get input (load cursor))) 101)
+                        (break :result (+ (load cursor) 1))
+                      :else
+                        (let [key (decode-string input (mut cursor))]
+                          (when (< (load cursor) 0)
+                            (break :result (if (= (load cursor) INCOMPLETE) 0 -1)))
+                          (let [value (decode-string input (mut cursor))]
+                            (when (< (load cursor) 0)
+                              (break :result
+                                     (if (= (load cursor) INCOMPLETE) 0 -1)))
+                            (request-set! request key value)))))
+              0))))
+
+;;; A reply being written: a dictionary, open until `reply-finish!`.
+(defstruct Reply [(out StrBuf)])
+
+(defn reply-new [(a (dyn Allocator))] (-> Reply)
+  (let [(mut out) (StrBuf::new a)]
+    (push-str! (mut out) "d")
+    (Reply :out (load out))))
+
+(defn string! [(out (ptr StrBuf)) (value (slice u8))] (-> i64)
+  (push-i64! out (len value))
+  (push-str! out ":")
+  (push-str! out value)
+  0)
+
+;;; KEY with the string VALUE. A dictionary's keys are written in sorted order,
+;;; which is the caller's to keep.
+(defn reply-string! [(reply (ptr Reply)) (key (slice u8)) (value (slice u8))]
+  (-> i64)
+  (string! (field reply out) key)
+  (string! (field reply out) value))
+
+;;; `status` with one member.
+(defn reply-status! [(reply (ptr Reply)) (status (slice u8))] (-> i64)
+  (string! (field reply out) "status")
+  (push-str! (field reply out) "l")
+  (string! (field reply out) status)
+  (push-str! (field reply out) "e")
+  0)
+
+;;; `status` with two members.
+(defn reply-status-2! [(reply (ptr Reply)) (first (slice u8)) (second (slice u8))]
+  (-> i64)
+  (string! (field reply out) "status")
+  (push-str! (field reply out) "l")
+  (string! (field reply out) first)
+  (string! (field reply out) second)
+  (push-str! (field reply out) "e")
+  0)
+
+;;; `ops`: a dictionary with an empty dictionary for each of NAMES, which are
+;;; in sorted order.
+(defn reply-ops! [(reply (ptr Reply)) (names (slice (slice u8)))] (-> i64)
+  (string! (field reply out) "ops")
+  (push-str! (field reply out) "d")
+  (for [i 0 (len names)]
+    (string! (field reply out) (get names i))
+    (push-str! (field reply out) "de"))
+  (push-str! (field reply out) "e")
+  0)
+
+;;; The reply's bytes, owned by the allocator it was made with.
+(defn reply-finish! [(reply (ptr Reply))] (-> (slice u8))
+  (push-str! (field reply out) "e")
+  (finish! (field reply out)))

@@ -3,8 +3,18 @@
 (module live.rt)
 (import "coil.primitive" :as primitive)
 (import "coil.sync" :as sync)
+(import "coil.str" :use *)
+(import "coil.io" :use *)
+(import "coil.fmt" :use [Display])
 
-(export publish-begin! publish-end! await-redefinition last-report held)
+(export publish-begin! publish-end! await-redefinition last-report held answer)
+
+;;; Write VALUE to OUT as `{}` prints it: the value of an expression sent over
+;;; nREPL.
+(defn answer [(T Display)] [(out (ptr StrBuf)) (value T)] (-> i64)
+  (let [(mut w) (primitive/zeroed Writer)]
+    (fmt (StrBuf::writer (mut w) out) "{}" value)
+    0))
 
 ;;; What CELL holds, as a function of LIKE's type. A cell holds a code address,
 ;;; untyped. A stub passes a pointer to itself as LIKE: the cell holds a
