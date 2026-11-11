@@ -31,6 +31,9 @@
 (import "coil.jit.reload" :as reload)
 (import "coil.slice" :use *)
 (import "coil.str" :use *)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use *)
+(import "coil.hashmap" :use *)
 (import "live.rt" :as rt)
 
 (export commit
@@ -142,37 +145,108 @@
 (defn entry-cell [(e Code)] (-> Code)
   (primitive/code-nth e 5))
 
-;;; The entry of NAME in MODULE, or an empty list.
-(defn entry-of [(entries Code) (module Code) (name Code)] (-> Code)
-  (let [(mut found) `()]
-    (for [i 0 (primitive/code-count entries)]
-      (let [e (primitive/code-nth entries i)]
-        (when (and (same-text? (entry-module e) module)
-                   (same-text? (entry-name e) name))
-          (set! found e)
-          0)))
-    found))
-
+;;; Whether E is an entry: a removed one is an empty list.
 (defn entry? [(e Code)] (-> bool)
   (> (primitive/code-count e) 0))
 
-;;; ENTRIES without the entry of NAME in MODULE, and with ENTRY (unless it is
-;;; empty) in its place or at the end.
-(defn entries-with [(entries Code) (module Code) (name Code) (entry Code)]
-  (-> Code)
-  (let [out (primitive/code-list-new)
-        (mut placed) (not (entry? entry))]
+;;; The entries of one submission's transform, in the order the state lists
+;;; them, with the three questions an edit asks of them answered by lookup: the
+;;; entry of a name, the entries whose implementation is spelled some way, and
+;;; the methods of an impl. A program has an entry for every live function, and
+;;; an edit touches a few.
+(defstruct Table
+  [(items (ArrayList Code))
+   ; "MODULE NAME" -> position
+   (by-key (HashMap (slice u8) i64))
+   ; "MODULE.SPELLING" of an implementation -> the first position with it, and
+   ; `same-spelling` from each position to the next, -1 after the last
+   (by-spelling (HashMap (slice u8) i64))
+   (same-spelling (ArrayList i64))
+   ; an impl's header -> the first position of a method of it, chained likewise
+   (by-impl (HashMap (slice u8) i64))
+   (same-impl (ArrayList i64))])
+
+(defn key-of [(module Code) (name Code)] (-> (slice u8))
+  (primitive/code-str (primitive/code-source module) " " (primitive/code-source name)))
+
+;;; How an entry's implementation reads as the compiler answers it: its module
+;;; and spelling. Two entries can read alike (methods of two impls); the
+;;; identifiers differ.
+(defn spelling-of [(e Code)] (-> (slice u8))
+  (primitive/code-str (primitive/code-source (entry-module e))
+                      "."
+                      (primitive/code-source (entry-implementation e))))
+
+;;; What follows " of " in a method's key, its impl's header; "" for a function.
+(defn impl-of-key [(key (slice u8))] (-> (slice u8))
+  (match (find key " of ")
+    (Some [at] (subslice key (+ at 4) (len key)))
+    (None [] "")))
+
+;;; Add POSITION to the chain KEY names in INDEX and NEXT.
+(defn chain! [(index (ptr (HashMap (slice u8) i64)))
+              (next (ptr (ArrayList i64)))
+              (key (slice u8))
+              (position i64)] (-> i64)
+  (let [first (match (get (load index) key) (Some [at] at) (None [] -1))]
+    (set! next position first)
+    (set! index key position)
+    0))
+
+(defn table-add! [(t (ptr Table)) (e Code)] (-> i64)
+  (let [position (len (.items t))
+        key (key-of (entry-module e) (entry-name e))
+        impl (impl-of-key (primitive/code-source (entry-name e)))]
+    (push! (mut (.items t)) e)
+    (push! (mut (.same-spelling t)) -1)
+    (push! (mut (.same-impl t)) -1)
+    (set! (mut (.by-key t)) key position)
+    (chain! (field t by-spelling) (field t same-spelling) (spelling-of e) position)
+    (when (> (len impl) 0)
+      (chain! (field t by-impl)
+              (field t same-impl)
+              (primitive/code-str (primitive/code-source (entry-module e)) " " impl)
+              position)
+      0)
+    0))
+
+;;; The table of ENTRIES, a state's list.
+(defn table-of [(entries Code)] (-> Table)
+  (let [a (malloc-allocator)
+        (mut t)
+          (Table
+            :items (ArrayList::new [Code] a)
+            :by-key (HashMap::new [(slice u8) i64] a (keyops))
+            :by-spelling (HashMap::new [(slice u8) i64] a (keyops))
+            :same-spelling (ArrayList::new [i64] a)
+            :by-impl (HashMap::new [(slice u8) i64] a (keyops))
+            :same-impl (ArrayList::new [i64] a))]
     (for [i 0 (primitive/code-count entries)]
-      (let [e (primitive/code-nth entries i)]
-        (if (and (same-text? (entry-module e) module)
-                 (same-text? (entry-name e) name))
-            (unless (load placed)
-              (primitive/code-list-push! out entry)
-              (set! placed true)
-              0)
-            (do (primitive/code-list-push! out e) 0))))
-    (unless (load placed) (primitive/code-list-push! out entry) 0)
+      (table-add! (mut t) (primitive/code-nth entries i)))
+    (load t)))
+
+;;; The table's entries as a state lists them.
+(defn table-entries [(t (ptr Table))] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (for [i 0 (len (.items t))]
+      (let [e (get (.items t) i)]
+        (when (entry? e) (primitive/code-list-push! out e) 0)))
     (primitive/code-list-done out)))
+
+;;; The entry of NAME in MODULE, or an empty list.
+(defn entry-of [(t (ptr Table)) (module Code) (name Code)] (-> Code)
+  (match (get (.by-key t) (key-of module name))
+    (Some [position] (get (.items t) position))
+    (None [] `())))
+
+;;; Make ENTRY the entry of NAME in MODULE: in the place of the one there is,
+;;; or after the others. An empty ENTRY removes it.
+(defn entries-put! [(t (ptr Table)) (module Code) (name Code) (entry Code)]
+  (-> i64)
+  (match (get (.by-key t) (key-of module name))
+    (Some [position]
+          (do (set! (mut (.items t)) position entry) 0))
+    (None [] (if (entry? entry) (table-add! t entry) 0))))
 
 ; ---- reading a submitted definition --------------------------------------------
 ; `(defn NAME ANNOTATION… [T…]? [PARAM…] (-> RET) BODY…)`.
@@ -387,7 +461,7 @@
 ;;; TARGET, a definition as the compiler names it, as their entries: the
 ;;; compiler's dependents, of which the ones that are current implementations
 ;;; are kept.
-(defn dependent-entries [(entries Code) (target Code)] (-> Code)
+(defn dependent-entries [(t (ptr Table)) (target Code)] (-> Code)
   (let [out (primitive/code-list-new)
         owners
           (match (meta/dependents target)
@@ -395,13 +469,20 @@
             (primitive/NotInProgram [] `())
             (primitive/NoProgram [] `()))]
     (for [i 0 (primitive/code-count owners)]
-      (let [owner (primitive/code-nth (primitive/code-nth owners i) 0)]
-        (for [k 0 (primitive/code-count entries)]
-          (let [e (primitive/code-nth entries k)]
-
-            (when (names? owner (entry-module e) (entry-implementation e))
-              (primitive/code-list-push! out e)
-              0)))))
+      (let [owner (primitive/code-nth (primitive/code-nth owners i) 0)
+            (mut at)
+              (match (get (.by-spelling t) (primitive/code-source owner))
+                (Some [position] position)
+                (None [] -1))]
+        ; the entries that read as OWNER does; the one it is, by identity
+        (loop (if (< (load at) 0)
+                  (break)
+                  (let [e (get (.items t) (load at))]
+                    (when (and (entry? e)
+                               (names? owner (entry-module e) (entry-implementation e)))
+                      (primitive/code-list-push! out e)
+                      0)
+                    (set! at (get (.same-spelling t) (load at))))))))
     (primitive/code-list-done out)))
 
 ;;; The keys of the live functions and methods M defines or deletes in this
@@ -579,10 +660,10 @@
 ;;; to hold; the checker then says which still typecheck. SELF is the key of
 ;;; the definition being edited, which is not its own dependent.
 (defn recheck-dependents! [(l (ptr Lowering))
-                           (entries (mut Code))
+                           (entries (ptr Table))
                            (target Code)
                            (self Code)] (-> i64)
-  (let [dependents (dependent-entries (load entries) target)]
+  (let [dependents (dependent-entries entries target)]
     (for [d 0 (primitive/code-count dependents)]
       (let [e (primitive/code-nth dependents d)
             key (entry-name e)]
@@ -596,25 +677,24 @@
             (install! l (entry-cell e) implementation source)
             (primitive/code-list-push! (.recheck l)
                                        `(~(entry-module e) ~implementation ~key))
-            (set! entries
-                  (entries-with (load entries)
+            (entries-put! entries
                                 (entry-module e)
                                 key
                                 `(~(entry-module e) ~key
                                    ~implementation
                                    ~(entry-signature e)
                                    ~source
-                                   ~(entry-cell e))))
+                                   ~(entry-cell e)))
             0)))))
   0)
 
-(defn lower-definition! [(l (ptr Lowering)) (entries (mut Code)) (f Code)]
+(defn lower-definition! [(l (ptr Lowering)) (entries (ptr Table)) (f Code)]
   (-> i64)
   (let [name (primitive/code-nth f 1)
         module (.module l)
         implementation (implementation-name name)
         signature (signature-of f)
-        known (entry-of (load entries) module name)
+        known (entry-of entries module name)
         same (and (entry? known) (same-text? (entry-signature known) signature))]
     (primitive/code-list-push! (.out l) (implementation-of implementation f))
     (when (entry? known)
@@ -625,19 +705,18 @@
         (do
           (install! l (entry-cell known) implementation f)
           (primitive/code-list-push! (.report l) `(redefined ~name))
-          (set! entries
-                (entries-with (load entries)
+          (entries-put! entries
                               module
                               name
                               `(~module ~name ~implementation ~signature ~f
-                                  ~(entry-cell known))))
+                                  ~(entry-cell known)))
           0)
         (let [cell (numbered name "--cell")]
           ; Another signature is another stub and another cell. Code compiled
           ; against the old ones keeps them, and what they hold.
           (when (entry? known)
             (primitive/code-list-push! (.out l) `(retire-defn ~name))
-            (recheck-dependents! l (mut entries) (qualified module name) name)
+            (recheck-dependents! l entries (qualified module name) name)
             0)
           (primitive/code-list-push! (.out l)
                                      (cell-of cell implementation f))
@@ -646,17 +725,16 @@
                                      (if (entry? known)
                                          `(retyped ~name)
                                          `(defined ~name)))
-          (set! entries
-                (entries-with (load entries)
+          (entries-put! entries
                               module
                               name
-                              `(~module ~name ~implementation ~signature ~f ~cell)))
+                              `(~module ~name ~implementation ~signature ~f ~cell))
           0)))
   0)
 
-(defn lower-deletion! [(l (ptr Lowering)) (entries (mut Code)) (f Code)] (-> i64)
+(defn lower-deletion! [(l (ptr Lowering)) (entries (ptr Table)) (f Code)] (-> i64)
   (let [name (primitive/code-nth f 1)
-        known (entry-of (load entries) (.module l) name)]
+        known (entry-of entries (.module l) name)]
     (if (not (entry? known))
         (do
           (primitive/report f
@@ -667,24 +745,37 @@
           (primitive/code-list-push! (.out l)
                                      `(retire-defn ~(entry-implementation known)))
           (recheck-dependents! l
-                               (mut entries)
+                               entries
                                (qualified (.module l) name)
                                name)
           (primitive/code-list-push! (.report l) `(deleted ~name))
-          (set! entries (entries-with (load entries) (.module l) name `()))
+          (entries-put! entries (.module l) name `())
           0)))
   0)
 
-;;; The entries of ENTRIES that are methods of the impl F.
-(defn impl-entries [(entries Code) (module Code) (f Code)] (-> Code)
-  (let [out (primitive/code-list-new)]
-    (for [i 0 (primitive/code-count entries)]
-      (let [e (primitive/code-nth entries i)
-            name (primitive/code-nth (entry-source e) 1)]
-        (when (and (same-text? (entry-module e) module)
-                   (same-text? (entry-name e) (method-key f name)))
-          (primitive/code-list-push! out e)
-          0)))
+;;; The entries that are methods of the impl F.
+(defn impl-entries [(t (ptr Table)) (module Code) (f Code)] (-> Code)
+  (let [out (primitive/code-list-new)
+        header
+          (primitive/code-source `(~@(reload/rr-body f 1 (impl-methods-at f))))
+        (mut at)
+          (match (get (.by-impl t)
+                      (primitive/code-str (primitive/code-source module) " " header))
+            (Some [position] position)
+            (None [] -1))
+        (mut found) (ArrayList::new [Code] (malloc-allocator))]
+    (loop (if (< (load at) 0)
+              (break)
+              (let [e (get (.items t) (load at))]
+                (when (entry? e) (push! (mut found) e) 0)
+                (set! at (get (.same-impl t) (load at))))))
+    ; a chain lists the newest first: answer them as the state lists them
+    (let [(mut i) (len found)]
+      (loop (if (= (load i) 0)
+                (break)
+                (do
+                  (set! i (- (load i) 1))
+                  (primitive/code-list-push! out (get found (load i)))))))
     (primitive/code-list-done out)))
 
 ;;; A name for the cell of a method called NAME: methods of different impls
@@ -725,16 +816,16 @@
 ;;; is declared again, with a stub for each method: a method whose signature is
 ;;; unchanged keeps its cell, and what depended on one that changed or is gone
 ;;; is checked again.
-(defn lower-impl! [(l (ptr Lowering)) (entries (mut Code)) (f Code)] (-> i64)
+(defn lower-impl! [(l (ptr Lowering)) (entries (ptr Table)) (f Code)] (-> i64)
   (let [module (.module l)
         first (impl-methods-at f)
-        known (impl-entries (load entries) module f)
+        known (impl-entries entries module f)
         (mut bodies-only)
           (= (primitive/code-count known) (- (primitive/code-count f) first))
         stubs (primitive/code-list-new)]
     (for [k first (primitive/code-count f)]
       (let [m (primitive/code-nth f k)
-            e (entry-of (load entries) module (method-key f (primitive/code-nth m 0)))]
+            e (entry-of entries module (method-key f (primitive/code-nth m 0)))]
         (unless (and (method-form? m)
                      (entry? e)
                      (same-text? (entry-signature e)
@@ -760,12 +851,12 @@
             (let [target (method-target f name)]
               (when (> (primitive/code-count target) 0)
                 (recheck-dependents! l
-                                     (mut entries)
+                                     entries
                                      (primitive/code-nth target 0)
                                      (entry-name e))
                 0))
             (primitive/code-list-push! (.report l) `(deleted ~name))
-            (set! entries (entries-with (load entries) module (entry-name e) `()))
+            (entries-put! entries module (entry-name e) `())
             0)))
       0)
     (for [k first (primitive/code-count f)]
@@ -779,7 +870,7 @@
                   definition (method-definition f m)
                   signature (signature-of definition)
                   implementation (implementation-name name)
-                  e (entry-of (load entries) module key)
+                  e (entry-of entries module key)
                   same (and (entry? e) (same-text? (entry-signature e) signature))
                   cell (if same (entry-cell e) (method-cell-name l name))]
               (primitive/code-list-push! (.out l)
@@ -798,7 +889,7 @@
                       (let [target (method-target f name)]
                         (when (> (primitive/code-count target) 0)
                           (recheck-dependents! l
-                                               (mut entries)
+                                               entries
                                                (primitive/code-nth target 0)
                                                key)
                           0))
@@ -815,12 +906,11 @@
                                                    `(defined ~name)))
                     0))
               (primitive/code-list-push! stubs (method-stub cell definition))
-              (set! entries
-                    (entries-with (load entries)
+              (entries-put! entries
                                   module
                                   key
                                   `(~module ~key ~implementation ~signature ~definition
-                                      ~cell)))
+                                      ~cell))
               0))))
     (unless (load bodies-only)
       (primitive/code-list-push! (.out l)
@@ -884,7 +974,7 @@
 ;;; M with each live definition lowered and its transaction entry made the cell
 ;;; updates.
 (defn lower-module [(m Code)
-                    (entries (mut Code))
+                    (entries (ptr Table))
                     (recheck CodeBuilder)
                     (report CodeBuilder)] (-> Code)
   (let [(mut l)
@@ -912,9 +1002,9 @@
     (for [i 1 (primitive/code-count m)]
       (let [f (primitive/code-nth m i)]
         (cond (commit-entry? f) 0
-              (delete-form? f) (lower-deletion! (mut l) (mut entries) f)
-              (live-defn? f) (lower-definition! (mut l) (mut entries) f)
-              (impl-form? f) (lower-impl! (mut l) (mut entries) f)
+              (delete-form? f) (lower-deletion! (mut l) entries f)
+              (live-defn? f) (lower-definition! (mut l) entries f)
+              (impl-form? f) (lower-impl! (mut l) entries f)
               (> (len (unsupported-change (.module l) f)) 0)
                 (refuse-unsupported! f (unsupported-change (.module l) f))
               :else (do (primitive/code-list-push! (.out l) f) 0))))
@@ -949,7 +1039,7 @@
     (if (not (and (load active) (primitive/code-session-active?)))
         `(do ~@modules)
         (let [state (primitive/code-session-state (empty-state))
-              (mut entries) (state-entries state)
+              (mut table) (table-of (state-entries state))
               recheck (primitive/code-list-new)
               report (primitive/code-list-new)
               out (primitive/code-list-new)]
@@ -958,11 +1048,11 @@
               (primitive/code-list-push! out
                                          (if (lowers? m)
                                              (lower-module m
-                                                           (mut entries)
+                                                           (mut table)
                                                            recheck
                                                            report)
                                              m))))
-          (primitive/code-session-stage! `(~(load entries) ~(primitive/code-list-done recheck)
+          (primitive/code-session-stage! `(~(table-entries (mut table)) ~(primitive/code-list-done recheck)
                                              ~(primitive/code-list-done report)))
           `(do ~@(primitive/code-list-done out))))))
 
@@ -1031,7 +1121,7 @@
   (if (not (primitive/code-session-active?))
       `(do ~@modules)
       (let [state (primitive/code-session-staged-state (empty-state))
-            entries (state-entries state)
+            (mut table) (table-of (state-entries state))
             recheck (state-recheck state)
             report (primitive/code-list-new)
             pending (primitive/code-list-new)
@@ -1053,7 +1143,7 @@
                                                (let [error (first-error f)
                                                      key (primitive/code-nth r 2)
                                                      name
-                                                       (primitive/code-nth (entry-source (entry-of entries
+                                                       (primitive/code-nth (entry-source (entry-of (mut table)
                                                                                                    module
                                                                                                    key))
                                                                            1)]
@@ -1068,7 +1158,7 @@
                                                                                   `(paused ~name
                                                                                            ~@error))
                                                        (pause-of f
-                                                                 (entry-of entries
+                                                                 (entry-of (mut table)
                                                                            module
                                                                            key)))))))))
             (primitive/code-list-push! pending (primitive/code-list-done forms))))
