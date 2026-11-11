@@ -1,6 +1,9 @@
 ;;; live: redefine the functions of a running program one form at a time.
 ;;;
-;;; A metaprogram for a compiler session. Import it and submit each edit with the
+;;; A metaprogram for a compiler session. A program that loads it is live as a
+;;; whole: every module of the program, its library excluded. The program is
+;;; built with `coil build --emit-state`, which compiles it as the first
+;;; submission of a session, and each edit is a later submission with the
 ;;; transaction entry `(live/commit)`:
 ;;;
 ;;;     (jit-compile-with-entry! session "(module app) (import \"live\") (defn f …)" "(live/commit)")
@@ -336,20 +339,26 @@
       (when (commit-entry? (primitive/code-nth m i)) (set! found true) 0))
     (load found)))
 
-;;; Whether M imports this module: a program's module is live when it does, and
-;;; its functions are live from the build on.
-(defn imports-live? [(m Code)] (-> bool)
-  (let [(mut found) false]
-    (for [i 1 (primitive/code-count m)]
-      (let [f (primitive/code-nth m i)]
-        (when (and (primitive/code-list? f)
-                   (>= (primitive/code-count f) 2)
-                   (primitive/code-eq (primitive/code-nth f 0) `import)
-                   (primitive/code-string? (primitive/code-nth f 1))
-                   (= (primitive/code-str (primitive/code-nth f 1)) "live"))
-          (set! found true)
-          0)))
-    (load found)))
+;;; Whether M is a module of the program: not one of the toolchain's library,
+;;; which the compiler reads from files it names `<prelude>` and
+;;; `<bundled NAME>`, not the interface of a prebuilt unit, which declares what
+;;; another build compiled, and not one of this package's own.
+(defn own-module? [(m Code)] (-> bool)
+  (let [name (primitive/code-source (primitive/code-nth m 0))]
+    (and (> (primitive/code-count m) 1)
+         (!= name "live")
+         (not (starts-with name "live."))
+         (let [file (primitive/code-file (primitive/code-nth m 1))]
+           (not (or (= file "<prelude>") (starts-with file "<bundled "))))
+         (let [(mut declares) false]
+           (for [i 1 (primitive/code-count m)]
+             (let [f (primitive/code-nth m i)]
+               (when (and (primitive/code-list? f)
+                          (> (primitive/code-count f) 0)
+                          (primitive/code-eq (primitive/code-nth f 0) `declare))
+                 (set! declares true)
+                 0)))
+           (not (load declares))))))
 
 ;;; Whether M holds `(lowered)`, which lowering a module adds to it: a transform
 ;;; is run again on what it returned, and a module is lowered once.
@@ -364,10 +373,11 @@
           0)))
     (load found)))
 
-;;; Whether this submission makes M's definitions live: it is an edit, or M is
-;;; a module of a live program being compiled for the first time.
+;;; Whether this submission makes M's definitions live: M is a module of the
+;;; program, and has not been lowered. A program that loads `live` is live as a
+;;; whole (SPEC.md A3), its library excluded.
 (defn lowers? [(m Code)] (-> bool)
-  (and (not (lowered? m)) (or (commits? m) (imports-live? m))))
+  (and (not (lowered? m)) (own-module? m)))
 
 ;;; NAME with SUFFIX and this submission's number: a name no other submission
 ;;; makes, spelled so a later one can name it.
@@ -1111,9 +1121,14 @@
             :writes 0
             :elsewhere elsewhere)]
     (primitive/code-list-push! (.out l) (.module l))
-    ; a module compiled for the first time can say which module it is
+    ; a module the program does not have yet gets the function that says
+    ; which module it is
     (primitive/code-list-push! (.out l) `(lowered))
-    (when (and (imports-live? m) (not (commits? m)))
+    (when (match (primitive/definition-kind (qualified (.module l)
+                                                       (primitive/syntax->datum (primitive/code-symbol (module-namer)))))
+            (primitive/KindNotInProgram [] true)
+            (primitive/KindNoProgram [] true)
+            (primitive/KindIs [_] false))
       (primitive/code-list-push! (.out l)
                                  `(defn* ~(primitive/syntax->datum (primitive/code-symbol (module-namer)))
                                     []
@@ -1169,7 +1184,8 @@
             (set! at i)
             0))
         (if (< (load at) 0)
-            (do (push! (mut all) `(~module ~form)) 0)
+            ; a module of its own, lowered: these forms are the lowering
+            (do (push! (mut all) `(~module (lowered) ~form)) 0)
             (do
               (set! (mut all) (load at) `(~@(get all (load at)) ~form))
               0))))

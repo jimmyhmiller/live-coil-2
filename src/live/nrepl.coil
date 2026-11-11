@@ -364,7 +364,9 @@
         a (alloc/malloc-allocator)
         retired (retirements! s a ns)
         body (text3 a retired code "\n")
-        source (text3 a "(module " ns (text3 a ")\n" body ""))
+        ; the entry names `live`, which a module of a live program may not
+        ; have imported itself
+        source (text3 a "(module " ns (text3 a ")\n(import \"live\")\n" body ""))
         status
           (jit/jit-compile-with-entry! (field s session) source "(live/commit)")]
     (alloc/free a source)
@@ -434,7 +436,7 @@
                       "(module "
                       ns
                       (text3 a
-                                (text3 a ")\n" retired "(live/expression ")
+                                (text3 a ")\n(import \"live\")\n" retired "(live/expression ")
                                 (str (load name))
                                 (text3 a "\n" code "\n)\n")))
           status (jit/jit-compile! (field s session) source)

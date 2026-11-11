@@ -10,8 +10,10 @@ callers. Built by the `live-coil` factory in `coil-factory`.
 
 ## Using it
 
-A module is live when it imports `live`. The module that serves nREPL imports
-`live.nrepl` as well:
+A program that loads `live` is live as a whole: every module of it, the
+toolchain's library excluded (the compiler says which files are the
+library's). One `(import "live")` anywhere does it, or `coil build --use live`.
+The module that serves nREPL imports `live.nrepl` as well:
 
 ```coil
 (module app)
@@ -50,7 +52,7 @@ the server):
   program's state file is missing or is another build's, every `eval` replies
   `state-unavailable` and says where it looked.
 
-What is live: every `defn` of a live module (generic or not, with pattern or
+What is live: every `defn` of the program (generic or not, with pattern or
 constant type parameters) and every method of its impls. A `defn*`, a function
 that takes or returns `Code`, and a function with a calling convention of its
 own (`:cc`) are compiled as written.
@@ -62,7 +64,8 @@ own (`:cc`) are compiled as written.
 - `tests/*_host.coil` and `tests/scenarios/*.scn` in a compiler session
   (`tests/scenarios.coil` is the runner);
 - the same scenario files against built programs over nREPL
-  (`tests/running/run.py`: a scenario's first edit is the program);
+  (`tests/running/run.py`: a scenario's first edit is the program), and the
+  ones that need a built program (`tests/running/scenarios/*.scn`);
 - Coil's example programs built as live programs, which must behave as their
   plain builds do (`tests/running/examples.py`, when `../coil` is there).
 

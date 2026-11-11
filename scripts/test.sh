@@ -27,7 +27,7 @@ fi
 # The same scenarios against running programs: each is built ahead of time
 # with its compiler state, started, and edited over nREPL (SPEC.md A3).
 if [ $# = 0 ]; then
-  out=$(COIL="$COIL" python3 tests/running/run.py tests/scenarios/*.scn 2>&1); rc=$?
+  out=$(COIL="$COIL" python3 tests/running/run.py tests/scenarios/*.scn tests/running/scenarios/*.scn 2>&1); rc=$?
   printf '%s\n' "$out" | tail -40
   [ "$rc" = 0 ] || fail=1
 fi
