@@ -1,0 +1,62 @@
+;;; What a live program calls at run time: the gate edits are published under,
+;;; and the wait of a thread that calls a paused function (SPEC.md A1).
+(module live.rt)
+(import "coil.primitive" :as primitive)
+(import "coil.sync" :as sync)
+
+(export publish-begin! publish-end! await-redefinition)
+
+;;; Every edit publishes its var cells while holding `lock` and then notifies
+;;; `published`, so a thread waiting on a paused function sees a cell change it
+;;; is waiting for and never misses one.
+(defstruct Gate
+  [(lock sync/Mutex) (published sync/Condition) (ready bool)])
+
+(defn gate [] (-> (ptr Gate))
+  (primitive/alloc-static Gate))
+
+;;; R's value, or a panic saying WHAT failed: a lock that cannot be taken leaves
+;;; nothing an edit could safely do.
+(defn must [(what Code) (r Code)] (-> Code)
+  `(match ~r
+     (Ok [value] value)
+     (Err [_] (panic ~what))))
+
+;;; Begin publishing an edit's cells. Edits are published one at a time, and the
+;;; first one makes the gate: no thread can be waiting before a cell holds a
+;;; pause, and only a published edit puts one there.
+(defn publish-begin! [] (-> i64)
+  (let [g (gate)]
+    (unless (.ready g)
+      (match (sync/Mutex::init (field g lock))
+        (Ok [_] 0)
+        (Err [_] (panic "live: the publish lock could not be made")))
+      (match (sync/Condition::init (field g published))
+        (Ok [_] 0)
+        (Err [_] (panic "live: the publish condition could not be made")))
+      (set! (.ready g) true)
+      0)
+    (must "live: the publish lock could not be taken" (lock! (field g lock)))))
+
+;;; The edit's cells are written: wake every thread waiting on a paused function.
+(defn publish-end! [] (-> i64)
+  (let [g (gate)]
+    (must "live: waiting threads could not be notified"
+          (notify-all! (field g published)))
+    (must "live: the publish lock could not be released"
+          (unlock! (field g lock)))))
+
+;;; Park the calling thread until CELL, a function's var cell, holds something
+;;; other than PAUSE, the address of the pause it holds now: until the function
+;;; is redefined. Only the calling thread waits.
+(defn await-redefinition [(cell (ptr i64)) (pause i64)] (-> i64)
+  (let [g (gate)]
+    (must "live: the publish lock could not be taken" (lock! (field g lock)))
+    (loop (if (!= (primitive/load cell) pause)
+              (break)
+              (do
+                (must "live: waiting for a redefinition failed"
+                      (wait! (field g published) (field g lock)))
+                0)))
+    (must "live: the publish lock could not be released"
+          (unlock! (field g lock)))))

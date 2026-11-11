@@ -1,0 +1,35 @@
+(module live.tests.fn-host)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.slice" :use *)
+(import "coil.str" :use *)
+(import "coil.jit" :as jit)
+
+(defn edit [(s (ptr jit/JitSession)) (what (slice u8)) (source (slice u8))] (-> i64)
+  (let [r (jit/jit-compile-with-entry! s source "(live/commit)")]
+    (println "edit  {} -> {}" what r)
+    (when (!= r 0) (println "{}" (jit/jit-diagnostic s)))
+    r))
+
+(defn probe [(s (ptr jit/JitSession)) (what (slice u8)) (expression (slice u8))] (-> i64)
+  (let [r (jit/jit-compile-with-entry! s "(module app)" expression)]
+    (println "probe {} -> {}" what r)
+    (when (and (!= r 0) (< r 10)) (println "{}" (jit/jit-diagnostic s)))
+    r))
+
+(defn main [] (-> i64)
+  (let [(mut s) (jit/jit-session-new (malloc-allocator))]
+    (edit (mut s) "define F G K"
+          "(module app) (import \"live\")
+           (defn F [(x i64)] (-> bool) (> x 1))
+           (defn G [] (-> bool) (F 2))
+           (defn K [] (-> i64) (if (G) 100 200))")
+    (probe (mut s) "K = 100" "(K)")
+    (edit (mut s) "F body" "(module app) (defn F [(x i64)] (-> bool) (> x 5))")
+    (probe (mut s) "K = 200 (G compiled before sees new F)" "(K)")
+    (edit (mut s) "F gains a parameter" "(module app) (defn F [(x i64) (y i64)] (-> bool) (> x y))")
+    (probe (mut s) "new F works = 11" "(if (F 5 3) 11 12)")
+    (edit (mut s) "G fixed" "(module app) (defn G [] (-> bool) (F 2 3))")
+    (probe (mut s) "K = 200" "(K)")
+    (edit (mut s) "G fixed other way" "(module app) (defn G [] (-> bool) (F 4 3))")
+    (probe (mut s) "K = 100" "(K)")
+    0))

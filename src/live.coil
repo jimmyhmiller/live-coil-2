@@ -1,0 +1,387 @@
+;;; live: redefine the functions of a running program one form at a time.
+;;;
+;;; A metaprogram for a compiler session. Import it and submit each edit with the
+;;; transaction entry `(live/commit)`:
+;;;
+;;;     (jit-compile-with-entry! session "(module app) (import \"live\") (defn f …)" "(live/commit)")
+;;;
+;;; Every function is published through a var cell and called through it, so a
+;;; redefinition reaches every caller, compiled before or after it. What an edit
+;;; does is SPEC.md's: a redefinition with the same signature swaps the cell; one
+;;; with another signature gets a new cell, and each function that called the old
+;;; one is checked again from its accepted source, and is recompiled when it
+;;; still typechecks and paused when it does not (A1, A2).
+;;;
+;;; The compiler only compiles. Which functions depend on the edited one is its
+;;; answer (`coil.meta/dependents`); whether one still typechecks is its checker's.
+(module live)
+(import "coil.primitive" :as primitive)
+(import "coil.meta" :as meta)
+(import "coil.phase" :as phase)
+(import "coil.var" :as var)
+(import "coil.cc" :as cc)
+(import "coil.jit.reload" :as reload)
+(import "coil.slice" :use *)
+(import "coil.str" :use *)
+(import "live.rt" :as rt)
+
+(export commit)
+
+;;; The transaction entry of an edit. The transform replaces it with the edit's
+;;; cell updates.
+(defn commit [] (-> Code)
+  (primitive/error "live/commit must be the transaction entry of a submission"))
+
+; ---- the session's record of what is live --------------------------------------
+; The state kept across submissions is `(ENTRIES RECHECK)`. An entry is
+; `(MODULE NAME IMPLEMENTATION PARAMS RET SOURCE)`: a live function, the function
+; its cell holds, its signature and its accepted source. RECHECK is this
+; submission's alone: `(MODULE IMPLEMENTATION NAME)` for each dependent it checks
+; again, which the transform over the checked program reads.
+
+(defn state-entries [(state Code)] (-> Code)
+  (primitive/code-nth state 0))
+
+(defn state-recheck [(state Code)] (-> Code)
+  (primitive/code-nth state 1))
+
+(defn empty-state [] (-> Code)
+  `(() ()))
+
+(defn same-text? [(x Code) (y Code)] (-> bool)
+  (= (primitive/code-source x) (primitive/code-source y)))
+
+;;; The entry of NAME in MODULE, or an empty list.
+(defn entry-of [(entries Code) (module Code) (name Code)] (-> Code)
+  (let [(mut found) `()]
+    (for [i 0 (primitive/code-count entries)]
+      (let [e (primitive/code-nth entries i)]
+        (when (and (same-text? (primitive/code-nth e 0) module)
+                   (same-text? (primitive/code-nth e 1) name))
+          (set! found e)
+          0)))
+    found))
+
+(defn entry? [(e Code)] (-> bool)
+  (> (primitive/code-count e) 0))
+
+;;; ENTRIES with the entry of ENTRY's function replaced by ENTRY, or ENTRY added.
+(defn entries-with [(entries Code) (entry Code)] (-> Code)
+  (let [out (primitive/code-list-new)
+        (mut replaced) false]
+    (for [i 0 (primitive/code-count entries)]
+      (let [e (primitive/code-nth entries i)]
+        (if (and (same-text? (primitive/code-nth e 0) (primitive/code-nth entry 0))
+                 (same-text? (primitive/code-nth e 1) (primitive/code-nth entry 1)))
+            (do
+              (primitive/code-list-push! out entry)
+              (set! replaced true)
+              0)
+            (do (primitive/code-list-push! out e) 0))))
+    (unless (load replaced) (primitive/code-list-push! out entry) 0)
+    (primitive/code-list-done out)))
+
+; ---- reading a submitted definition --------------------------------------------
+
+;;; A runtime function this policy publishes: a `defn` that is not generic and
+;;; neither takes nor returns Code.
+(defn live-defn? [(f Code)] (-> bool)
+  (and (reload/rr-defn? f)
+       (primitive/code-eq (primitive/code-nth f 0) `defn)
+       (primitive/code-vector? (primitive/code-nth f 2))
+       (primitive/code-list? (primitive/code-nth f 3))
+       (not (primitive/code-eq (primitive/code-nth (primitive/code-nth f 3) 1)
+                               `Code))))
+
+(defn commit-marker? [(x Code)] (-> bool)
+  (and (primitive/code-list? x)
+       (= (primitive/code-count x) 1)
+       (primitive/code-eq (primitive/code-nth x 0) `live/commit)))
+
+;;; Whether M holds the transaction entry `(live/commit)`.
+(defn commits? [(m Code)] (-> bool)
+  (let [(mut found) false]
+    (for [i 1 (primitive/code-count m)]
+      (let [f (primitive/code-nth m i)]
+        (when (and (reload/rr-defn? f)
+                   (= (primitive/code-count f) 5)
+                   (commit-marker? (primitive/code-nth f 4)))
+          (set! found true)
+          0)))
+    (load found)))
+
+;;; The name of the function that is NAME's implementation as of this submission.
+(defn implementation-name [(name Code)] (-> Code)
+  (primitive/syntax->datum (primitive/code-symbol (primitive/code-symbol name
+                                                                         "--v")
+                                                  (primitive/int->str (primitive/code-session-submission)))))
+
+;;; `(defn IMPLEMENTATION PARAMS RET BODY…)` from the definition F.
+(defn implementation-of [(implementation Code) (f Code)] (-> Code)
+  `(defn ~implementation
+     ~(primitive/code-nth f 2)
+     ~(primitive/code-nth f 3)
+     ~@(reload/rr-body f 4 (primitive/code-count f))))
+
+;;; The types of the cell's function pointer: `(fnptr-of IMPLEMENTATION)`'s,
+;;; which takes a struct, sum or array by reference.
+(defn cell-param-types [(m Code) (params Code)] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (for [i 0 (primitive/code-count params)]
+      (primitive/code-list-push! out
+                                 (reload/rr-abi-param-type m
+                                                           (reload/rr-param-type (primitive/code-nth params
+                                                                                                     i)))))
+    (primitive/code-list-done out)))
+
+;;; The `def` that is NAME's var cell, holding IMPLEMENTATION.
+(defn cell-of [(m Code) (name Code) (implementation Code) (f Code)] (-> Code)
+  (let [params (primitive/code-nth f 2)
+        ret (primitive/code-nth (primitive/code-nth f 3) 1)]
+    `(def ~name
+       ~@(reload/rr-params-annotation params)
+       (var/var-static (fnptr (cc/C) [~@(cell-param-types m params)] ~ret)
+                       (primitive/fnptr-of ~implementation)))))
+
+;;; MODULE.NAME, as the compiler names a definition.
+(defn qualified [(module Code) (name Code)] (-> Code)
+  (primitive/syntax->datum (primitive/code-symbol (primitive/code-symbol module
+                                                                         ".")
+                                                  name)))
+
+;;; The live functions whose current implementation depends on MODULE.NAME, as
+;;; their entries: the compiler's dependents, of which the ones that are current
+;;; implementations are kept.
+(defn dependent-entries [(entries Code) (module Code) (name Code)] (-> Code)
+  (let [out (primitive/code-list-new)
+        owners
+          (match (meta/dependents (qualified module name))
+            (primitive/Answer [records] records)
+            (primitive/NotInProgram [] `())
+            (primitive/NoProgram [] `()))]
+    (for [i 0 (primitive/code-count owners)]
+      (let [owner (primitive/code-nth (primitive/code-nth owners i) 0)]
+        (for [k 0 (primitive/code-count entries)]
+          (let [e (primitive/code-nth entries k)]
+            (when (same-text? owner
+                              (qualified (primitive/code-nth e 0)
+                                         (primitive/code-nth e 2)))
+              (primitive/code-list-push! out e)
+              0)))))
+    (primitive/code-list-done out)))
+
+;;; Whether M defines the live function NAME in this submission.
+(defn submits? [(m Code) (name Code)] (-> bool)
+  (let [(mut found) false]
+    (for [i 1 (primitive/code-count m)]
+      (let [f (primitive/code-nth m i)]
+        (when (and (live-defn? f) (same-text? (primitive/code-nth f 1) name))
+          (set! found true)
+          0)))
+    (load found)))
+
+; ---- lowering a submission -------------------------------------------------------
+
+;;; M with each live definition lowered, and its transaction entry made the
+;;; cell updates. ENTRIES and RECHECK are read and replaced.
+(defn lower-module [(m Code) (entries (mut Code)) (recheck CodeBuilder)] (-> Code)
+  (let [out (primitive/code-list-new)
+        updates (primitive/code-list-new)
+        module (primitive/code-nth m 0)]
+    (primitive/code-list-push! out module)
+    (for [i 1 (primitive/code-count m)]
+      (let [f (primitive/code-nth m i)]
+        (cond (and (reload/rr-defn? f)
+                   (= (primitive/code-count f) 5)
+                   (commit-marker? (primitive/code-nth f 4)))
+                0
+              (not (live-defn? f)) (do (primitive/code-list-push! out f) 0)
+              :else
+                (let [name (primitive/code-nth f 1)
+                      implementation (implementation-name name)
+                      params (primitive/code-nth f 2)
+                      retform (primitive/code-nth f 3)
+                      known (entry-of (load entries) module name)
+                      same
+                        (and (entry? known)
+                             (same-text? (primitive/code-nth known 3) params)
+                             (same-text? (primitive/code-nth known 4) retform))]
+                  (primitive/code-list-push! out (implementation-of implementation f))
+                  (if same
+                      (do
+                        (primitive/code-list-push! updates
+                                                   `(set ~name
+                                                         (primitive/fnptr-of ~implementation)))
+                        0)
+                      (do
+                        ; A new signature is a new cell. Each live function that
+                        ; called through the old one is checked again from its
+                        ; accepted source, against the new one.
+                        (when (entry? known)
+                          (primitive/code-list-push! out `(retire-def ~name))
+                          (let [dependents
+                                  (dependent-entries (load entries) module name)]
+                            (for [d 0 (primitive/code-count dependents)]
+                              (let [e (primitive/code-nth dependents d)
+                                    dname (primitive/code-nth e 1)]
+                                (unless (or (same-text? dname name)
+                                            (submits? m dname))
+                                  (let [dimpl (implementation-name dname)
+                                        source (primitive/code-nth e 5)]
+                                    (primitive/code-list-push! out
+                                                               (implementation-of dimpl
+                                                                                  source))
+                                    (primitive/code-list-push! updates
+                                                               `(set ~dname
+                                                                     (primitive/fnptr-of ~dimpl)))
+                                    (primitive/code-list-push! recheck
+                                                               `(~module ~dimpl ~dname))
+                                    (set! entries
+                                          (entries-with (load entries)
+                                                        `(~module ~dname
+                                                           ~dimpl
+                                                           ~(primitive/code-nth e 3)
+                                                           ~(primitive/code-nth e 4)
+                                                           ~source)))
+                                    0)))))
+                          0)
+                        (primitive/code-list-push! out
+                                                   (cell-of m name implementation f))
+                        0))
+                  (set! entries
+                        (entries-with (load entries)
+                                      `(~module ~name ~implementation ~params ~retform ~f)))
+                  0))))
+    ; the entry: publish every cell this edit writes, under the gate
+    (for [i 1 (primitive/code-count m)]
+      (let [f (primitive/code-nth m i)]
+        (when (and (reload/rr-defn? f)
+                   (= (primitive/code-count f) 5)
+                   (commit-marker? (primitive/code-nth f 4)))
+          (primitive/code-list-push! out
+                                     `(~(primitive/code-nth f 0) ~(primitive/code-nth f
+                                                                                      1)
+                                         ~(primitive/code-nth f 2)
+                                         ~(primitive/code-nth f 3)
+                                         (do
+                                           (rt/publish-begin!)
+                                           ~@(primitive/code-list-done updates)
+                                           (rt/publish-end!)
+                                           0)))
+          0)))
+    (primitive/code-list-done out)))
+
+(defn lower [(modules Code)] (-> Code)
+  (let [(mut active) false]
+    (for [i 0 (primitive/code-count modules)]
+      (when (commits? (primitive/code-nth modules i)) (set! active true) 0))
+    (if (not (and (load active) (primitive/code-session-active?)))
+        `(do ~@modules)
+        (let [state (primitive/code-session-state (empty-state))
+              (mut entries) (state-entries state)
+              recheck (primitive/code-list-new)
+              out (primitive/code-list-new)]
+          (for [i 0 (primitive/code-count modules)]
+            (let [m (primitive/code-nth modules i)]
+              (primitive/code-list-push! out
+                                         (if (commits? m)
+                                             (lower-module m (mut entries) recheck)
+                                             m))))
+          (primitive/code-session-stage! `(~(load entries) ~(primitive/code-list-done recheck)))
+          `(do ~@(primitive/code-list-done out))))))
+
+(transform lower :phase (phase/BeforeExpand))
+
+; ---- pausing what no longer typechecks -----------------------------------------
+
+;;; The first error the checker reported under F, as a one-element list of its
+;;; message; or an empty list.
+(defn first-error [(f Code)] (-> Code)
+  (match (primitive/check-error f)
+    (primitive/FailsAt [message] `(~message))
+    (primitive/ChecksClean []
+                           (if (primitive/code-list? f)
+                               (let [(mut found) `()]
+                                 (for [i 0 (primitive/code-count f)]
+                                   (when (= (primitive/code-count found) 0)
+                                     (set! found
+                                           (first-error (primitive/code-nth f i)))
+                                     0))
+                                 (load found))
+                               `()))))
+
+;;; The live function F, a checked definition, is being checked again as
+;;; IMPLEMENTATION of NAME in MODULE (an empty list when it is not).
+(defn rechecked [(recheck Code) (module Code) (f Code)] (-> Code)
+  (let [(mut found) `()]
+    (when (and (primitive/code-list? f) (>= (primitive/code-count f) 5))
+      (for [i 0 (primitive/code-count recheck)]
+        (let [r (primitive/code-nth recheck i)]
+          (when (and (same-text? (primitive/code-nth r 0) module)
+                     (same-text? (primitive/code-nth r 1) (primitive/code-nth f 1)))
+            (set! found r)
+            0)))
+      0)
+    (load found)))
+
+;;; F's parameters' names, to pass on.
+(defn arguments [(params Code)] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (for [i 0 (primitive/code-count params)]
+      (let [binder (primitive/code-nth (primitive/code-nth params i) 0)]
+        (unless (primitive/code-sym? binder)
+          (primitive/error "live: a paused function's parameters must be plain names"))
+        (primitive/code-list-push! out binder)))
+    (primitive/code-list-done out)))
+
+;;; F as a pause: it parks the calling thread until NAME's cell holds something
+;;; else, then calls through the cell (A1).
+(defn pause-of [(f Code) (name Code)] (-> Code)
+  (let [implementation (primitive/code-nth f 1)
+        params (primitive/code-nth f 2)]
+    `(~(primitive/code-nth f 0) ~implementation
+        ~params
+        ~(primitive/code-nth f 3)
+        (do
+          (rt/await-redefinition (primitive/cast (ptr i64)
+                                                 (primitive/load (primitive/field ~name
+                                                                                  cell)))
+                                 (primitive/cast i64
+                                                 (primitive/cast (ptr i8)
+                                                                 (primitive/fnptr-of ~implementation))))
+          (~name ~@(arguments params))))))
+
+(defn pause [(modules Code)] (-> Code)
+  (let [recheck
+          (if (primitive/code-session-active?)
+              (state-recheck (primitive/code-session-staged-state (empty-state)))
+              `())
+        out (primitive/code-list-new)]
+    (for [mi 0 (primitive/code-count modules)]
+      (let [m (primitive/code-nth modules mi)
+            forms (primitive/code-list-new)
+            module (primitive/code-nth m 0)]
+        (primitive/code-list-push! forms module)
+        (for [i 1 (primitive/code-count m)]
+          (let [f (primitive/code-nth m i)
+                r (rechecked recheck module f)]
+            (primitive/code-list-push! forms
+                                       (if (= (primitive/code-count r) 0)
+                                           f
+                                           (let [error (first-error f)]
+                                             (if (= (primitive/code-count error)
+                                                    0)
+                                                 f
+                                                 (do
+                                                   (primitive/warn f
+                                                                   (primitive/code-source `(live paused
+                                                                                                ~(primitive/code-nth r
+                                                                                                                     2)
+                                                                                                ~@error)))
+                                                   (pause-of f
+                                                             (primitive/code-nth r
+                                                                                 2)))))))))
+        (primitive/code-list-push! out (primitive/code-list-done forms))))
+    `(do ~@(primitive/code-list-done out))))
+
+(transform pause)
