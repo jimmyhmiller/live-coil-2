@@ -1,0 +1,31 @@
+;;@ scenario D: first body uses *, comptime, redefine with +
+;;@ edit
+(module app) (import "live")
+(defn build [(x i64)] (-> i64) (* x 3))
+(const TABLE i64 (comptime (build 2)))
+;;@ edit
+(module app)
+(defn build [(x i64)] (-> i64) (+ x 5))
+;;@ expect (build 2) = 7
+
+;;@ scenario E: first body plain, comptime, redefine with *
+;;@ edit
+(module app) (import "live")
+(defn build [(x i64)] (-> i64) x)
+(const TABLE i64 (comptime (build 2)))
+;;@ edit
+(module app)
+(defn build [(x i64)] (-> i64) (* x 5))
+;;@ expect (build 2) = 10
+
+;;@ scenario F: comptime in a later edit, then redefine with *
+;;@ edit
+(module app) (import "live")
+(defn build [(x i64)] (-> i64) (* x 3))
+;;@ edit
+(module app)
+(const TABLE i64 (comptime (build 2)))
+;;@ edit
+(module app)
+(defn build [(x i64)] (-> i64) (* x 5))
+;;@ expect (build 2) = 10

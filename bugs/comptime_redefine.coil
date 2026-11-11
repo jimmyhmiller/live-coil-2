@@ -1,0 +1,55 @@
+(module live.bugs.comptime-redefine)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.jit" :as jit)
+(defn step [(s (ptr jit/JitSession)) (what (slice u8)) (src (slice u8)) (entry (slice u8))] (-> i64)
+  (let [r (jit/jit-compile-with-entry! s src entry)]
+    (println "{} -> {}" what r)
+    (when (= r 1) (println "{}" (jit/jit-diagnostic s)))
+    r))
+(defn main [] (-> i64)
+  (let [(mut s) (jit/jit-session-new (malloc-allocator))]
+    (jit/jit-session-set-quiet! (mut s) true)
+    (step (mut s) "0 the transform" "(module gen) (import \"coil.primitive\" :as primitive) (import \"coil.cc\" :as cc) (import \"coil.phase\" :as phase)
+      (defn build-defn? [(f Code)] (-> bool)
+        (and (primitive/code-list? f) (= (primitive/code-count f) 5) (primitive/code-eq (primitive/code-nth f 0) `defn)
+             (= (primitive/code-source (primitive/code-nth f 1)) \"build\")))
+      (defn go? [(f Code)] (-> bool)
+        (and (primitive/code-list? f) (= (primitive/code-count f) 1) (primitive/code-eq (primitive/code-nth f 0) `go)))
+      (defn going? [(m Code)] (-> bool)
+        (let [(mut found) false]
+          (for [i 1 (primitive/code-count m)] (when (go? (primitive/code-nth m i)) (set! found true)))
+          found))
+      (defn rewrite [(modules Code)] (-> Code)
+        (let [out (primitive/code-list-new)
+              state (primitive/code-session-state `())]
+          (for [mi 0 (primitive/code-count modules)]
+            (let [m (primitive/code-nth modules mi)
+                  forms (primitive/code-list-new)]
+              (primitive/code-list-push! forms (primitive/code-nth m 0))
+              (for [i 1 (primitive/code-count m)]
+                (let [f (primitive/code-nth m i)]
+                  (if (go? f) 0
+                  (if (not (and (going? m) (build-defn? f)))
+                      (do (primitive/code-list-push! forms f) 0)
+                      (let [impl (primitive/fresh-identifier \"build\")
+                            cell (primitive/syntax->datum `build--cell)
+                            install (primitive/syntax->datum `install)]
+                        (primitive/code-list-push! forms `(defn ~impl ~(primitive/code-nth f 2) ~(primitive/code-nth f 3) ~(primitive/code-nth f 4)))
+                        (if (= (primitive/code-count state) 0)
+                            (do
+                              (primitive/code-list-push! forms `(defn ~cell [] (-> (ptr (fnptr (cc/C) [i64] i64))) (primitive/alloc-static (fnptr (cc/C) [i64] i64) (primitive/fnptr-of ~impl))))
+                              (primitive/code-list-push! forms `(defn ~(primitive/code-nth f 1) [(x i64)] (-> i64) (primitive/call-ptr (primitive/load (~cell)) x)))
+                              0)
+                            (do
+                              (primitive/code-list-push! forms `(defn ~install [] (-> i64) (primitive/store! (~cell) (primitive/fnptr-of ~impl)) 0))
+                              0))
+                        (primitive/code-session-stage! `(~impl))
+                        0)))))
+              (primitive/code-list-push! out (primitive/code-list-done forms))))
+          `(do ~@(primitive/code-list-done out))))
+      (transform rewrite :phase (phase/BeforeExpand))" "0")
+    (step (mut s) "1 build + comptime const" "(module app) (import \"gen\") (go) (defn build [(x i64)] (-> i64) x) (const TABLE i64 (comptime (build 2))) (defn rd [] (-> i64) TABLE)" "0")
+    (step (mut s) "  rd (want 2)" "(module app)" "(rd)")
+    (step (mut s) "2 build again, with *" "(module app) (go) (defn build [(x i64)] (-> i64) (* x 5))" "(install)")
+    (step (mut s) "  build 2 (want 10)" "(module app)" "(build 2)")
+    0))
