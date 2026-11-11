@@ -280,11 +280,28 @@
           0)))
     (load found)))
 
+;;; Whether F is annotated `:cc`: it is called by a convention of its own, which
+;;; a pointer to it cannot carry, so it is not called through a cell.
+(defn own-convention? [(f Code)] (-> bool)
+  (let [(mut found) false
+        (mut at) 2]
+    (loop (if (and (< (+ (load at) 1) (primitive/code-count f))
+                   (primitive/code-keyword? (primitive/code-nth f (load at))))
+              (do
+                (when (primitive/code-eq (primitive/code-nth f (load at)) `:cc)
+                  (set! found true)
+                  0)
+                (set! at (+ (load at) 2)))
+              (break)))
+    (load found)))
+
 ;;; A runtime function this policy makes live: a `defn` that neither takes nor
-;;; returns Code. A `defn*` is left as it is written, a function bound for good.
+;;; returns Code. A `defn*` is left as it is written, a function bound for good,
+;;; and so is one with a calling convention of its own.
 (defn live-defn? [(f Code)] (-> bool)
   (and (reload/rr-defn? f)
        (primitive/code-eq (primitive/code-nth f 0) `defn)
+       (not (own-convention? f))
        (let [at (params-at f)]
          (and (< (+ at 1) (primitive/code-count f))
               (primitive/code-vector? (primitive/code-nth f at))
@@ -366,7 +383,8 @@
 (defn implementation-name [(name Code)] (-> Code)
   (primitive/fresh-identifier (primitive/code-source name)))
 
-;;; The names F's type parameters bind: `T` of `T` and of `(T Bound)`.
+;;; The names F's type parameters bind: `T` of `T` and of `(T Bound)`, and `N`
+;;; of `(const N T)`.
 (defn type-arguments [(f Code)] (-> Code)
   (let [out (primitive/code-list-new)]
     (when (generic? f)
@@ -374,9 +392,11 @@
         (for [i 0 (primitive/code-count tps)]
           (let [tp (primitive/code-nth tps i)]
             (primitive/code-list-push! out
-                                       (if (primitive/code-list? tp)
-                                           (primitive/code-nth tp 0)
-                                           tp)))))
+                                       (cond (not (primitive/code-list? tp)) tp
+                                             (primitive/code-eq (primitive/code-nth tp 0)
+                                                                `const)
+                                               (primitive/code-nth tp 1)
+                                             :else (primitive/code-nth tp 0))))))
       0)
     (primitive/code-list-done out)))
 
@@ -394,18 +414,50 @@
   `(~@(type-parameters f) ~(primitive/code-nth f (params-at f))
       ~(primitive/code-nth f (+ (params-at f) 1))))
 
-;;; F's parameters' names, to pass on.
-(defn arguments [(f Code)] (-> Code)
+;;; F's parameters as a function that only passes them on declares them: each
+;;; one a name and its type. A parameter F binds by a pattern keeps the name
+;;; the pattern gives the whole value (`(as NAME …)`), or gets a name of its
+;;; own, since nothing here reads its parts.
+(defn plain-parameters [(f Code)] (-> Code)
   (let [out (primitive/code-list-new)
         params (primitive/code-nth f (params-at f))]
     (for [i 0 (primitive/code-count params)]
-      (let [p (primitive/code-nth params i)
-            binder (if (primitive/code-list? p) (primitive/code-nth p 0) p)]
-        (unless (primitive/code-sym? binder)
-          (primitive/report p
-                            "live: a live function's parameters are plain names, each with its type")
-          0)
-        (primitive/code-list-push! out binder)))
+      (let [p (primitive/code-nth params i)]
+        (cond (not (and (primitive/code-list? p) (= (primitive/code-count p) 2)))
+                (do
+                  (primitive/report p
+                                    "live: a live function's parameters are each `(NAME TYPE)` or `(PATTERN TYPE)`")
+                  0)
+              (primitive/code-sym? (primitive/code-nth p 0))
+                (do (primitive/code-list-push! out p) 0)
+              ; `(as NAME PATTERN)` names the parameter, and a caller may pass
+              ; it by that name
+              (let [binder (primitive/code-nth p 0)]
+                (and (primitive/code-list? binder)
+                     (= (primitive/code-count binder) 3)
+                     (primitive/code-eq (primitive/code-nth binder 0) `as)
+                     (primitive/code-sym? (primitive/code-nth binder 1))))
+                (do
+                  (primitive/code-list-push! out
+                                             `(~(primitive/code-nth (primitive/code-nth p
+                                                                                        0)
+                                                                    1)
+                                                 ~(primitive/code-nth p 1)))
+                  0)
+              :else
+                (do
+                  (primitive/code-list-push! out
+                                             `(~(primitive/fresh-identifier "argument") ~(primitive/code-nth p
+                                                                                                             1)))
+                  0))))
+    (primitive/code-list-like params (primitive/code-list-done out))))
+
+;;; The names PARAMS, plain parameters, declare, to pass on.
+(defn arguments [(params Code)] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (for [i 0 (primitive/code-count params)]
+      (primitive/code-list-push! out
+                                 (primitive/code-nth (primitive/code-nth params i) 0)))
     (primitive/code-list-done out)))
 
 ;;; `(defn IMPLEMENTATION …)`: F under the name its cell holds it by.
@@ -424,21 +476,22 @@
      (primitive/alloc-static (ptr i8) ~(code-of implementation f))))
 
 ;;; A call of what the cell named CELL holds, as the function named SELF with F's
-;;; signature calls it: the address is called as a function of SELF's own type
+;;; signature and the parameters PARAMS calls it: the address is called as a function of SELF's own type
 ;;; (`live.rt/held`), which is the type of every implementation the cell holds.
-(defn call-through [(cell Code) (self Code) (f Code)] (-> Code)
+(defn call-through [(cell Code) (self Code) (f Code) (params Code)] (-> Code)
   `(primitive/call-ptr (rt/held (primitive/fnptr-of ~self ~@(instance-of f))
                                 (~cell ~@(instance-of f)))
-                       ~@(arguments f)))
+                       ~@(arguments params)))
 
 ;;; F as its callers name it: a call through its cell.
 (defn stub-of [(cell Code) (f Code)] (-> Code)
-  `(defn ~(primitive/code-nth f 1)
-     ~@(reload/rr-body f 2 (header-end f))
-     ~@(type-parameters f)
-     ~(primitive/code-nth f (params-at f))
-     ~(primitive/code-nth f (+ (params-at f) 1))
-     ~(call-through cell (primitive/code-nth f 1) f)))
+  (let [params (plain-parameters f)]
+    `(defn ~(primitive/code-nth f 1)
+       ~@(reload/rr-body f 2 (header-end f))
+       ~@(type-parameters f)
+       ~params
+       ~(primitive/code-nth f (+ (params-at f) 1))
+       ~(call-through cell (primitive/code-nth f 1) f params))))
 
 ;;; MODULE.NAME, as the compiler names a definition.
 (defn qualified [(module Code) (name Code)] (-> Code)
@@ -805,10 +858,11 @@
      (panic "live: a function that only stands for a method cell's type was called")))
 
 (defn method-stub [(cell Code) (definition Code)] (-> Code)
-  `(~(primitive/code-nth definition 1)
-      ~(primitive/code-nth definition (params-at definition))
-      ~(primitive/code-nth definition (+ (params-at definition) 1))
-      ~(call-through cell (method-type-name cell) definition)))
+  (let [params (plain-parameters definition)]
+    `(~(primitive/code-nth definition 1)
+        ~params
+        ~(primitive/code-nth definition (+ (params-at definition) 1))
+        ~(call-through cell (method-type-name cell) definition params))))
 
 ;;; Lower the impl F. When it has the methods the accepted impl of its header
 ;;; has, each with the signature it had, the edit changes bodies only: each
@@ -1096,12 +1150,15 @@
 (defn pause-of [(f Code) (e Code)] (-> Code)
   (let [implementation (primitive/code-nth f 1)
         source (entry-source e)
-        instance (instance-of source)]
-    `(~@(reload/rr-body f 0 (+ (params-at f) 2))
+        instance (instance-of source)
+        params (plain-parameters f)]
+    `(~@(reload/rr-body f 0 (params-at f))
+        ~params
+        ~(primitive/code-nth f (+ (params-at f) 1))
         (do
           (rt/await-redefinition (~(entry-cell e) ~@instance)
                                  ~(code-of implementation source))
-          ~(call-through (entry-cell e) implementation source)))))
+          ~(call-through (entry-cell e) implementation source params)))))
 
 ;;; F with the report's placeholder replaced by TEXT, a string.
 (defn with-report [(f Code) (text Code)] (-> Code)

@@ -244,3 +244,25 @@
 (defn make [] (-> (fnptr (cc/C) [i64] i64)) (fn [x] (* 100 (step x))))
 ;;@ expect (call-kept 1) = 30
 ;;@ expect (primitive/call-ptr (make) 1) = 300
+
+;;@ scenario fn.shapes: functions that are live however they declare themselves, and one that is not (a pattern parameter, a named one, a constant type parameter, a convention of its own)
+;;@ edit
+(module app) (import "live")
+(defstruct Pair [(a i64) (b i64)])
+(defn sum [((as pair (Pair :a a :b b)) Pair)] (-> i64) (+ a b))
+(defn use-sum [] (-> i64) (sum :pair (Pair :a 3 :b 4)))
+(defn width [(const N i64)] [] (-> i64) N)
+(defn use-width [] (-> i64) (+ (width [(const 4)]) (width [(const 8)])))
+;;@ expect (use-sum) = 7
+;;@ expect (use-width) = 12
+;;@ edit
+(module app)
+(defn sum [((as pair (Pair :a a :b b)) Pair)] (-> i64) (* a b))
+;;@ report ((redefined sum))
+;;@ expect (use-sum) = 12
+;;@ edit
+(module app)
+(defn width [(const N i64)] [] (-> i64) (* N 2))
+;;@ report ((redefined width))
+;;@ expect (use-width) = 24
+;;@ expect (width [(const 16)]) = 32
