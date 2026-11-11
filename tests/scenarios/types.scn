@@ -1,0 +1,48 @@
+;;@ scenario type.header: every object of a struct carries its type, the version that built it and how much it holds inline, and the struct's fields, patterns and derived code are as it was written (coexist 3, 7)
+;;@ edit
+(module app) (import "live")
+(import "live.objects" :as objects)
+(import "coil.primitive" :as primitive)
+(defstruct Point [(x i64) (y i64)])
+(derive Eq Point)
+(defstruct Size [(w i64)])
+(defn area [(p (ptr Point))] (-> i64) (* (.x p) (.y p)))
+(defn point-version [] (-> i64)
+  (let [(mut p) (Point :x 3 :y 4)] (objects/version-of-object (hidden (mut p) live--header))))
+(defn point-capacity [] (-> i64)
+  (let [(mut p) (Point :x 3 :y 4)] (objects/capacity-of-object (hidden (mut p) live--header))))
+(defn type-ids [] (-> i64)
+  (let [(mut p) (Point :x 3 :y 4)
+        (mut s) (Size :w 1)]
+    (+ (* 10 (objects/type-of-object (hidden (mut p) live--header)))
+       (objects/type-of-object (hidden (mut s) live--header)))))
+(defn same [] (-> i64) (if (= (Point :x 1 :y 2) (Point :x 1 :y 2)) 1 0))
+(defn sum [(p Point)] (-> i64) (let [(Point :x a :y b) p] (+ a b)))
+;;@ expect (point-version) = 1
+;;@ expect (point-capacity) = 32
+;;@ expect (primitive/sizeof Point) = 64
+;;@ expect (type-ids) = 12
+;;@ expect (same) = 1
+;;@ expect (sum (Point :x 3 :y 4)) = 7
+;;@ expect (let [(mut p) (Point :x 3 :y 4)] (area (mut p))) = 12
+;;@ edit
+(module app)
+(defstruct Later [(n i64)])
+(defn later-type [] (-> i64)
+  (let [(mut l) (Later :n 1)] (objects/type-of-object (hidden (mut l) live--header))))
+;;@ expect (later-type) = 3
+
+;;@ scenario type.frozen: a struct C lays out, or that fixes its own layout, is frozen: it carries no header and is the bytes it was (coexist 16.1)
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.layout" :as layout)
+(defstruct DivT [(quot i32) (rem i32)])
+(extern div [i32 i32] (-> DivT))
+(defstruct Wire :layout (layout/Packed) [(tag u8) (length u32)])
+(defstruct Plain [(quot i32) (rem i32)])
+(defn divide [] (-> i64) (let [d (div 17 5)] (+ (* 10 (cast i64 (.quot d))) (cast i64 (.rem d)))))
+;;@ expect (primitive/sizeof DivT) = 8
+;;@ expect (primitive/sizeof Wire) = 5
+;;@ expect (primitive/sizeof Plain) = 56
+;;@ expect (divide) = 32

@@ -26,6 +26,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 COIL = os.environ.get("COIL") or shutil.which("coil")
 
+# Programs that cannot be live as written, each with the text its build must
+# stop with. Every struct of a live program carries a header (coexist 3, 7),
+# so a program that asserts the size of a struct it has not frozen with
+# `:layout` is told so by its own assertion (coexist 23, "C layout").
+REFUSED = {
+    "layout.coil": "static assertion failed: this one happens to also be 8",
+}
+
 
 def run(command, **options):
     try:
@@ -59,6 +67,12 @@ def main() -> int:
             live = run([COIL, "build", work / "live" / source.name, "-o", work / "live-program",
                         "--emit-state", work / "live.state", "--quiet"], env=environment)
             checked += 1
+            if source.name in REFUSED:
+                said = "" if live is None else live.stdout + live.stderr
+                if live is None or live.returncode == 0 or REFUSED[source.name] not in said:
+                    failures.append(f"FAIL {source.name}: its live build was to stop with "
+                                    f"{REFUSED[source.name]!r}\n{said[-1500:]}")
+                continue
             if live is None or live.returncode != 0:
                 reason = "timed out" if live is None else (live.stdout + live.stderr)[-1500:]
                 failures.append(f"FAIL {source.name}: the live build failed\n{reason}")

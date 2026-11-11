@@ -38,6 +38,7 @@
 (import "coil.arraylist" :use *)
 (import "coil.hashmap" :use *)
 (import "live.rt" :as rt)
+(import "live.objects" :as objects)
 
 (export commit
         delete
@@ -124,8 +125,14 @@
 (defn state-report [(state Code)] (-> Code)
   (primitive/code-nth state 2))
 
+;;; The live types, each `(MODULE NAME ID)`: a struct of the program and the
+;;; number its objects' headers carry. A state from before there were any has
+;;; none.
+(defn state-types [(state Code)] (-> Code)
+  (if (> (primitive/code-count state) 3) (primitive/code-nth state 3) `()))
+
 (defn empty-state [] (-> Code)
-  `(() () ()))
+  `(() () () ()))
 
 (defn same-text? [(x Code) (y Code)] (-> bool)
   (= (primitive/code-source x) (primitive/code-source y)))
@@ -691,7 +698,13 @@
    (writes i64)
    ; forms this lowering adds to other modules, each `(MODULE FORM)`: a
    ; dependent is compiled again in the module it was written in
-   (elsewhere CodeBuilder)])
+   (elsewhere CodeBuilder)
+   ; the live types this submission adds, each `(MODULE NAME ID)`, and how many
+   ; the program has with them
+   (types CodeBuilder)
+   (type-count (ptr i64))
+   ; the structs C lays out (`c-structs`), by qualified name
+   (c-structs (ptr (ArrayList (slice u8))))])
 
 ;;; The updates that put IMPLEMENTATION in the cell named CELL of a live
 ;;; function whose definition is F: one store, or for a generic one for each
@@ -759,7 +772,10 @@
                           :submitted (.submitted l)
                           :cells 0
                           :writes 0
-                          :elsewhere (.elsewhere l))
+                          :elsewhere (.elsewhere l)
+                          :types (.types l)
+                          :type-count (.type-count l)
+                          :c-structs (.c-structs l))
                       ; A plain name of the dependent's module, which the
                       ; edited module imports to call it: an edit's entry is
                       ; compiled in the module the edit was sent to.
@@ -1096,6 +1112,240 @@
                                         "` is already defined, and this edit would change it"))
   0)
 
+; ---- structs --------------------------------------------------------------------
+; `(defstruct NAME OPTION… [T…]? [FIELD…])`. Every struct of the program is a
+; live type (coexist 3): its objects carry a header and slack, as hidden
+; fields, so nothing that names the struct's fields sees them. A struct that
+; fixes its own layout is frozen (coexist 16.1) and is left as written.
+
+(defn struct-form? [(f Code)] (-> bool)
+  (and (primitive/code-list? f)
+       (>= (primitive/code-count f) 3)
+       (primitive/code-eq (primitive/code-nth f 0) `defstruct)
+       (primitive/code-sym? (primitive/code-nth f 1))))
+
+;;; Where F's options end: at its type parameters, or its fields.
+(defn struct-options-end [(f Code)] (-> i64)
+  (let [(mut at) 2]
+    (loop (if (and (< (+ (load at) 1) (primitive/code-count f))
+                   (primitive/code-keyword? (primitive/code-nth f (load at))))
+              (set! at (+ (load at) 2))
+              (break)))
+    (load at)))
+
+;;; Whether the struct F says how it is laid out: its bytes are its own, as C
+;;; or hardware sees them, and it is not a live type.
+(defn frozen-struct? [(f Code)] (-> bool)
+  (let [(mut found) false
+        end (struct-options-end f)
+        (mut at) 2]
+    (loop (if (>= (load at) end)
+              (break)
+              (let [key (primitive/code-nth f (load at))]
+                (when (or (primitive/code-eq key `:layout)
+                          (primitive/code-eq key `:size)
+                          (primitive/code-eq key `:align)
+                          (primitive/code-eq key `:backing))
+                  (set! found true)
+                  0)
+                (set! at (+ (load at) 2)))))
+    (load found)))
+
+;;; The names of the hidden fields a live struct's objects carry.
+(defn slack-name [] (-> Code)
+  (primitive/syntax->datum `live--slack))
+
+(defn header-name [] (-> Code)
+  (primitive/syntax->datum `live--header))
+
+;;; The struct F as itself, when it names its type parameters: `NAME`, or
+;;; `(NAME T…)`.
+(defn struct-self [(f Code)] (-> Code)
+  (let [end (struct-options-end f)
+        name (primitive/code-nth f 1)]
+    (if (and (< (+ end 1) (primitive/code-count f))
+             (primitive/code-vector? (primitive/code-nth f end))
+             (primitive/code-vector? (primitive/code-nth f (+ end 1))))
+        (let [out (primitive/code-list-new)
+              params (primitive/code-nth f end)]
+          (primitive/code-list-push! out name)
+          (for [i 0 (primitive/code-count params)]
+            (let [tp (primitive/code-nth params i)]
+              (primitive/code-list-push! out
+                                         (cond (not (primitive/code-list? tp)) tp
+                                               (primitive/code-eq (primitive/code-nth tp
+                                                                                      0)
+                                                                  `const)
+                                                 `(const ~(primitive/code-nth tp 1))
+                                               :else (primitive/code-nth tp 0)))))
+          (primitive/code-list-done out))
+        name)))
+
+;;; F as a live type numbered ID: with slack and a header after its fields.
+;;; The header says the object is of this type, built at version 1, and holds
+;;; its fields and slack inline: everything of the struct before the header.
+(defn live-struct [(f Code) (id i64)] (-> Code)
+  (let [end (struct-options-end f)
+        out (primitive/code-list-new)
+        ours
+          `((~(slack-name) (array u64 ~objects/SLACK-WORDS)
+               (primitive/zeroed (array u64 ~objects/SLACK-WORDS)))
+            (~(header-name) objects/Header
+               (objects/header ~id
+                               1
+                               (- (primitive/sizeof ~(struct-self f))
+                                  (primitive/sizeof objects/Header)))))
+        (mut merged) false]
+    (primitive/code-list-push! out (primitive/code-nth f 0))
+    (primitive/code-list-push! out (primitive/code-nth f 1))
+    ; its own hidden fields come first, then ours
+    (let [(mut at) 2]
+      (loop (if (>= (load at) end)
+                (break)
+                (let [key (primitive/code-nth f (load at))
+                      value (primitive/code-nth f (+ (load at) 1))]
+                  (primitive/code-list-push! out key)
+                  (if (primitive/code-eq key `:hidden)
+                      (do
+                        (primitive/code-list-push! out
+                                                   (primitive/code-list-like value
+                                                                             `(~@value ~@ours)))
+                        (set! merged true))
+                      (do (primitive/code-list-push! out value) 0))
+                  (set! at (+ (load at) 2))))))
+    (unless (load merged)
+      (primitive/code-list-push! out `:hidden)
+      (primitive/code-list-push! out (primitive/code-nth `([~@ours]) 0))
+      0)
+    (for [i end (primitive/code-count f)]
+      (primitive/code-list-push! out (primitive/code-nth f i)))
+    (primitive/code-list-done out)))
+
+;;; Add to OUT the struct or sum each type written in TYPES names by value: a
+;;; bare name or an applied one, not what a pointer points at.
+(defn by-value-types! [(out (ptr (ArrayList (slice u8)))) (types Code)] (-> i64)
+  (for [i 0 (primitive/code-count types)]
+    (let [written (primitive/code-nth types i)
+          head
+            (cond (primitive/code-sym? written) written
+                  (and (primitive/code-list? written)
+                       (> (primitive/code-count written) 0)
+                       (primitive/code-sym? (primitive/code-nth written 0))
+                       (not (primitive/code-eq (primitive/code-nth written 0) `ptr))
+                       (not (primitive/code-eq (primitive/code-nth written 0) `fnptr))
+                       (not (primitive/code-eq (primitive/code-nth written 0) `slice)))
+                    (primitive/code-nth written 0)
+                  :else `())]
+      (when (primitive/code-sym? head)
+        (match (primitive/code-type-ref head)
+          (primitive/NamesType [type]
+                               (do (push! out (primitive/code-source type)) 0))
+          (primitive/NamesNoType [] 0))
+        0)))
+  0)
+
+;;; The structs of MODULES that C lays out: each one an `extern` takes or
+;;; returns by value, and each one such a struct holds by value. The extern is
+;;; the program's own statement of the layout, so the struct is frozen
+;;; (coexist 16.1) and carries no header.
+(defn c-structs [(modules Code)] (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] (malloc-allocator))]
+    (for [mi 0 (primitive/code-count modules)]
+      (let [m (primitive/code-nth modules mi)]
+        (for [i 1 (primitive/code-count m)]
+          (let [f (primitive/code-nth m i)]
+            (when (and (primitive/code-list? f)
+                       (> (primitive/code-count f) 2)
+                       (primitive/code-eq (primitive/code-nth f 0) `extern))
+              ; `(extern NAME OPTION… [PARAM-TYPE…] (-> RET))`
+              (for [k 2 (primitive/code-count f)]
+                (let [part (primitive/code-nth f k)]
+                  (cond (primitive/code-vector? part) (by-value-types! (mut out) part)
+                        (and (primitive/code-list? part)
+                             (= (primitive/code-count part) 2)
+                             (primitive/code-eq (primitive/code-nth part 0) `->))
+                          (by-value-types! (mut out)
+                                           `(~(primitive/code-nth part 1)))
+                        :else 0)))
+              0)))))
+    ; and what those hold by value, until nothing is added
+    (let [(mut seen) 0]
+      (loop (if (>= (load seen) (len out))
+                (break)
+                (let [name (get out (load seen))]
+                  (set! seen (+ (load seen) 1))
+                  (for [mi 0 (primitive/code-count modules)]
+                    (let [m (primitive/code-nth modules mi)]
+                      (for [i 1 (primitive/code-count m)]
+                        (let [f (primitive/code-nth m i)]
+                          (when (and (struct-form? f)
+                                     (= (primitive/code-source (qualified (primitive/code-nth m
+                                                                                              0)
+                                                                          (primitive/code-nth f
+                                                                                              1)))
+                                        name))
+                            (let [fields
+                                    (primitive/code-nth f
+                                                        (- (primitive/code-count f) 1))
+                                  types (primitive/code-list-new)]
+                              (when (primitive/code-vector? fields)
+                                (for [k 0 (primitive/code-count fields)]
+                                  (let [field (primitive/code-nth fields k)]
+                                    (when (and (primitive/code-list? field)
+                                               (>= (primitive/code-count field) 2))
+                                      (primitive/code-list-push! types
+                                                                 (primitive/code-nth field
+                                                                                     1))
+                                      0)))
+                                (let [before (len out)
+                                      (mut found) (ArrayList::new [(slice u8)] (malloc-allocator))]
+                                  (by-value-types! (mut found)
+                                                   (primitive/code-list-done types))
+                                  (for [k 0 (len found)]
+                                    (let [(mut known) false]
+                                      (for [j 0 (len out)]
+                                        (when (= (get out j) (get found k))
+                                          (set! known true)
+                                          0))
+                                      (unless (load known)
+                                        (push! (mut out) (get found k))
+                                        0)))
+                                  before)
+                                0))
+                            0)))))))))
+    (load out)))
+
+;;; Whether C lays out the struct NAME of L's module.
+(defn c-struct? [(l (ptr Lowering)) (name Code)] (-> bool)
+  (let [wanted (primitive/code-source (qualified (.module l) name))
+        (mut found) false]
+    (for [i 0 (len (load (.c-structs l)))]
+      (when (= (get (load (.c-structs l)) i) wanted) (set! found true) 0))
+    (load found)))
+
+;;; Whether the struct F has type parameters.
+(defn generic-struct? [(f Code)] (-> bool)
+  (let [end (struct-options-end f)]
+    (and (< (+ end 1) (primitive/code-count f))
+         (primitive/code-vector? (primitive/code-nth f end))
+         (primitive/code-vector? (primitive/code-nth f (+ end 1))))))
+
+;;; Lower the struct F: a live type of the program from now on. A generic
+;;; struct is left as written for now: its header's capacity is the size of
+;;; the instance, and a hidden field's initializer cannot name the struct's
+;;; type parameters. An edit to one is refused as not supported yet.
+(defn lower-struct! [(l (ptr Lowering)) (f Code)] (-> i64)
+  (if (or (frozen-struct? f)
+          (generic-struct? f)
+          (c-struct? l (primitive/code-nth f 1)))
+      (do (primitive/code-list-push! (.out l) f) 0)
+      (let [id (+ (load (.type-count l)) 1)]
+        (store! (.type-count l) id)
+        (primitive/code-list-push! (.types l)
+                                   `(~(.module l) ~(primitive/code-nth f 1) ~id))
+        (primitive/code-list-push! (.out l) (live-struct f id))
+        0)))
+
 ;;; The text the transaction entry is lowered with where it reports what the
 ;;; edit did; the transform over the checked program puts the report there.
 (defn report-placeholder [] (-> (slice u8))
@@ -1107,7 +1357,10 @@
                     (entries (ptr Table))
                     (recheck CodeBuilder)
                     (report CodeBuilder)
-                    (elsewhere CodeBuilder)] (-> Code)
+                    (elsewhere CodeBuilder)
+                    (types CodeBuilder)
+                    (type-count (ptr i64))
+                    (c-structs (ptr (ArrayList (slice u8))))] (-> Code)
   (let [(mut l)
           (Lowering
             :module (primitive/code-nth m 0)
@@ -1119,7 +1372,10 @@
             :submitted (submitted-keys m)
             :cells 0
             :writes 0
-            :elsewhere elsewhere)]
+            :elsewhere elsewhere
+            :types types
+            :type-count type-count
+            :c-structs c-structs)]
     (primitive/code-list-push! (.out l) (.module l))
     ; a module the program does not have yet gets the function that says
     ; which module it is
@@ -1144,6 +1400,7 @@
               (impl-form? f) (lower-impl! (mut l) entries f)
               (> (len (unsupported-change (.module l) f)) 0)
                 (refuse-unsupported! f (unsupported-change (.module l) f))
+              (struct-form? f) (lower-struct! (mut l) f)
               :else (do (primitive/code-list-push! (.out l) f) 0))))
     ; Only an edit writes cells, and it writes them in its transaction entry.
     ; A module compiled for the first time defines its functions, whose cells
@@ -1204,7 +1461,13 @@
               recheck (primitive/code-list-new)
               report (primitive/code-list-new)
               elsewhere (primitive/code-list-new)
+              types (primitive/code-list-new)
+              (mut type-count) (primitive/code-count (state-types state))
+              (mut by-c) (c-structs modules)
               out (primitive/code-list-new)]
+          (for [i 0 (primitive/code-count (state-types state))]
+            (primitive/code-list-push! types
+                                       (primitive/code-nth (state-types state) i)))
           (for [i 0 (primitive/code-count modules)]
             (let [m (primitive/code-nth modules i)]
               (primitive/code-list-push! out
@@ -1213,10 +1476,14 @@
                                                            (mut table)
                                                            recheck
                                                            report
-                                                           elsewhere)
+                                                           elsewhere
+                                                           types
+                                                           (mut type-count)
+                                                           (mut by-c))
                                              m))))
           (primitive/code-session-stage! `(~(table-entries (mut table)) ~(primitive/code-list-done recheck)
-                                             ~(primitive/code-list-done report)))
+                                             ~(primitive/code-list-done report)
+                                             ~(primitive/code-list-done types)))
           `(do
              ~@(with-elsewhere (primitive/code-list-done out)
                                (primitive/code-list-done elsewhere)))))))
