@@ -1227,4 +1227,6 @@
                                        (with-report (primitive/code-nth done mi) text)))
           `(do ~@(primitive/code-list-done out))))))
 
-(transform pause)
+; One pass: what it returns it would return unchanged, and a second run to show
+; that would build the checked model of the whole program again.
+(transform-once pause)

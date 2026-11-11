@@ -31,6 +31,12 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -40
   [ "$rc" = 0 ] || fail=1
 fi
+# A program edits only from the state its own build wrote.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/state.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -8
+  [ "$rc" = 0 ] || fail=1
+fi
 # Real programs as live programs: Coil's examples, when that checkout is beside
 # this one, must behave as they do built plainly.
 if [ $# = 0 ]; then

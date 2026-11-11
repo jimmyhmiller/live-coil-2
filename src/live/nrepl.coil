@@ -417,8 +417,11 @@
         session (.session request)
         ns (if (> (len (.ns request)) 0) (.ns request) (.module s))]
     (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+    ; Without the program's compiler state nothing can be compiled. That is
+    ; not one of the semantic's rejections (SPEC.md A3), and has a category of
+    ; its own.
     (cond (not (ready? s))
-            (refuse! c id session "not-implemented" (.unavailable s))
+            (refuse! c id session "state-unavailable" (.unavailable s))
           (definition? (.code request)) (edit! c id session ns (.code request))
           :else (evaluate! c id session ns (.code request)))
     (must "live.nrepl: the session's lock could not be released"

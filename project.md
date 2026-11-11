@@ -46,7 +46,9 @@ the server):
   prints it.
 - A refused edit replies `eval-error` with `ex` its category: `does-not-compile`
   with Coil's diagnostic, or `not-implemented` for a change to a struct, sum
-  type, trait, alias, global or constant the program already defines.
+  type, trait, alias, global or constant the program already defines. When the
+  program's state file is missing or is another build's, every `eval` replies
+  `state-unavailable` and says where it looked.
 
 What is live: every `defn` of a live module (generic or not, with pattern or
 constant type parameters) and every method of its impls. A `defn*`, a function
