@@ -9,6 +9,7 @@ scenario is a program: its first edit is built ahead of time with
 reaches it over nREPL while it runs.
 
     ;;@ scenario NAME      a new program
+    ;;@ module NAME        the source of another module of the program
     ;;@ edit               the first is the program's source; a later one is
                            sent as an edit, which the program accepts
     ;;@ reject TEXT        the edit is refused, and the reason contains TEXT
@@ -63,11 +64,17 @@ def scenarios(path: Path):
         yield name, steps
 
 
-def module_body(source: str) -> str:
-    """SOURCE without the `(module app)` it starts with: the request names the module."""
+def module_and_body(source: str) -> tuple[str, str]:
+    """The module SOURCE starts by naming, and the rest: a request names its module itself."""
     text = source.lstrip()
-    assert text.startswith("(module app)"), source
-    return text[len("(module app)"):].strip()
+    assert text.startswith("(module "), source
+    end = text.index(")")
+    return text[len("(module "):end].strip(), text[end + 1:].strip()
+
+
+def send_edit(client, source: str) -> dict:
+    module, body = module_and_body(source)
+    return client.eval(body, ns=module)
 
 
 def run_scenario(path: Path, name: str, steps) -> list[str]:
@@ -87,6 +94,10 @@ def run_scenario(path: Path, name: str, steps) -> list[str]:
     with tempfile.TemporaryDirectory(prefix="live-running-") as raw:
         work = Path(raw)
         (work / "app.coil").write_text(program)
+        # a scenario's other modules, each a file of its own
+        for _, directive, lines in steps:
+            if directive.startswith("module "):
+                (work / f"{directive[7:].strip()}.coil").write_text("\n".join(lines) + "\n")
         shutil.copy(HERE / "serve.coil", work / "serve.coil")
         env = dict(os.environ, COIL_NAMESPACE_ROOTS=f"{ROOT / 'src'}:{work}")
         build = subprocess.run([COIL, "build", str(work / "serve.coil"), "-o", str(work / "program"),
@@ -109,22 +120,24 @@ def run_scenario(path: Path, name: str, steps) -> list[str]:
                 kind, _, rest = directive.partition(" ")
                 source = "\n".join(lines)
                 try:
+                    if kind == "module":
+                        continue
                     if kind == "edit":
                         if index == built_from:
                             last_reply = None
                             continue
-                        reply = client.eval(module_body(source), ns="app")
+                        reply = send_edit(client, source)
                         last_reply = reply
                         if "eval-error" in reply.get("status", []):
                             fail(line, "the edit was refused", reply.get("err", ""))
                     elif kind == "reject":
-                        reply = client.eval(module_body(source), ns="app")
+                        reply = send_edit(client, source)
                         if "eval-error" not in reply.get("status", []):
                             fail(line, "the edit was accepted", reply.get("value", ""))
                         elif rest not in reply.get("err", ""):
                             fail(line, f"the reason does not contain {rest!r}", reply.get("err", ""))
                     elif kind == "unsupported":
-                        reply = client.eval(module_body(source), ns="app")
+                        reply = send_edit(client, source)
                         if "eval-error" not in reply.get("status", []):
                             fail(line, "the edit was accepted", reply.get("value", ""))
                         elif reply.get("ex") != "not-implemented":

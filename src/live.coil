@@ -678,7 +678,10 @@
    ; how many method cells this module's lowering has named
    (cells i64)
    ; how many cell writes are in `updates`
-   (writes i64)])
+   (writes i64)
+   ; forms this lowering adds to other modules, each `(MODULE FORM)`: a
+   ; dependent is compiled again in the module it was written in
+   (elsewhere CodeBuilder)])
 
 ;;; The updates that put IMPLEMENTATION in the cell named CELL of a live
 ;;; function whose definition is F: one store, or for a generic one for each
@@ -719,25 +722,88 @@
   (let [dependents (dependent-entries entries target)]
     (for [d 0 (primitive/code-count dependents)]
       (let [e (primitive/code-nth dependents d)
-            key (entry-name e)]
-        (unless (or (same-text? key self) (submits? (.submitted l) key))
+            key (entry-name e)
+            home (same-text? (entry-module e) (.module l))]
+        (unless (and home (or (same-text? key self) (submits? (.submitted l) key)))
           (let [source (entry-source e)
                 implementation (implementation-name (primitive/code-nth source 1))]
-            (primitive/code-list-push! (.out l)
-                                       `(retire-defn ~(entry-implementation e)))
-            (primitive/code-list-push! (.out l)
-                                       (implementation-of implementation source))
-            (install! l (entry-cell e) implementation source)
+            (if home
+                (do
+                  (primitive/code-list-push! (.out l)
+                                             `(retire-defn ~(entry-implementation e)))
+                  (primitive/code-list-push! (.out l)
+                                             (implementation-of implementation
+                                                                source))
+                  (install! l (entry-cell e) implementation source))
+                ; A dependent of another module is compiled again there, where
+                ; its names mean what they meant. Its cell is written by a
+                ; function of that module, which this edit's entry calls.
+                (let [(mut there)
+                        (Lowering
+                          :module (entry-module e)
+                          :forms (.forms l)
+                          :out (primitive/code-list-new)
+                          :updates (primitive/code-list-new)
+                          :recheck (.recheck l)
+                          :report (.report l)
+                          :submitted (.submitted l)
+                          :cells 0
+                          :writes 0
+                          :elsewhere (.elsewhere l))
+                      ; A plain name of the dependent's module, which the
+                      ; edited module imports to call it: an edit's entry is
+                      ; compiled in the module the edit was sent to.
+                      spelling
+                        (primitive/code-str "live--publish-"
+                                            (primitive/int->str (primitive/code-session-submission))
+                                            "-"
+                                            (primitive/int->str (.writes l)))
+                      publish
+                        (primitive/datum->syntax (primitive/code-nth source 1)
+                                                 spelling)
+                      alias
+                        (primitive/code-str "live--to-"
+                                            (primitive/int->str (primitive/code-session-submission))
+                                            "-"
+                                            (primitive/int->str (.writes l)))]
+                  (primitive/code-list-push! (.out there)
+                                             `(retire-defn ~(entry-implementation e)))
+                  (primitive/code-list-push! (.out there)
+                                             (implementation-of implementation
+                                                                source))
+                  (install! (mut there) (entry-cell e) implementation source)
+                  (primitive/code-list-push! (.out there)
+                                             `(defn* ~publish [] (-> i64)
+                                                (do
+                                                  ~@(primitive/code-list-done (.updates there))
+                                                  0)))
+                  (let [forms (primitive/code-list-done (.out there))]
+                    (for [i 0 (primitive/code-count forms)]
+                      (primitive/code-list-push! (.elsewhere l)
+                                                 `(~(entry-module e) ~(primitive/code-nth forms
+                                                                                           i)))))
+                  (set! (.writes l) (+ (.writes l) 1))
+                  (primitive/code-list-push! (.out l)
+                                             `(import ~(primitive/code-nth `(~(primitive/code-source (entry-module e)))
+                                                                           0)
+                                                      :as
+                                                      ~(primitive/datum->syntax (.module l)
+                                                                                alias)))
+                  (primitive/code-list-push! (.updates l)
+                                             `(~(primitive/datum->syntax (.module l)
+                                                                         (primitive/code-str alias
+                                                                                             "/"
+                                                                                             spelling))))
+                  0))
             (primitive/code-list-push! (.recheck l)
                                        `(~(entry-module e) ~implementation ~key))
             (entries-put! entries
-                                (entry-module e)
-                                key
-                                `(~(entry-module e) ~key
-                                   ~implementation
-                                   ~(entry-signature e)
-                                   ~source
-                                   ~(entry-cell e)))
+                          (entry-module e)
+                          key
+                          `(~(entry-module e) ~key ~implementation
+                              ~(entry-signature e)
+                              ~source
+                              ~(entry-cell e)))
             0)))))
   0)
 
@@ -1030,7 +1096,8 @@
 (defn lower-module [(m Code)
                     (entries (ptr Table))
                     (recheck CodeBuilder)
-                    (report CodeBuilder)] (-> Code)
+                    (report CodeBuilder)
+                    (elsewhere CodeBuilder)] (-> Code)
   (let [(mut l)
           (Lowering
             :module (primitive/code-nth m 0)
@@ -1041,7 +1108,8 @@
             :report report
             :submitted (submitted-keys m)
             :cells 0
-            :writes 0)]
+            :writes 0
+            :elsewhere elsewhere)]
     (primitive/code-list-push! (.out l) (.module l))
     ; a module compiled for the first time can say which module it is
     (primitive/code-list-push! (.out l) `(lowered))
@@ -1086,6 +1154,29 @@
           0)))
     (primitive/code-list-done (.out l))))
 
+;;; MODULES with each of ELSEWHERE's forms, `(MODULE FORM)`, added to its
+;;; module: at the end of the one MODULES has, or in one of its own.
+(defn with-elsewhere [(modules Code) (elsewhere Code)] (-> Code)
+  (let [(mut all) (ArrayList::new [Code] (malloc-allocator))]
+    (for [i 0 (primitive/code-count modules)]
+      (push! (mut all) (primitive/code-nth modules i)))
+    (for [k 0 (primitive/code-count elsewhere)]
+      (let [module (primitive/code-nth (primitive/code-nth elsewhere k) 0)
+            form (primitive/code-nth (primitive/code-nth elsewhere k) 1)
+            (mut at) -1]
+        (for [i 0 (len all)]
+          (when (same-text? (primitive/code-nth (get all i) 0) module)
+            (set! at i)
+            0))
+        (if (< (load at) 0)
+            (do (push! (mut all) `(~module ~form)) 0)
+            (do
+              (set! (mut all) (load at) `(~@(get all (load at)) ~form))
+              0))))
+    (let [out (primitive/code-list-new)]
+      (for [i 0 (len all)] (primitive/code-list-push! out (get all i)))
+      (primitive/code-list-done out))))
+
 (defn lower [(modules Code)] (-> Code)
   (let [(mut active) false]
     (for [i 0 (primitive/code-count modules)]
@@ -1096,6 +1187,7 @@
               (mut table) (table-of (state-entries state))
               recheck (primitive/code-list-new)
               report (primitive/code-list-new)
+              elsewhere (primitive/code-list-new)
               out (primitive/code-list-new)]
           (for [i 0 (primitive/code-count modules)]
             (let [m (primitive/code-nth modules i)]
@@ -1104,11 +1196,14 @@
                                              (lower-module m
                                                            (mut table)
                                                            recheck
-                                                           report)
+                                                           report
+                                                           elsewhere)
                                              m))))
           (primitive/code-session-stage! `(~(table-entries (mut table)) ~(primitive/code-list-done recheck)
                                              ~(primitive/code-list-done report)))
-          `(do ~@(primitive/code-list-done out))))))
+          `(do
+             ~@(with-elsewhere (primitive/code-list-done out)
+                               (primitive/code-list-done elsewhere)))))))
 
 (transform lower :phase (phase/BeforeExpand))
 

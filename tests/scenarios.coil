@@ -6,6 +6,8 @@
 ;;; one per `;;@` line, some followed by Coil source up to the next step:
 ;;;
 ;;;     ;;@ scenario NAME            a new session; NAME says what is checked
+;;;     ;;@ module NAME              the source that follows is the module NAME,
+;;;                                  given before the scenario's first edit
 ;;;     ;;@ edit                     the source that follows is an accepted edit
 ;;;     ;;@ reject TEXT              the source that follows is rejected, and the
 ;;;                                  diagnostic contains TEXT
@@ -85,7 +87,7 @@
               (set! (.open r) true)
               (set! (.scenarios r) (+ (.scenarios r) 1))
               0)
-          (= directive "edit")
+          (or (= directive "edit") (starts-with directive "module "))
             (let [rc
                     (jit/jit-compile-with-entry! (field r session)
                                                  source

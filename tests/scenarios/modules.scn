@@ -1,0 +1,48 @@
+;;@ scenario fn.param.add @ module.other: a caller in another module pauses, is fixed there, and one that still compiles is compiled again there (A1, A2)
+;;@ module lib
+(module lib) (import "live")
+(defn F [(x i64)] (-> bool) (> x 1))
+;;@ edit
+(module app) (import "live")
+(import "lib" :as lib)
+(defn G [] (-> bool) (lib/F 2))
+(defn K [] (-> i64) (if (G) 100 200))
+;;@ expect (K) = 100
+;;@ edit
+(module lib)
+(defn F [(x i64)] (-> bool) (> x 5))
+;;@ report ((redefined F))
+;;@ expect (K) = 200
+;;@ edit
+(module lib)
+(defn F [(x i64) (y i64)] (-> bool) (> x y))
+;;@ reports (paused G "in 'app.G': 'lib.F' expects 2 args, got 1")
+;;@ edit
+(module app)
+(defn G [] (-> bool) (lib/F 9 3))
+;;@ report ((redefined G))
+;;@ expect (K) = 100
+;;@ edit
+(module lib)
+(defn F [(value i64) (y i64)] (-> bool) (> y value))
+;;@ reports (recompiled G)
+;;@ expect (K) = 200
+
+;;@ scenario fn.same-name @ module.other: two modules' functions of one name are two functions
+;;@ module lib
+(module lib) (import "live")
+(defn size [] (-> i64) 1)
+;;@ edit
+(module app) (import "live")
+(import "lib" :as lib)
+(defn size [] (-> i64) (+ (lib/size) 10))
+;;@ expect (size) = 11
+;;@ edit
+(module lib)
+(defn size [(scale i64)] (-> i64) scale)
+;;@ reports (paused size
+;;@ edit
+(module app)
+(defn size [] (-> i64) (+ (lib/size 5) 10))
+;;@ report ((redefined size))
+;;@ expect (size) = 15
