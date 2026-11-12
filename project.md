@@ -74,8 +74,11 @@ and each of its instances is built again.
       (live/init Particle hue 20)
       (live/init Particle visible (if (.visible old) (Visible) (Hidden)))
 
-  `old` is the object as it was. An edit that does not say is rejected: live
-  does not invent a value.
+  `old` is the object as it was. A field with a default,
+  `(hue i64 :default 20)`, needs no `live/init`: each object takes the default,
+  as a construction that does not name the field does, and the constructions
+  the program already has still compile. An edit that says neither is
+  rejected: live does not invent a value.
 - A sum goes by its variants' names: a variant that is written as it was is
   that variant still, wherever it is now in the sum. One the edit removes or
   gives other fields takes `(live/becomes Shape Square (Box :w side :h side))`,

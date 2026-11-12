@@ -419,6 +419,37 @@
 ;;@ reports (changed Shape)
 ;;@ expect (shaped) = 30
 
+;;@ scenario type.default: a field the edit adds with a default needs nothing else said: each object the program holds takes the default, and a construction that does not name the field still compiles
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def state (var-static Point (Point :x 3 :y 4)))
+(defn made [] (-> i64) (let [(mut p) (Point :x 1 :y 2)] (+ (.x p) (.y p))))
+(defn held [] (-> i64) (+ (.x (.cell state)) (.y (.cell state))))
+;;@ expect (made) = 3
+;;@ expect (held) = 7
+;;@ edit
+(module app)
+(defstruct Point [(x i64) (hue i64 :default 20) (y i64)])
+;;@ reports (changed Point)
+;;@ reports (recompiled made)
+;;@ expect (made) = 3
+;;@ expect (held) = 7
+;;@ edit
+(module app)
+(defn hues [] (-> i64) (let [(mut p) (Point :x 1 :y 2)] (+ (.hue p) (.hue (.cell state)))))
+;;@ expect (hues) = 40
+;;@ edit
+(module app)
+(defstruct Point [(x i64) (hue i64 :default 20) (y i64) (w i64 :default 1)])
+(live/init Point w (+ (.hue old) 2))
+(defn ws [] (-> i64) (let [(mut p) (Point :x 1 :y 2)] (+ (.w p) (.w (.cell state)))))
+;;@ reports (changed Point)
+;;@ expect (ws) = 23
+;;@ expect (hues) = 40
+
 ;;@ scenario type.twice: an edit builds values again as that edit changes them, and not as an earlier one did: a type one edit changed is, in a later edit that changes a type beside it, what it is now
 ;;@ edit
 (module app) (import "live")
