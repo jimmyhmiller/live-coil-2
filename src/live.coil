@@ -1342,8 +1342,7 @@
 
 ; ---- structs --------------------------------------------------------------------
 ; `(defstruct NAME OPTION… [T…]? [FIELD…])`. A struct of the program is as it
-; is written; "changing a type" below is what an edit to one does. A generic
-; struct is left as written for now, and an edit to one is refused.
+; is written; "changing a type" below is what an edit to one does.
 
 (defn struct-form? [(f Code)] (-> bool)
   (and (primitive/code-list? f)
@@ -1655,9 +1654,7 @@
                        (names (ptr (ArrayList (slice u8))))] (-> i64)
   (let [text (primitive/code-source name)
         mirror (was-name name text)
-        edit (primitive/code-session-submission)
         self (primitive/gensym)
-        was (primitive/gensym)
         held (primitive/gensym)
         before (struct-fields old)
         fields (struct-fields new)
@@ -1703,25 +1700,19 @@
                                    ~@(was-form `(~@(reload/rr-body old 2 (struct-options-end old)))
                                                names
                                                name)
+                                   ~@(if (generic-struct? old)
+                                         `(~(primitive/code-nth old (struct-options-end old)))
+                                         `())
                                    [~@(primitive/code-list-done kept)]))
-    (primitive/code-list-push! (.out l)
-                               `(impl rt/Reshape ~name
-                                  (was-size [(~self (ptr ~name))] (-> i64)
-                                    (primitive/cast i64
-                                                    (if (= (rt/epoch) ~edit)
-                                                        (primitive/sizeof ~mirror)
-                                                        (primitive/sizeof ~name))))
-                                  (was-align [(~self (ptr ~name))] (-> i64)
-                                    (primitive/cast i64
-                                                    (if (= (rt/epoch) ~edit)
-                                                        (primitive/alignof ~mirror)
-                                                        (primitive/alignof ~name))))
-                                  (reshape! [(~self (ptr ~name)) (~was (ptr u8))] (-> i64)
-                                    (if (= (rt/epoch) ~edit)
-                                        (let [~held (primitive/cast (ptr ~mirror) ~was)]
-                                          ~@(primitive/code-list-done steps)
-                                          0)
-                                        (rt/same! ~self ~was)))))
+    (let [body `(do ~@(primitive/code-list-done steps) 0)
+          pairs (type-instances l name mirror (primitive/code-count (parameters-of-type old)) false names)]
+      (for [i 0 (primitive/code-count pairs)]
+        (primitive/code-list-push! (.out l)
+                                   (instance-reshape (primitive/code-nth (primitive/code-nth pairs i) 0)
+                                                     (primitive/code-nth (primitive/code-nth pairs i) 1)
+                                                     self
+                                                     held
+                                                     body))))
     0))
 
 ;;; The fields of the variant V, `(NAME [FIELD…])` or `(NAME)` or `NAME`.
@@ -1738,9 +1729,9 @@
                     (names (ptr (ArrayList (slice u8))))] (-> i64)
   (let [text (primitive/code-source name)
         mirror (was-name name text)
-        edit (primitive/code-session-submission)
         self (primitive/gensym)
-        was (primitive/gensym)
+        held (primitive/gensym)
+        generic (> (primitive/code-count (parameters-of-type old)) 0)
         arms (primitive/code-list-new)
         variants (primitive/code-list-new)]
     (for [i (sum-variants-at old) (primitive/code-count old)]
@@ -1775,9 +1766,14 @@
                       (let [field (primitive/code-nth v-fields k)]
                         ; a variant's fields in order
                         (primitive/code-list-push! built
-                                                   (carried names
-                                                            (primitive/code-nth field 1)
-                                                            (primitive/code-nth bound k)))))
+                                                   ; a generic's field is of a type only
+                                                   ; an instance has: it is whatever the
+                                                   ; variant takes there
+                                                   (if generic
+                                                       `(rt/carried ~(primitive/code-nth bound k))
+                                                       (carried names
+                                                                (primitive/code-nth field 1)
+                                                                (primitive/code-nth bound k))))))
                     (primitive/code-list-push! arms
                                                `(~v-was [~@bound]
                                                    (~v-name ~@(primitive/code-list-done built)))))
@@ -1796,28 +1792,19 @@
     (primitive/code-list-push! (.out l) new)
     (primitive/code-list-push! (.out l)
                                `(~(primitive/datum->syntax name "defsum") ~mirror
+                                   ~@(reload/rr-body old 2 (sum-variants-at old))
                                    ~@(primitive/code-list-done variants)))
-    (primitive/code-list-push! (.out l)
-                               `(impl rt/Reshape ~name
-                                  (was-size [(~self (ptr ~name))] (-> i64)
-                                    (primitive/cast i64
-                                                    (if (= (rt/epoch) ~edit)
-                                                        (primitive/sizeof ~mirror)
-                                                        (primitive/sizeof ~name))))
-                                  (was-align [(~self (ptr ~name))] (-> i64)
-                                    (primitive/cast i64
-                                                    (if (= (rt/epoch) ~edit)
-                                                        (primitive/alignof ~mirror)
-                                                        (primitive/alignof ~name))))
-                                  (reshape! [(~self (ptr ~name)) (~was (ptr u8))] (-> i64)
-                                    (if (= (rt/epoch) ~edit)
-                                        (do
-                                          (primitive/store! ~self
-                                                            (match (primitive/load (primitive/cast (ptr ~mirror)
-                                                                                                   ~was))
-                                                              ~@(primitive/code-list-done arms)))
-                                          0)
-                                        (rt/same! ~self ~was)))))
+    (let [body `(primitive/store! ~self
+                                  (match (primitive/load ~held)
+                                    ~@(primitive/code-list-done arms)))
+          pairs (type-instances l name mirror (primitive/code-count (parameters-of-type old)) true names)]
+      (for [i 0 (primitive/code-count pairs)]
+        (primitive/code-list-push! (.out l)
+                                   (instance-reshape (primitive/code-nth (primitive/code-nth pairs i) 0)
+                                                     (primitive/code-nth (primitive/code-nth pairs i) 1)
+                                                     self
+                                                     held
+                                                     body))))
     0))
 
 ;;; Whether F is `(def NAME VALUE)`.
@@ -1942,7 +1929,11 @@
   (-> i64)
   (let [name (primitive/code-nth f 1)
         module (.module l)
-        (mut names) (affected-types l name)]
+        (mut names) (affected-types l name)
+        (mut laid) (ArrayList::new [(slice u8)] (malloc-allocator))]
+    ; every type is laid out, and its impls declared again, before anything
+    ; that uses one is looked at: a method is its impl's, however many of the
+    ; types it reads
     (for [i 0 (len names)]
       (let [text (get names i)
             own (= i 0)
@@ -1964,10 +1955,13 @@
                 (reshape-struct! l this old new (mut names)))
             (records-put! (.types l) (key-of module this) `(~module ~this ~new))
             (declare-again! l entries this)
-            (recheck-dependents! l entries (qualified module this) this (mut names))
-            (reshape-globals! l entries this (mut names))
+            (push! (mut laid) text)
             0))))
-    (unrebuilt-instances! l (mut names))
+    (for [i 0 (len laid)]
+      (let [this (primitive/datum->syntax name (get laid i))]
+        (recheck-dependents! l entries (qualified module this) this (mut names))
+        (reshape-globals! l entries this (mut names))))
+    (rebuild-instances! l name (mut names))
     (primitive/code-list-push! (.report l) `(changed ~name))
     0))
 
@@ -1990,18 +1984,340 @@
             (load found))
         :else false))
 
-;;; Say in L's report which instances of generic structs and sums the program
-;;; has made hold one of the changed types NAMES by value and are not built
-;;; again: `(not-rebuilt GENERIC [ARGUMENT…])`. `live.rt/Reshape` has an impl
-;;; for a list and a cell; a value of another generic that the program still
-;;; holds across the edit is the bytes it was, which are no longer a value of
-;;; it. One that only passes through a call, as an `Option` a function
-;;; answers, is never held across an edit.
-(defn unrebuilt-instances! [(l (ptr Lowering)) (names (ptr (ArrayList (slice u8))))]
+;;; ARGUMENT, a type argument as the compiler writes it, as it was before this
+;;; edit and written where ANCHOR is: each changed type, one of QUALIFIED, under
+;;; the name its values are read by as they were (NAMES, in the same order).
+(defn was-argument [(argument Code)
+                    (qualified (ptr (ArrayList (slice u8))))
+                    (names (ptr (ArrayList (slice u8))))
+                    (anchor Code)] (-> Code)
+  (cond (primitive/code-sym? argument)
+          (let [text (primitive/code-source argument)
+                (mut out) (primitive/datum->syntax anchor text)]
+            (for [i 0 (len (load qualified))]
+              (when (= (get (load qualified) i) text)
+                (set! out (was-name anchor (get (load names) i)))
+                0))
+            (load out))
+        (or (primitive/code-list? argument) (primitive/code-vector? argument))
+          (let [out (primitive/code-list-new)]
+            (for [i 0 (primitive/code-count argument)]
+              (primitive/code-list-push! out
+                                         (was-argument (primitive/code-nth argument i)
+                                                       qualified
+                                                       names
+                                                       anchor)))
+            (if (primitive/code-vector? argument)
+                (primitive/code-nth `([~@(primitive/code-list-done out)]) 0)
+                (primitive/code-list-done out)))
+        :else argument))
+
+;;; Whether SOURCE, a definition as the compiler answers it, is a sum's.
+(defn sum-source? [(source Code)] (-> bool)
+  (and (primitive/code-list? source)
+       (>= (primitive/code-count source) 3)
+       (= (primitive/code-source (primitive/code-nth source 0)) "defsum")))
+
+;;; The type parameters of SOURCE, a struct or sum definition: `[T…]`, or `[]`.
+(defn parameters-of-type [(source Code)] (-> Code)
+  (cond (sum-source? source)
+          (let [(mut found) (primitive/code-nth `([]) 0)]
+            (for [i 2 (primitive/code-count source)]
+              (when (and (= (primitive/code-count (load found)) 0)
+                         (primitive/code-vector? (primitive/code-nth source i)))
+                (set! found (primitive/code-nth source i))
+                0))
+            (load found))
+        (generic-struct? source) (primitive/code-nth source (struct-options-end source))
+        :else (primitive/code-nth `([]) 0)))
+
+;;; How TYPE, the type of a field, holds the type parameters PARAMETERS: 1 when
+;;; one is in it by value, 2 when one is behind a pointer, 3 when both.
+(defn holds-parameter [(type Code) (parameters Code) (behind bool)] (-> i64)
+  (cond (primitive/code-sym? type)
+          (let [(mut how) 0]
+            (for [i 0 (primitive/code-count parameters)]
+              (when (same-text? (primitive/code-nth parameters i) type)
+                (set! how (if behind 2 1))
+                0))
+            (load how))
+        (and (primitive/code-list? type) (> (primitive/code-count type) 0))
+          (let [head (primitive/code-source (primitive/code-nth type 0))
+                under
+                  (or behind
+                      (or (= head "ptr") (= head "slice") (= head "ref") (= head "mut")
+                          (= head "fnptr")))
+                (mut how) 0]
+            (for [i 1 (primitive/code-count type)]
+              (set! how
+                    (primitive/ior (load how)
+                                   (holds-parameter (primitive/code-nth type i) parameters under))))
+            (load how))
+        (primitive/code-vector? type)
+          (let [(mut how) 0]
+            (for [i 0 (primitive/code-count type)]
+              (set! how
+                    (primitive/ior (load how)
+                                   (holds-parameter (primitive/code-nth type i) parameters behind))))
+            (load how))
+        :else 0))
+
+;;; How the fields of SOURCE, a generic struct or sum, hold its type parameters,
+;;; as `holds-parameter` says of one.
+(defn holds-parameters [(source Code)] (-> i64)
+  (let [parameters (parameters-of-type source)
+        (mut how) 0]
+    (if (sum-source? source)
+        (for [i (sum-variants-at source) (primitive/code-count source)]
+          (let [fields (variant-fields (primitive/code-nth source i))]
+            (for [k 0 (primitive/code-count fields)]
+              (set! how
+                    (primitive/ior (load how)
+                                   (holds-parameter (primitive/code-nth (primitive/code-nth fields k) 1)
+                                                    parameters
+                                                    false))))))
+        (let [fields (struct-fields source)]
+          (for [k 0 (primitive/code-count fields)]
+            (set! how
+                  (primitive/ior (load how)
+                                 (holds-parameter (primitive/code-nth (primitive/code-nth fields k) 1)
+                                                  parameters
+                                                  false))))))
+    (load how)))
+
+;;; Whether TEXT ends with TAIL.
+(defn ends-with [(text (slice u8)) (tail (slice u8))] (-> bool)
+  (and (>= (len text) (len tail))
+       (= (subslice text (- (len text) (len tail)) (len text)) tail)))
+
+;;; The module of the qualified name TEXT: what is before its last dot.
+(defn module-of-name [(text (slice u8))] (-> (slice u8))
+  (let [(mut at) 0]
+    (for [i 0 (len text)]
+      (when (= (get text i) 46) (set! at i) 0))
+    (subslice text 0 (load at))))
+
+;;; Whether a module that GENERIC, a qualified name, could have its impl of
+;;; `live.rt/Reshape` in says how every instance of it is built again: an impl
+;;; with type parameters for `(GENERIC …)`. The modules are GENERIC's own,
+;;; MODULE, the one being edited, and `live.rt`, which has the list's.
+(defn reshapes-itself? [(generic (slice u8)) (module Code) (anchor Code)] (-> bool)
+  (let [own (module-of-name generic)
+        short (subslice generic (+ (len own) 1) (len generic))
+        (mut found) false]
+    (for [m 0 3]
+      (let [impls
+              (match (primitive/module-impls (cond (= m 0) (primitive/datum->syntax anchor own)
+                                                   (= m 1) module
+                                                   :else (primitive/datum->syntax anchor "live.rt")))
+                (primitive/Answer [forms] forms)
+                (primitive/NotInProgram [] `())
+                (primitive/NoProgram [] `()))]
+        (for [i 0 (primitive/code-count impls)]
+          (let [f (primitive/code-nth impls i)]
+            (when (and (primitive/code-list? f)
+                       (>= (primitive/code-count f) 4)
+                       (primitive/code-eq (primitive/code-nth f 0) `impl)
+                       (primitive/code-vector? (primitive/code-nth f 1))
+                       (ends-with (primitive/code-source (primitive/code-nth f 2)) "Reshape")
+                       (primitive/code-list? (primitive/code-nth f 3))
+                       (> (primitive/code-count (primitive/code-nth f 3)) 0))
+              (let [head (primitive/code-source (primitive/code-nth (primitive/code-nth f 3) 0))]
+                (when (or (= head short)
+                          (or (ends-with head (primitive/code-str "/" short))
+                              (ends-with head (primitive/code-str "." short))))
+                  (set! found true)
+                  0))
+              0)))))
+    (load found)))
+
+;;; Retire the impl of `live.rt/Reshape` an earlier edit wrote for the instance
+;;; NOW, when the module has one: IMPLS is the module's impls.
+(defn retire-instance-reshape! [(l (ptr Lowering)) (impls Code) (now Code)] (-> i64)
+  (let [text (primitive/code-source now)]
+    (for [i 0 (primitive/code-count impls)]
+      (let [f (primitive/code-nth impls i)]
+        (when (and (primitive/code-list? f)
+                   (>= (primitive/code-count f) 3)
+                   (= (primitive/code-source (primitive/code-nth f 0)) "impl")
+                   (ends-with (primitive/code-source (primitive/code-nth f 1)) "Reshape")
+                   (= (primitive/code-source (primitive/code-nth f 2)) text))
+          (primitive/code-list-push! (.out l) `(retire-impl rt/Reshape ~now))
+          (break))))
+    0))
+
+;;; The impl of `live.rt/Reshape` for NOW, an instance of a generic, whose
+;;; values were BEFORE: BODY builds SELF from HELD, a pointer to one as it was,
+;;; while the edit this is written for lands.
+(defn instance-reshape [(now Code) (before Code) (self Code) (held Code) (body Code)]
+  (-> Code)
+  (let [edit (primitive/code-session-submission)
+        was (primitive/gensym)]
+    `(impl rt/Reshape ~now
+       (was-size [(~self (ptr ~now))] (-> i64)
+         (primitive/cast i64
+                         (if (= (rt/epoch) ~edit)
+                             (primitive/sizeof ~before)
+                             (primitive/sizeof ~now))))
+       (was-align [(~self (ptr ~now))] (-> i64)
+         (primitive/cast i64
+                         (if (= (rt/epoch) ~edit)
+                             (primitive/alignof ~before)
+                             (primitive/alignof ~now))))
+       (reshape! [(~self (ptr ~now)) (~was (ptr u8))] (-> i64)
+         (if (= (rt/epoch) ~edit)
+             (let [~held (primitive/cast (ptr ~before) ~was)]
+               ~body
+               0)
+             (rt/same! ~self ~was))))))
+
+;;; How the values of the type NAME of L's module are named now and as they
+;;; were, each `(NOW BEFORE)`: NAME and MIRROR, or for a generic of ARITY type
+;;; parameters one pair for each instance the program has made, NAME of its
+;;; arguments and MIRROR of them as they were. The impl an earlier edit wrote
+;;; for an instance is retired.
+(defn type-instances [(l (ptr Lowering))
+                      (name Code)
+                      (mirror Code)
+                      (arity i64)
+                      (sum bool)
+                      (names (ptr (ArrayList (slice u8))))] (-> Code)
+  (if (= arity 0)
+      `((~name ~mirror))
+      (let [made (primitive/code-session-monomorphs)
+            text (primitive/code-source name)
+            head (primitive/datum->syntax name (primitive/code-source (qualified (.module l) name)))
+            out (primitive/code-list-new)
+            (mut qualified) (ArrayList::new [(slice u8)] (malloc-allocator))
+            (mut said) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))
+            impls
+              (match (primitive/module-impls (.module l))
+                (primitive/Answer [forms] forms)
+                (primitive/NotInProgram [] `())
+                (primitive/NoProgram [] `()))]
+        (for [i 0 (len (load names))]
+          (push! (mut qualified)
+                 (primitive/code-str (primitive/code-source (.module l)) "." (get (load names) i))))
+        (for [i 1 (primitive/code-count made)]
+          (let [item (primitive/code-nth made i)]
+            (when (and (primitive/code-list? item)
+                       (>= (primitive/code-count item) 4)
+                       (primitive/code-int? (primitive/code-nth item 1))
+                       (= (primitive/code-int (primitive/code-nth item 1)) (if sum 3 2))
+                       (primitive/code-string? (primitive/code-nth item 2))
+                       (= (primitive/code-str (primitive/code-nth item 2)) text)
+                       (= (primitive/code-count (primitive/code-nth item 3)) arity))
+              (let [arguments (primitive/code-nth item 3)
+                    key (primitive/code-source arguments)]
+                (when (match (get said key) (Some [_] false) (None [] true))
+                  (set! (mut said) key 1)
+                  (let [now `(~head ~@(was-argument arguments (no-types) (no-types) name))]
+                    (retire-instance-reshape! l impls now)
+                    (primitive/code-list-push! out
+                                               `(~now
+                                                   (~mirror ~@(was-argument arguments
+                                                                            (mut qualified)
+                                                                            names
+                                                                            name)))))
+                  0))
+              0)))
+        (primitive/code-list-done out))))
+
+;;; Say how the values of one instance of the generic GENERIC (a qualified
+;;; name, defined by SOURCE) are built again: NOW is the instance and BEFORE
+;;; the same generic of what its arguments were. A struct is built field by
+;;; field and a sum variant by variant, each part as its own type says.
+(defn rebuild-instance! [(l (ptr Lowering))
+                         (anchor Code)
+                         (generic (slice u8))
+                         (source Code)
+                         (now Code)
+                         (before Code)] (-> i64)
+  (let [self (primitive/gensym)
+        held (primitive/gensym)
+        own (module-of-name generic)]
+    (if (sum-source? source)
+        (let [arms (primitive/code-list-new)]
+          (for [i (sum-variants-at source) (primitive/code-count source)]
+            (let [v (primitive/code-nth source i)
+                  variant
+                    (primitive/datum->syntax anchor
+                                             (primitive/code-str own
+                                                                 "."
+                                                                 (primitive/code-source (variant-name v))))
+                  binders (primitive/code-list-new)
+                  built (primitive/code-list-new)]
+              (for [k 0 (primitive/code-count (variant-fields v))]
+                (let [b (primitive/gensym)]
+                  (primitive/code-list-push! binders b)
+                  (primitive/code-list-push! built `(rt/carried ~b))))
+              (primitive/code-list-push! arms
+                                         `(~variant [~@(primitive/code-list-done binders)]
+                                             (~variant ~@(primitive/code-list-done built))))))
+          (primitive/code-list-push! (.out l)
+                                     (instance-reshape now
+                                                       before
+                                                       self
+                                                       held
+                                                       `(primitive/store! ~self
+                                                                          (match (primitive/load ~held)
+                                                                            ~@(primitive/code-list-done arms))))))
+        (let [steps (primitive/code-list-new)
+              fields (struct-fields source)]
+          (for [k 0 (primitive/code-count fields)]
+            (let [field-name
+                    (primitive/datum->syntax anchor
+                                             (primitive/code-source (primitive/code-nth (primitive/code-nth fields
+                                                                                                            k)
+                                                                                        0)))]
+              (primitive/code-list-push! steps
+                                         `(rt/reshape! (primitive/field ~self ~field-name)
+                                                       (primitive/cast (ptr u8)
+                                                                       (primitive/field ~held
+                                                                                        ~field-name))))))
+          (primitive/code-list-push! (.out l)
+                                     (instance-reshape now
+                                                       before
+                                                       self
+                                                       held
+                                                       `(do ~@(primitive/code-list-done steps) 0)))))
+    0))
+
+;;; The generic structs and sums of the program named SHORT, as qualified names.
+(defn generics-named [(short (slice u8)) (sum bool)] (-> Code)
+  (let [all
+          (match (primitive/definitions-of-kind (if sum `Sum `Struct))
+            (primitive/Answer [names] names)
+            (primitive/NotInProgram [] `())
+            (primitive/NoProgram [] `()))
+        out (primitive/code-list-new)
+        tail (primitive/code-str "." short)]
+    (for [i 0 (primitive/code-count all)]
+      (when (ends-with (primitive/code-source (primitive/code-nth all i)) tail)
+        (primitive/code-list-push! out (primitive/code-nth all i))))
+    (primitive/code-list-done out)))
+
+;;; Each instance of a generic struct or sum the program has made that holds
+;;; one of the changed types NAMES by value is laid out anew with it, so its
+;;; values are built again too: `live` writes the impl of `live.rt/Reshape` for
+;;; the instance, from the generic's definition, reading a value as it was as
+;;; the same generic of the types as they were. A list and a cell say how
+;;; themselves, as does any generic with an impl of its own for all its
+;;; instances; a map is built again entry by entry.
+;;;
+;;; What is behind a pointer is not found: an instance whose generic keeps a
+;;; type parameter behind one, and has no impl of its own, is reported
+;;; `(not-rebuilt GENERIC [ARGUMENT…])`, as is a map whose keys change.
+(defn rebuild-instances! [(l (ptr Lowering)) (anchor Code) (names (ptr (ArrayList (slice u8))))]
   (-> i64)
   (let [made (primitive/code-session-monomorphs)
         (mut qualified) (ArrayList::new [(slice u8)] (malloc-allocator))
-        (mut said) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))]
+        (mut said) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))
+        impls
+          (match (primitive/module-impls (.module l))
+            (primitive/Answer [forms] forms)
+            (primitive/NotInProgram [] `())
+            (primitive/NoProgram [] `()))]
     (for [i 0 (len (load names))]
       (push! (mut qualified)
              (primitive/code-str (primitive/code-source (.module l)) "." (get (load names) i))))
@@ -2012,21 +2328,76 @@
                    (primitive/code-int? (primitive/code-nth item 1))
                    (>= (primitive/code-int (primitive/code-nth item 1)) 2)
                    (primitive/code-string? (primitive/code-nth item 2)))
-          (let [generic (primitive/code-str (primitive/code-nth item 2))
+          (let [short (primitive/code-str (primitive/code-nth item 2))
                 arguments (primitive/code-nth item 3)
-                key (primitive/code-source item)
+                key
+                  (primitive/code-str (primitive/code-source (primitive/code-nth item 1))
+                                      " "
+                                      short
+                                      " "
+                                      (primitive/code-source arguments))
                 (mut held) false]
             (for [k 0 (primitive/code-count arguments)]
               (when (holds-by-value? (primitive/code-nth arguments k) (mut qualified))
                 (set! held true)
                 0))
-            (when (and (load held)
-                       (not (or (= generic "ArrayList") (= generic "Var")))
-                       (match (get said key) (Some [_] false) (None [] true)))
+            (when (and (load held) (match (get said key) (Some [_] false) (None [] true)))
               (set! (mut said) key 1)
-              (primitive/code-list-push! (.report l)
-                                         `(not-rebuilt ~(primitive/code-nth item 2) ~arguments))
-              0)))))
+              (let [candidates
+                      (generics-named short (= (primitive/code-int (primitive/code-nth item 1)) 3))
+                    now-arguments (was-argument arguments (no-types) (no-types) anchor)
+                    was-arguments (was-argument arguments (mut qualified) names anchor)]
+                (for [c 0 (primitive/code-count candidates)]
+                  (let [generic (primitive/code-source (primitive/code-nth candidates c))
+                        head (primitive/datum->syntax anchor generic)
+                        source
+                          (match (primitive/definition-source (primitive/code-nth candidates c))
+                            (primitive/Answer [form] form)
+                            (primitive/NotInProgram [] `())
+                            (primitive/NoProgram [] `()))]
+                    (when (and (entry? source)
+                               (= (primitive/code-count (parameters-of-type source))
+                                  (primitive/code-count arguments)))
+                      (let [now `(~head ~@now-arguments)
+                            before `(~head ~@was-arguments)
+                            how (holds-parameters source)]
+                        (cond (or (= generic "coil.var.Var")
+                                  ; one this edit lays out anew says so itself
+                                  (or (named? (mut qualified) generic)
+                                      (reshapes-itself? generic (.module l) anchor)))
+                                0
+                              (= generic "coil.hashmap.HashMap")
+                                (if (holds-by-value? (primitive/code-nth arguments 0) (mut qualified))
+                                    (do
+                                      (primitive/code-list-push! (.report l)
+                                                                 `(not-rebuilt ~(primitive/code-nth item
+                                                                                                    2)
+                                                                               ~arguments))
+                                      0)
+                                    (let [self (primitive/gensym)
+                                          was (primitive/gensym)]
+                                      (retire-instance-reshape! l impls now)
+                                      (primitive/code-list-push! (.out l)
+                                                                 (instance-reshape now
+                                                                                   before
+                                                                                   self
+                                                                                   was
+                                                                                   `(rt/rebuild-map! ~self
+                                                                                                     ~was)))
+                                      0))
+                              :else
+                                (do
+                                  (when (!= (primitive/iand how 1) 0)
+                                    (retire-instance-reshape! l impls now)
+                                    (rebuild-instance! l anchor generic source now before)
+                                    0)
+                                  (when (!= (primitive/iand how 2) 0)
+                                    (primitive/code-list-push! (.report l)
+                                                               `(not-rebuilt ~(primitive/code-nth item
+                                                                                                  2)
+                                                                             ~arguments))
+                                    0)
+                                  0))))))))))))
     0))
 
 (defn sum-form? [(f Code)] (-> bool)
@@ -2039,18 +2410,15 @@
 (defn sum-variants-at [(f Code)] (-> i64)
   (let [(mut at) 2]
     (loop (if (and (< (load at) (primitive/code-count f))
-                   (not (primitive/code-list? (primitive/code-nth f (load at))))
-                   (not (primitive/code-sym? (primitive/code-nth f (load at)))))
+                   (or (primitive/code-vector? (primitive/code-nth f (load at)))
+                       (and (not (primitive/code-list? (primitive/code-nth f (load at))))
+                            (not (primitive/code-sym? (primitive/code-nth f (load at)))))))
               (set! at
                     (if (primitive/code-keyword? (primitive/code-nth f (load at)))
                         (+ (load at) 2)
                         (+ (load at) 1)))
               (break)))
     (load at)))
-
-;;; Whether the sum F is generic: it is left as written.
-(defn plain-sum? [(f Code)] (-> bool)
-  (< 2 (sum-variants-at f)))
 
 (defn variant-name [(v Code)] (-> Code)
   (if (primitive/code-list? v) (primitive/code-nth v 0) v))
@@ -2059,12 +2427,11 @@
   (let [name (primitive/code-nth f 1)
         known (records-get (.types l) (key-of (.module l) name))]
     (cond (entry? known)
-            (cond (same-text? (primitive/code-nth known 2) f) 0
-                  (plain-sum? f) (refuse-unsupported! f "sum type")
-                  :else (change-type! l entries f known))
+            (if (same-text? (primitive/code-nth known 2) f)
+                0
+                (change-type! l entries f known))
           (> (len (unsupported-change (.module l) f)) 0)
             (refuse-unsupported! f (unsupported-change (.module l) f))
-          (plain-sum? f) (do (primitive/code-list-push! (.out l) f) 0)
           :else
             (do
               (primitive/code-list-push! (.out l) f)
@@ -2077,12 +2444,11 @@
   (let [name (primitive/code-nth f 1)
         known (records-get (.types l) (key-of (.module l) name))]
     (cond (entry? known)
-            (cond (same-text? (primitive/code-nth known 2) f) 0
-                  (generic-struct? f) (refuse-unsupported! f "struct")
-                  :else (change-type! l entries f known))
+            (if (same-text? (primitive/code-nth known 2) f)
+                0
+                (change-type! l entries f known))
           (> (len (unsupported-change (.module l) f)) 0)
             (refuse-unsupported! f (unsupported-change (.module l) f))
-          (generic-struct? f) (do (primitive/code-list-push! (.out l) f) 0)
           :else
             (do
               (primitive/code-list-push! (.out l) f)

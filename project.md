@@ -62,8 +62,10 @@ convention of its own (`:cc`) are compiled as written.
 
 Send the definition again as it is to be. The type is laid out as it is
 written, at whatever size that is, and every value of it the program holds is
-built again: in a global, in a list, inside another struct. Every type of the
-module that names the changed one is laid out again with it.
+built again: in a global, in a list, inside another struct, inside an
+`Option` or any other generic. Every type of the module that names the changed
+one is laid out again with it. A generic struct or sum is edited the same way,
+and each of its instances is built again.
 
 - A field the struct keeps (same name, same type) keeps its value.
 - A field the edit adds, or gives another type, takes what the edit says:
@@ -92,12 +94,14 @@ What an edit cannot reach, it does not build again:
 - a value the program reaches only through a raw pointer (`(ptr T)` fields are
   copied as pointers). `(live/migrate BODY…)`, code of the edit that runs once
   as the edit lands, is for those;
-- a value of another generic that holds the changed type by value. A list
-  and a cell are built again; an `Option`, a `HashMap` or a generic struct of
-  the program's own is the bytes it was. The edit's reply names each such
-  instance the program has made, `(not-rebuilt "Pair" [app.Point i64])`: it
-  matters for one the program holds across the edit, and not for one that only
-  passes through a call;
+- what a generic keeps behind a pointer of its own. An instance that holds
+  the changed type in its fields is built again field by field, or variant by
+  variant; a list and a map build their storage again. A generic of the
+  program's own that keeps a type parameter behind a pointer says how in an
+  impl for all its instances, `(impl [(T live.rt/Reshape)] live.rt/Reshape
+  (Mine T) …)`, as `live.rt` does for `ArrayList`. Without one the edit's
+  reply names each instance the program has made,
+  `(not-rebuilt "Mine" [app.Point])`, as it does a map whose keys change;
 - a value in a local of a function that is mid-flight when the edit lands.
   `(live/steady BODY…)` marks what must see one version of the program, a
   frame or a request: no edit lands while BODY runs.

@@ -7,6 +7,7 @@
 (import "coil.control" :use *)
 (import "coil.alloc" :as alloc)
 (import "coil.arraylist" :use *)
+(import "coil.hashmap" :use [HashMap Entry])
 (import "coil.mem" :as mem)
 (import "coil.var" :use [Var])
 (import "coil.thread" :as thread)
@@ -36,6 +37,8 @@
         was-align
         reshape!
         reshaped
+        carried
+        rebuild-map!
         Root
         cell-address
         relay-from!
@@ -297,6 +300,52 @@
   (let [slot (primitive/alloc-stack T)]
     (reshape! slot was)
     (primitive/load slot)))
+
+;;; HELD, a value as the program held it before the edit, as a T is now. T is
+;;; whatever the place the answer goes to takes: a variant of a generic sum
+;;; built from the fields it had.
+(defn carried [(T Reshape) U] [(held U)] (-> T)
+  (let [slot (primitive/alloc-stack T)
+        (mut from) held]
+    (reshape! slot (primitive/cast (ptr u8) (mut from)))
+    (primitive/load slot)))
+
+;;; SELF is the map at WAS, whose values were V0 and are V now: its entries are
+;;; built again in storage of the size they take now, each where it was, and
+;;; the storage they had is given back. The keys are what they were, so an
+;;; entry is found as before.
+(defn rebuild-map! [K (V Reshape) V0] [(self (ptr (HashMap K V))) (was (ptr (HashMap K V0)))]
+  (-> i64)
+  (let [held (primitive/load was)
+        cap (.cap held)
+        a (.alc held)
+        (mut out) (primitive/zeroed (HashMap K V))]
+    (set! (.cap out) cap)
+    (set! (.len out) (.len held))
+    (set! (.tombs out) (.tombs held))
+    (set! (.alc out) a)
+    (set! (.ops out) (.ops held))
+    (when (> cap 0)
+      (match (alloc/alloc [(Entry K V)] a cap)
+        (None [] (panic "live: no memory to build a map's entries again"))
+        (Some [slots]
+              (do
+                (for [i 0 cap]
+                  (let [e (primitive/index (.slots held) i)
+                        n (primitive/index (data slots) i)]
+                    (primitive/store! (primitive/field n state) (primitive/load (primitive/field e state)))
+                    (primitive/store! (primitive/field n hash) (primitive/load (primitive/field e hash)))
+                    (when (= (primitive/load (primitive/field e state)) 1)
+                      (primitive/store! (primitive/field n key) (primitive/load (primitive/field e key)))
+                      (reshape! (primitive/field n val)
+                                (primitive/cast (ptr u8) (primitive/field e val)))
+                      0)))
+                (alloc/free [(Entry K V0)] a (slice::new (.slots held) cap))
+                (set! (.slots out) (data slots))
+                0)))
+      0)
+    (primitive/store! self (primitive/load out))
+    0))
 
 ;;; A global. `cell-address` is where what it holds is, for the edit that
 ;;; defines the global again; `relay-from!` gives the global defined again what
