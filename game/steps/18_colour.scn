@@ -1,0 +1,31 @@
+; Bursts should take the colour of what was caught. The struct behind the
+; trait objects gains a field; the burst the game is holding keeps going.
+;;@ edit
+(module game.play)
+
+(defstruct Burst [(hue i64 :default 50) (x f64) (y f64) (age i64)])
+
+(impl Thing Burst
+  (step! [(self (ptr Burst))] (-> bool)
+    (set! (.age self) (+ (.age self) 1))
+    (when (< (.age self) 0)
+      (primitive/store! (.cell seen)
+                        (+ (* 1000000 (.hue self))
+                           (+ (* 1000 (primitive/cast i64 (.x self))) (primitive/cast i64 (.y self))))))
+    (> (.age self) 20))
+  (paint [(self (ptr Burst))] (-> i64)
+    (ring (primitive/cast i64 (.x self))
+          (primitive/cast i64 (.y self))
+          (if (< (.age self) 0) 10 (+ 6 (* 2 (.age self))))
+          (.hue self)))
+  (done! [(self (ptr Burst))] (-> i64)
+    (primitive/store! (.cell freed) (+ (primitive/load (.cell freed)) 1))
+    (alloc/destroy (malloc-allocator) self)))
+;;@ reports (changed Burst)
+;;@ do (primitive/store! (.cell seen) 0)
+;;@ wait 0.3
+;;@ expect (primitive/load (.cell seen)) = 50100200
+;;@ do (burst! 300.0 300.0 15)
+;;@ wait 0.5
+;;@ expect (if (>= (primitive/load (.cell freed)) 2) 1 0) = 1
+;;@ shot 18

@@ -1,0 +1,59 @@
+; Mistakes. An edit whose own code does not compile changes nothing: the game
+; plays on as it was, and the edit is sent again, right.
+;;@ reject expected
+(module game.play)
+
+(defn hatch [] (-> i64)
+  (push! (.cell crows)
+         (Crow :x (if (= (roll 2) 0) 0.0 800.0)
+               :y (roll 500)
+               :speed 1.5))
+  0)
+;;@ do (hatch)
+;;@ edit
+(module game.play)
+
+; crows come from above as well
+(defn hatch [] (-> i64)
+  (let [side (roll 3)]
+    (push! (.cell crows)
+           (Crow :x (cond (= side 0) 0.0 (= side 1) 800.0 :else (primitive/cast f64 (roll 800)))
+                 :y (if (= side 2) 0.0 (primitive/cast f64 (roll 500)))
+                 :speed (+ 1.0 (/ (primitive/cast f64 (roll 10)) 10.0)))))
+  0)
+;;@ reports (redefined hatch)
+;;@ edit
+(module game.play)
+
+; only the body of one method of an impl: a caught golden seed is worth double
+(impl Thing Seed
+  (step! [(self (ptr Seed))] (-> bool)
+    (let [p (.cell player)]
+      (set! (.y self) (+ (.y self) (.fall self)))
+      (cond (near? (.x self) (.y self) (.x p) (.y p) 24.0)
+              (do
+                (primitive/store! (.cell score)
+                                  (+ (primitive/load (.cell score))
+                                     (match (.kind self)
+                                       (Plain [] 1)
+                                       (Golden [w] (* 2 w)))))
+                true)
+            :else (> (.y self) 520.0))))
+  (paint [(self (ptr Seed))] (-> i64)
+    (circle (primitive/cast i64 (.x self)) (primitive/cast i64 (.y self)) 6 (hue (.kind self)))))
+;;@ do (primitive/store! (.cell score) 0)
+;;@ do (push! (.cell seeds) (Seed :x (.x (.cell player)) :y (.y (.cell player)) :fall 0.0 :kind (Golden 5)))
+;;@ wait 0.3
+;;@ expect (if (>= (primitive/load (.cell score)) 10) 1 0) = 1
+;;@ edit
+(module game.play)
+
+; the body of a generic function: things are painted last to first
+(defn paint-all [(T Thing)] [(list (ptr (ArrayList T)))] (-> i64)
+  (let [n (len (primitive/load list))]
+    (for [i 0 n]
+      (paint (elem list (- (- n 1) i)))))
+  0)
+;;@ reports (redefined paint-all)
+;;@ wait 0.3
+;;@ expect (mode-number) = 1

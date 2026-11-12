@@ -1,0 +1,72 @@
+; Something to collect. Seeds fall; touching one scores. The list of seeds is
+; a new global, and the edit makes it an empty list as it lands.
+;;@ edit
+(module game.play)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use *)
+
+(defstruct Seed [(x f64) (y f64) (fall f64)])
+
+(def seeds (Var :cell (primitive/alloc-static (ArrayList Seed))))
+(def score (var-static i64 0))
+(def ticks (var-static i64 0))
+(def dice (var-static i64 12345))
+
+(live/migrate
+  (primitive/store! (.cell seeds) (ArrayList::new [Seed] (malloc-allocator))))
+
+;;; A number from 0 up to, not including, N.
+(defn roll [(n i64)] (-> i64)
+  (let [next (+ (* (primitive/load (.cell dice)) 1103515245) 12345)
+        kept (- next (* (/ next 2147483648) 2147483648))]
+    (primitive/store! (.cell dice) kept)
+    (- (/ kept 65536) (* (/ (/ kept 65536) n) n))))
+
+(defn near? [(ax f64) (ay f64) (bx f64) (by f64) (reach f64)] (-> bool)
+  (let [dx (- ax bx)
+        dy (- ay by)]
+    (< (+ (* dx dx) (* dy dy)) (* reach reach))))
+
+(defn sow [] (-> i64)
+  (push! (.cell seeds)
+         (Seed :x (primitive/cast f64 (+ 20 (roll 760))) :y 0.0 :fall (primitive/cast f64 (+ 1 (roll 3)))))
+  0)
+
+(defn fall [] (-> i64)
+  (let [list (.cell seeds)
+        p (.cell player)
+        (mut i) 0]
+    (loop
+      (when (>= i (len (primitive/load list))) (break))
+      (let [s (elem list i)]
+        (set! (.y s) (+ (.y s) (.fall s)))
+        (cond (near? (.x s) (.y s) (.x p) (.y p) 24.0)
+                (do
+                  (primitive/store! (.cell score) (+ (primitive/load (.cell score)) 1))
+                  (primitive/store! s (get (primitive/load list) (- (len (primitive/load list)) 1)))
+                  (pop! list)
+                  0)
+              (> (.y s) 520.0)
+                (do
+                  (primitive/store! s (get (primitive/load list) (- (len (primitive/load list)) 1)))
+                  (pop! list)
+                  0)
+              :else (do (set! i (+ i 1)) 0))))
+    0))
+
+(defn on-frame [] (-> i64)
+  (clear)
+  (primitive/store! (.cell ticks) (+ (primitive/load (.cell ticks)) 1))
+  (when (= (roll 20) 0) (sow))
+  (move)
+  (fall)
+  (bar 400 560 800 80 120)
+  (for [i 0 (len (primitive/load (.cell seeds)))]
+    (let [s (get (primitive/load (.cell seeds)) i)]
+      (circle (primitive/cast i64 (.x s)) (primitive/cast i64 (.y s)) 6 90)))
+  (circle (primitive/cast i64 (.x (.cell player))) (primitive/cast i64 (.y (.cell player))) 16 40)
+  0)
+;;@ wait 1.5
+;;@ expect (if (> (len (primitive/load (.cell seeds))) 0) 1 0) = 1
+;;@ expect (if (> (primitive/load (.cell ticks)) 30) 1 0) = 1
+;;@ shot 05

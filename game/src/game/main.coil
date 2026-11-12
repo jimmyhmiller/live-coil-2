@@ -1,0 +1,42 @@
+;;; A window, a thread that plays `game.play`, and an nREPL server: the whole
+;;; game is written from here while this runs.
+(module game.main)
+(import "live")
+(import "live.nrepl")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.io" :use *)
+(import "coil.thread" :as thread)
+(import "veneer.ui" :use *)
+(import "game.canvas" :as canvas)
+(import "game.play" :as play)
+
+(defn play-thread :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (play/run)
+  argument)
+
+(defn key-down [(view (ptr i8)) (code i64)] (-> i64)
+  (play/on-key code 1))
+
+(defn key-up [(view (ptr i8)) (code i64)] (-> i64)
+  (play/on-key code 0))
+
+(defn build [] (-> i64)
+  (let [(mut worker) (primitive/zeroed thread/Thread)]
+    (let [view (canvas/open!)]
+      (wire-key-down! view (primitive/cast (ptr i8) (primitive/fnptr-of key-down)))
+      (wire-key-up! view (primitive/cast (ptr i8) (primitive/fnptr-of key-up))))
+    (when (!= (thread/Thread::spawn (mut worker)
+                                    (primitive/fnptr-of play-thread)
+                                    (primitive/cast (ptr i8) 0))
+              (: 0 i32))
+      (panic "game: the thread that plays could not be started"))
+    0))
+
+(defn main [] (-> i64)
+  (let [port (live/start-nrepl! "127.0.0.1" 0)]
+    (if (< port 0)
+        1
+        (do
+          (println "{}" port)
+          (app build)))))

@@ -1,0 +1,69 @@
+; Some seeds are golden. A seed gains a kind, a sum; the seeds already
+; falling are told which they are by how fast they fall.
+;;@ edit
+(module game.play)
+
+(defsum Kind
+  (Plain)
+  (Golden [(worth i64)]))
+
+(defstruct Seed [(x f64) (y f64) (fall f64) (kind Kind)])
+(live/init Seed kind (if (> (.fall old) 2.5) (Golden 5) (Plain)))
+
+(defn worth [(k Kind)] (-> i64)
+  (match k
+    (Plain [] 1)
+    (Golden [w] w)))
+
+(defn hue [(k Kind)] (-> i64)
+  (match k
+    (Plain [] 90)
+    (Golden [_] 50)))
+
+(defn sow [] (-> i64)
+  (let [fall (primitive/cast f64 (+ 1 (roll 3)))]
+    (push! (.cell seeds)
+           (Seed :x (primitive/cast f64 (+ 20 (roll 760)))
+                 :y 0.0
+                 :fall fall
+                 :kind (if (> fall 2.5) (Golden 5) (Plain)))))
+  0)
+
+(defn fall [] (-> i64)
+  (let [list (.cell seeds)
+        p (.cell player)
+        (mut i) 0]
+    (loop
+      (when (>= i (len (primitive/load list))) (break))
+      (let [s (elem list i)]
+        (set! (.y s) (+ (.y s) (.fall s)))
+        (cond (near? (.x s) (.y s) (.x p) (.y p) 24.0)
+                (do
+                  (primitive/store! (.cell score) (+ (primitive/load (.cell score)) (worth (.kind s))))
+                  (primitive/store! s (get (primitive/load list) (- (len (primitive/load list)) 1)))
+                  (pop! list)
+                  0)
+              (> (.y s) 520.0)
+                (do
+                  (primitive/store! s (get (primitive/load list) (- (len (primitive/load list)) 1)))
+                  (pop! list)
+                  0)
+              :else (do (set! i (+ i 1)) 0))))
+    0))
+
+(defn on-frame [] (-> i64)
+  (clear)
+  (primitive/store! (.cell ticks) (+ (primitive/load (.cell ticks)) 1))
+  (when (= (roll 20) 0) (sow))
+  (move)
+  (fall)
+  (bar 400 560 800 80 120)
+  (for [i 0 (len (primitive/load (.cell seeds)))]
+    (let [s (get (primitive/load (.cell seeds)) i)]
+      (circle (primitive/cast i64 (.x s)) (primitive/cast i64 (.y s)) 6 (hue (.kind s)))))
+  (circle (primitive/cast i64 (.x (.cell player))) (primitive/cast i64 (.y (.cell player))) 16 40)
+  0)
+;;@ reports (changed Seed)
+;;@ wait 1
+;;@ expect (if (> (len (primitive/load (.cell seeds))) 0) 1 0) = 1
+;;@ shot 06

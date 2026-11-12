@@ -1,0 +1,50 @@
+; Keys. A new module, made by an edit, remembers which arrows are held; the
+; game moves the player by them every frame.
+;;@ edit
+(module game.input)
+(import "live")
+(import "coil.var" :use [Var var-static])
+(export key! left? right? up? down?)
+
+(defstruct Keys [(left i64) (right i64) (up i64) (down i64)])
+
+(def keys (var-static Keys (Keys :left 0 :right 0 :up 0 :down 0)))
+
+(defn key! [(code i64) (down i64)] (-> i64)
+  (cond (= code 123) (set! (.left (.cell keys)) down)
+        (= code 124) (set! (.right (.cell keys)) down)
+        (= code 125) (set! (.down (.cell keys)) down)
+        (= code 126) (set! (.up (.cell keys)) down)
+        :else 0)
+  0)
+
+(defn left? [] (-> bool) (= (.left (.cell keys)) 1))
+(defn right? [] (-> bool) (= (.right (.cell keys)) 1))
+(defn up? [] (-> bool) (= (.up (.cell keys)) 1))
+(defn down? [] (-> bool) (= (.down (.cell keys)) 1))
+;;@ edit
+(module game.play)
+(import "game.input" :as input)
+
+(defn on-key [(code i64) (down i64)] (-> i64)
+  (input/key! code down))
+
+(defn move [] (-> i64)
+  (let [p (.cell player)]
+    (when (input/left?) (set! (.x p) (- (.x p) 4)))
+    (when (input/right?) (set! (.x p) (+ (.x p) 4)))
+    (when (input/up?) (set! (.y p) (- (.y p) 4)))
+    (when (input/down?) (set! (.y p) (+ (.y p) 4)))
+    0))
+
+(defn on-frame [] (-> i64)
+  (clear)
+  (move)
+  (bar 400 560 800 80 120)
+  (circle (.x (.cell player)) (.y (.cell player)) 16 40)
+  0)
+;;@ do (on-key 124 1)
+;;@ wait 0.5
+;;@ do (on-key 124 0)
+;;@ expect (if (> (.x (.cell player)) 440) 1 0) = 1
+;;@ expect (.y (.cell player)) = 300

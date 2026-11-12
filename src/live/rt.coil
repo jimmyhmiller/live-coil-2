@@ -35,6 +35,8 @@
         Reshape
         was-size
         was-align
+        reshapes?
+        moved!
         reshape!
         reshaped
         carried
@@ -255,7 +257,9 @@
   (was-size [(self (ptr Self))] (-> i64))
   (was-align [(self (ptr Self))] (-> i64))
   ;; Build SELF from WAS, a value as the program held it before the edit.
-  (reshape! [(self (ptr Self)) (was (ptr u8))] (-> i64)))
+  (reshape! [(self (ptr Self)) (was (ptr u8))] (-> i64))
+  ;; Whether the edit that is landing builds the type's values again.
+  (reshapes? [(self (ptr Self))] (-> bool)))
 
 (impl [T] Reshape T
   (was-size [(self (ptr T))] (-> i64)
@@ -264,7 +268,8 @@
     (primitive/cast i64 (primitive/alignof T)))
   (reshape! [(self (ptr T)) (was (ptr u8))] (-> i64)
     (mem/copy (primitive/cast (ptr u8) self) was (primitive/cast i64 (primitive/sizeof T)))
-    0))
+    0)
+  (reshapes? [(self (ptr T))] (-> bool) false))
 
 ;;; SELF is the T at WAS: what an impl `live` wrote does when the edit it was
 ;;; written for is not the one landing.
@@ -294,7 +299,9 @@
                           (was-align slot))
         0)
       (primitive/store! self (primitive/load out))
-      0)))
+      0))
+  (reshapes? [(self (ptr (ArrayList T)))] (-> bool)
+    (reshapes? (primitive/alloc-stack T))))
 
 ;;; The value at WAS, as a T is now.
 (defn reshaped [(T Reshape)] [(was (ptr u8))] (-> T)
@@ -317,6 +324,47 @@
         (let [again
                 (primitive/load (primitive/cast (ptr (fnptr (cc/C) [(ptr u8) (ptr u8)] i64)) table))]
           (again data self)))))
+
+;;; Where the objects the landing edit has built again are now: the address
+;;; each was at, and the one it is at. It is of one edit, EPOCH.
+(defstruct Moves [(ready bool) (epoch i64) (to (HashMap i64 i64))])
+
+(defn moves [] (-> (ptr Moves))
+  (let [m (primitive/alloc-static Moves)]
+    (unless (.ready m)
+      (set! (.to m) (HashMap::new-scalar [i64 i64] (alloc/malloc-allocator)))
+      (set! (.ready m) true)
+      0)
+    (when (!= (.epoch m) (epoch))
+      (clear! (field m to))
+      (set! (.epoch m) (epoch))
+      0)
+    m))
+
+;;; The landing edit has built what was at FROM again at TO: a pointer to it
+;;; that the edit comes to later points there.
+(defn forward! [(from (ptr u8)) (to (ptr u8))] (-> i64)
+  (set! (field (moves) to) (primitive/cast i64 from) (primitive/cast i64 to))
+  0)
+
+;;; OLD, an object that a trait object points at, as the landing edit leaves
+;;; it: where it is, when the edit does not change its type; where the edit
+;;; has built it again already, as a global's cell; and otherwise built again,
+;;; once, in memory of its own of the size it takes now. Nothing says who
+;;; owns the memory it had, so that is left as it is.
+(defn moved! [(T Reshape)] [(old (ptr T))] (-> (ptr T))
+  (if (not (reshapes? old))
+      old
+      (match (get (.to (moves)) (primitive/cast i64 old))
+        (Some [at] (primitive/cast (ptr T) at))
+        (None []
+              (match (alloc/alloc [T] (alloc/malloc-allocator) 1)
+                (None [] (panic "live: no memory to build an object again"))
+                (Some [memory]
+                      (let [fresh (data memory)]
+                        (reshape! fresh (primitive/cast (ptr u8) old))
+                        (forward! (primitive/cast (ptr u8) old) (primitive/cast (ptr u8) fresh))
+                        fresh)))))))
 
 ;;; HELD, a value as the program held it before the edit, as a T is now. T is
 ;;; whatever the place the answer goes to takes: a variant of a generic sum
@@ -381,7 +429,9 @@
   (relay-from! [(self (Var T)) (was (ptr u8))] (-> i64)
     (cond (= (primitive/cast i64 was) 0) 0
           (!= (primitive/cast i64 was) (primitive/cast i64 (.cell self)))
-            (reshape! (.cell self) was)
+            (do
+              (reshape! (.cell self) was)
+              (forward! was (primitive/cast (ptr u8) (.cell self))))
           ; A cell of the size it was is the storage it was: what it holds is
           ; built again where it is, from a copy.
           :else
@@ -394,7 +444,7 @@
                         (mem/copy (data held) was size)
                         (reshape! (.cell self) (data held))
                         (alloc/free-bytes a held 16)
-                        0)))))))
+                        (forward! was was))))))))
 
 ; ---- functions compiled when they are called ----------------------------------
 ; An edit that changes a type leaves most of the functions that use it to be

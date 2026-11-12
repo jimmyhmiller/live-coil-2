@@ -1,0 +1,73 @@
+; Seeds and crows are stepped and painted by two loops that say the same
+; thing. A trait says it once; the two hand-written loops are deleted.
+;;@ edit
+(module game.play)
+
+(deftrait Thing [Self]
+  ; true when the thing is gone
+  (step! [(self (ptr Self))] (-> bool))
+  (paint [(self (ptr Self))] (-> i64)))
+
+(impl Thing Seed
+  (step! [(self (ptr Seed))] (-> bool)
+    (let [p (.cell player)]
+      (set! (.y self) (+ (.y self) (.fall self)))
+      (cond (near? (.x self) (.y self) (.x p) (.y p) 24.0)
+              (do
+                (primitive/store! (.cell score) (+ (primitive/load (.cell score)) (worth (.kind self))))
+                true)
+            :else (> (.y self) 520.0))))
+  (paint [(self (ptr Seed))] (-> i64)
+    (circle (primitive/cast i64 (.x self)) (primitive/cast i64 (.y self)) 6 (hue (.kind self)))))
+
+(impl Thing Crow
+  (step! [(self (ptr Crow))] (-> bool)
+    (let [p (.cell player)]
+      (set! (.x self) (toward (.x self) (.x p) (.speed self)))
+      (set! (.y self) (toward (.y self) (.y p) (.speed self)))
+      (if (near? (.x self) (.y self) (.x p) (.y p) 26.0)
+          (do (set! (.lives p) (- (.lives p) 1)) true)
+          false)))
+  (paint [(self (ptr Crow))] (-> i64)
+    (ring (primitive/cast i64 (.x self)) (primitive/cast i64 (.y self)) 12 0)))
+
+(defn step-all [(T Thing)] [(list (ptr (ArrayList T)))] (-> i64)
+  (let [(mut i) 0]
+    (loop
+      (when (>= i (len (primitive/load list))) (break))
+      (if (step! (elem list i))
+          (do
+            (primitive/store! (elem list i) (get (primitive/load list) (- (len (primitive/load list)) 1)))
+            (pop! list)
+            0)
+          (do (set! i (+ i 1)) 0)))
+    0))
+
+(defn paint-all [(T Thing)] [(list (ptr (ArrayList T)))] (-> i64)
+  (for [i 0 (len (primitive/load list))]
+    (paint (elem list i)))
+  0)
+
+(live/delete fall)
+(live/delete chase)
+
+(defn on-frame [] (-> i64)
+  (clear)
+  (primitive/store! (.cell ticks) (+ (primitive/load (.cell ticks)) 1))
+  (when (= (roll 20) 0) (sow))
+  (when (= (roll 120) 0) (hatch))
+  (move)
+  (step-all (.cell seeds))
+  (step-all (.cell crows))
+  (bar 400 560 800 80 120)
+  (paint-all (.cell seeds))
+  (paint-all (.cell crows))
+  (circle (primitive/cast i64 (.x (.cell player))) (primitive/cast i64 (.y (.cell player))) 16 40)
+  0)
+;;@ wait 1
+;;@ expect (let [before (primitive/load (.cell ticks))] (if (> before 0) 1 0)) = 1
+;;@ do (primitive/store! (.cell score) 0)
+;;@ do (push! (.cell seeds) (Seed :x (.x (.cell player)) :y (.y (.cell player)) :fall 1.0 :kind (Golden 5)))
+;;@ wait 0.3
+;;@ expect (if (>= (primitive/load (.cell score)) 5) 1 0) = 1
+;;@ shot 08

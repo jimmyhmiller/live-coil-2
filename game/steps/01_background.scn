@@ -1,0 +1,11 @@
+; The first thing on screen: a floor.
+;;@ edit
+(module game.play)
+(import "game.canvas" :use [bar])
+
+(defn on-frame [] (-> i64)
+  (clear)
+  (bar 400 560 800 80 120)
+  0)
+;;@ wait
+;;@ shot 01

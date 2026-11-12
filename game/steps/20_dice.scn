@@ -1,0 +1,46 @@
+; The dice should take a range. `roll` changes its signature in one module and
+; every caller, in another, is sent with it: one edit, two modules.
+;;@ edit
+(module game.rules)
+
+;;; A number from LOW up to, not including, HIGH.
+(defn roll [(low i64) (high i64)] (-> i64)
+  (let [next (+ (* (primitive/load (.cell dice)) 1103515245) 12345)
+        kept (- next (* (/ next 2147483648) 2147483648))
+        n (- high low)]
+    (primitive/store! (.cell dice) kept)
+    (+ low (- (/ kept 65536) (* (/ (/ kept 65536) n) n)))))
+
+(module game.play)
+
+(defn sow [] (-> i64)
+  (let [speed (primitive/cast f64 (roll 1 4))]
+    (push! (.cell seeds)
+           (Seed :x (primitive/cast f64 (roll 20 780))
+                 :y 0.0
+                 :speed speed
+                 :kind (if (> speed 2.5) (Golden :worth 5 :sway 2.0) (Plain)))))
+  0)
+
+(defn hatch [] (-> i64)
+  (let [side (roll 0 3)]
+    (push! (.cell crows)
+           (Crow :x (cond (= side 0) 0.0 (= side 1) 800.0 :else (primitive/cast f64 (roll 0 800)))
+                 :y (if (= side 2) 0.0 (primitive/cast f64 (roll 0 500)))
+                 :speed (+ 1.0 (/ (primitive/cast f64 (roll 0 10)) 10.0)))))
+  0)
+
+(defn play-frame [] (-> i64)
+  (when (= (roll 0 20) 0) (sow))
+  (when (= (roll 0 120) 0) (hatch))
+  (move)
+  (step-all (.cell seeds))
+  (step-all (.cell crows))
+  (step-effects)
+  (when (<= (.lives (.cell player)) 0)
+    (primitive/store! (.cell mode) (Over :final (primitive/load (.cell score)))))
+  0)
+;;@ reports (retyped roll)
+;;@ wait 0.5
+;;@ expect (mode-number) = 1
+;;@ expect (if (>= (roll 5 6) 5) 1 0) = 1

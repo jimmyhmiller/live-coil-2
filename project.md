@@ -91,6 +91,17 @@ and each of its instances is built again.
   what its cell held is carried into the new one. Defining any global again is
   an edit like any other: a cell (`var-static`, `alloc-static`) keeps its
   value, and a constant is what its source says now.
+- Storage a function owns, `(primitive/alloc-static T)` written in the body
+  of a function or a method, is a global of the program under a name of
+  live's (`counter--static0`): it holds what it held when the function is
+  defined again, and is built again with its type. A generic function's is
+  each instance's own, and is not; neither is storage a macro's expansion
+  asks for.
+- A trait object that may be of a changed type is made again, and the object
+  it points at built again as its type is now: where the edit has put it,
+  when it is a global's cell, and otherwise in memory of its own from
+  `malloc`. Two trait objects of one object are of one object still. The
+  memory the object had is left as it is: nothing says who owns it.
 
 What an edit cannot reach, it does not build again:
 
@@ -144,7 +155,23 @@ impl the program has of it, in whatever module each is.
 
 Deleting a trait (`(live/delete Trait)`) is refused as `not-implemented`.
 
+### Threads
+
+An edit lands under one lock, which `(live/steady BODY…)` holds while BODY
+runs. Every thread that reads what an edit may build again does so inside
+one: the game's frame, and the window's painting on the main thread
+(`game/src/game/canvas.coil`). Two threads' bodies do not run at once.
+
 An edit may write several modules. One entry, `(live/commit)`, lands all of it.
+
+### The game
+
+`game/play.py` builds an empty window (`game/src`), starts it, and writes a
+game into it over nREPL, one edit after another (`game/steps/*.scn`), checking
+what the running game holds after each: new modules, structs and sums that
+change under the objects the game holds, a trait and its trait objects, the
+window's own module. `--keep` leaves the game running to be played (arrows,
+space, P).
 
 ### The demo
 

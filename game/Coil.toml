@@ -1,0 +1,12 @@
+[package]
+name = "game"
+entry = "src/game/main.coil"
+source-roots = ["src"]
+
+[dependencies]
+live = { path = ".." }
+veneer = { path = "../../veneer" }
+
+[link]
+frameworks = ["AppKit"]
+libs = ["objc"]

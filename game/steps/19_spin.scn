@@ -1,0 +1,76 @@
+; Golden seeds should weave as they fall. The variant gains a field, so the
+; edit says what each golden seed already falling becomes; and `fall` was a
+; poor name for a speed, so that field is renamed, keeping its value.
+;;@ edit
+(module game.play)
+
+(defsum Kind
+  (Plain)
+  (Golden [(worth i64) (sway f64)]))
+(live/becomes Kind Golden (Golden :worth worth :sway 2.0))
+
+(defstruct Seed [(x f64) (y f64) (speed f64) (kind Kind)])
+(live/init Seed speed (.fall old))
+
+(defn hue [(k Kind)] (-> i64)
+  (match k
+    (Plain [] 90)
+    (Golden [_ _] 50)))
+
+(defn worth [(k Kind)] (-> i64)
+  (match k
+    (Plain [] 1)
+    (Golden [w _] w)))
+
+(defn kind-number [(k Kind)] (-> i64)
+  (match k
+    (Plain [] 0)
+    (Golden [_ _] 1)))
+
+(defn caught! [(k Kind) (x f64) (y f64)] (-> i64)
+  (let [n (kind-number k)
+        had (match (get (primitive/load (.cell tally)) n) (Some [v] v) (None [] 0))]
+    (set! (.cell tally) n (+ had 1))
+    (bump! score (* (if (= n 1) 2 1) (worth k)))
+    (burst! x y 0)
+    0))
+
+(defn sow [] (-> i64)
+  (let [speed (primitive/cast f64 (+ 1 (roll 3)))]
+    (push! (.cell seeds)
+           (Seed :x (primitive/cast f64 (+ 20 (roll 760)))
+                 :y 0.0
+                 :speed speed
+                 :kind (if (> speed 2.5) (Golden :worth 5 :sway 2.0) (Plain)))))
+  0)
+
+(impl Thing Seed
+  (step! [(self (ptr Seed))] (-> bool)
+    (let [p (.cell player)]
+      (set! (.y self) (+ (.y self) (.speed self)))
+      (match (.kind self)
+        (Plain [] 0)
+        (Golden [_ sway]
+          (do
+            (set! (.x self)
+                  (+ (.x self)
+                     (if (= (- (/ (primitive/load (.cell ticks)) 20)
+                               (* 2 (/ (/ (primitive/load (.cell ticks)) 20) 2)))
+                            0)
+                         sway
+                         (- 0.0 sway))))
+            0)))
+      (cond (near? (.x self) (.y self) (.x p) (.y p) 24.0)
+              (do (caught! (.kind self) (.x self) (.y self)) true)
+            :else (> (.y self) 520.0))))
+  (paint [(self (ptr Seed))] (-> i64)
+    (circle (primitive/cast i64 (.x self)) (primitive/cast i64 (.y self)) 6 (hue (.kind self))))
+  (done! [(self (ptr Seed))] (-> i64) 0))
+;;@ reports (changed Kind)
+;;@ reports (changed Seed)
+;;@ do (clear! (.cell seeds))
+;;@ do (primitive/store! (.cell score) 0)
+;;@ do (push! (.cell seeds) (Seed :x (.x (.cell player)) :y (.y (.cell player)) :speed 0.0 :kind (Golden :worth 5 :sway 0.0)))
+;;@ wait 0.3
+;;@ expect (if (>= (primitive/load (.cell score)) 10) 1 0) = 1
+;;@ expect (mode-number) = 1

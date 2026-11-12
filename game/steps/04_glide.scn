@@ -1,0 +1,39 @@
+; The player should glide, not step: positions become fractions, and a
+; velocity is added. The player the game already has keeps its place.
+;;@ edit
+(module game.play)
+(import "coil.primitive" :as primitive)
+
+(defstruct Player [(x f64) (y f64) (vx f64 :default 0.0) (vy f64 :default 0.0)])
+(live/init Player x (primitive/cast f64 (.x old)))
+(live/init Player y (primitive/cast f64 (.y old)))
+
+(def player (var-static Player (Player :x 400.0 :y 300.0)))
+
+(defn clamp [(v f64) (low f64) (high f64)] (-> f64)
+  (if (< v low) low (if (> v high) high v)))
+
+(defn move [] (-> i64)
+  (let [p (.cell player)]
+    (when (input/left?) (set! (.vx p) (- (.vx p) 0.8)))
+    (when (input/right?) (set! (.vx p) (+ (.vx p) 0.8)))
+    (when (input/up?) (set! (.vy p) (- (.vy p) 0.8)))
+    (when (input/down?) (set! (.vy p) (+ (.vy p) 0.8)))
+    (set! (.vx p) (* (.vx p) 0.9))
+    (set! (.vy p) (* (.vy p) 0.9))
+    (set! (.x p) (clamp (+ (.x p) (.vx p)) 16.0 784.0))
+    (set! (.y p) (clamp (+ (.y p) (.vy p)) 16.0 504.0))
+    0))
+
+(defn on-frame [] (-> i64)
+  (clear)
+  (move)
+  (bar 400 560 800 80 120)
+  (circle (primitive/cast i64 (.x (.cell player))) (primitive/cast i64 (.y (.cell player))) 16 40)
+  0)
+;;@ expect (if (> (.x (.cell player)) 440.0) 1 0) = 1
+;;@ expect (primitive/cast i64 (.y (.cell player))) = 300
+;;@ do (on-key 126 1)
+;;@ wait 0.5
+;;@ do (on-key 126 0)
+;;@ expect (if (< (.y (.cell player)) 290.0) 1 0) = 1

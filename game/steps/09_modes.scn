@@ -1,0 +1,76 @@
+; A game has a beginning and an end. The mode is a sum the frame matches on;
+; the space bar starts a round, and losing every life ends it.
+;;@ edit
+(module game.play)
+
+(defsum Mode
+  (Title)
+  (Playing)
+  (Over [(final i64)]))
+
+(def mode (var-static Mode (Title)))
+
+(defn begin [] (-> i64)
+  (let [p (.cell player)]
+    (primitive/store! p (Player :x 400.0 :y 300.0))
+    (clear! (.cell seeds))
+    (clear! (.cell crows))
+    (primitive/store! (.cell score) 0)
+    (primitive/store! (.cell mode) (Playing))
+    0))
+
+(defn on-key [(code i64) (down i64)] (-> i64)
+  (input/key! code down)
+  (when (and (= code 49) (= down 1))
+    (match (primitive/load (.cell mode))
+      (Playing [] 0)
+      (_ (begin))))
+  0)
+
+(defn play-frame [] (-> i64)
+  (when (= (roll 20) 0) (sow))
+  (when (= (roll 120) 0) (hatch))
+  (move)
+  (step-all (.cell seeds))
+  (step-all (.cell crows))
+  (when (<= (.lives (.cell player)) 0)
+    (primitive/store! (.cell mode) (Over :final (primitive/load (.cell score)))))
+  0)
+
+(defn paint-world [] (-> i64)
+  (bar 400 560 800 80 120)
+  (paint-all (.cell seeds))
+  (paint-all (.cell crows))
+  (circle (primitive/cast i64 (.x (.cell player))) (primitive/cast i64 (.y (.cell player))) 16 40)
+  0)
+
+(defn on-frame [] (-> i64)
+  (clear)
+  (primitive/store! (.cell ticks) (+ (primitive/load (.cell ticks)) 1))
+  (match (primitive/load (.cell mode))
+    (Title [] (do (ring 400 300 60 200) 0))
+    (Playing [] (do (play-frame) (paint-world) 0))
+    (Over [final]
+      (do
+        (paint-world)
+        ; one mark for every point scored
+        (for [i 0 final]
+          (bar (+ 20 (* i 12)) 20 8 20 50))
+        0)))
+  0)
+
+(defn mode-number [] (-> i64)
+  (match (primitive/load (.cell mode))
+    (Title [] 0)
+    (Playing [] 1)
+    (Over [_] 2)))
+;;@ expect (mode-number) = 0
+;;@ shot 09-title
+;;@ do (on-key 49 1)
+;;@ expect (mode-number) = 1
+;;@ expect (.lives (.cell player)) = 3
+;;@ do (primitive/store! (.cell score) 7)
+;;@ do (set! (.lives (.cell player)) 0)
+;;@ wait 0.3
+;;@ expect (mode-number) = 2
+;;@ shot 09-over

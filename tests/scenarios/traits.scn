@@ -104,3 +104,58 @@
 ;;@ expect (heard) = 278
 ;;@ expect (louds) = 8000
 ;;@ expect (quiets) = 3
+;;@ edit
+(module app)
+(defstruct Dog [(name i64 :default 7) (age i64)])
+;;@ reports (changed Dog)
+;;@ expect (heard) = 278
+;;@ expect (louds) = 8000
+;;@ expect (do (set! (.age (.cell dog)) 5) (speak (primitive/load (.cell pet)))) = 5
+;;@ expect (speak (get (primitive/load (.cell pets)) 0)) = 5
+
+;;@ scenario trait.objects.own: a trait object of an object on its own, on the heap, is made again when that object's struct changes, the object built again as its struct is now; two trait objects of one object are of one object still; and so after an edit to the trait
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use *)
+(import "coil.var" :use [Var var-static])
+(deftrait Speak [Self] (speak [(self (ptr Self))] (-> i64)) (grow! [(self (ptr Self))] (-> i64)))
+(defstruct Dog [(age i64)])
+(defstruct Cat [(lives i64)])
+(impl Speak Dog (speak [(self (ptr Dog))] (-> i64) (.age self)) (grow! [(self (ptr Dog))] (-> i64) (do (set! (.age self) (+ (.age self) 1)) 0)))
+(impl Speak Cat (speak [(self (ptr Cat))] (-> i64) (* 10 (.lives self))) (grow! [(self (ptr Cat))] (-> i64) 0))
+(def pets (Var :cell (primitive/alloc-static (ArrayList (dyn Speak)))))
+(defn fill [] (-> i64)
+  (let [dog (alloc/box! (malloc-allocator) Dog (Dog :age 3))]
+    (primitive/store! (.cell pets) (ArrayList::new [(dyn Speak)] (malloc-allocator)))
+    (push! (.cell pets) (primitive/make-dyn Speak dog))
+    (push! (.cell pets) (primitive/make-dyn Speak (alloc/box! (malloc-allocator) Cat (Cat :lives 9))))
+    (push! (.cell pets) (primitive/make-dyn Speak dog))
+    0))
+(defn heard [] (-> i64)
+  (+ (speak (get (primitive/load (.cell pets)) 0))
+     (+ (speak (get (primitive/load (.cell pets)) 1))
+        (* 100 (speak (get (primitive/load (.cell pets)) 2))))))
+;;@ expect (fill) = 0
+;;@ expect (heard) = 393
+;;@ edit
+(module app)
+(deftrait Speak [Self] (grow! [(self (ptr Self))] (-> i64)) (speak [(self (ptr Self))] (-> i64)))
+;;@ reports (changed Speak)
+;;@ expect (heard) = 393
+;;@ edit
+(module app)
+(defstruct Dog [(name i64 :default 7) (age i64)])
+(impl Speak Dog (speak [(self (ptr Dog))] (-> i64) (+ (.age self) (.name self))) (grow! [(self (ptr Dog))] (-> i64) (do (set! (.age self) (+ (.age self) 1)) 0)))
+;;@ reports (changed Dog)
+;;@ expect (heard) = 1100
+;;@ expect (do (grow! (get (primitive/load (.cell pets)) 0)) (heard)) = 1201
+;;@ edit
+(module app)
+(defstruct Cat [(lives i64) (naps i64 :default 2)])
+(impl Speak Cat (speak [(self (ptr Cat))] (-> i64) (* (.naps self) (* 10 (.lives self)))) (grow! [(self (ptr Cat))] (-> i64) 0))
+;;@ reports (changed Cat)
+;;@ expect (heard) = 1291
+

@@ -1,0 +1,17 @@
+; Someone to play: a struct, a global that holds one, and a disc where it is.
+;;@ edit
+(module game.play)
+(import "coil.var" :use [Var var-static])
+(import "game.canvas" :use [circle])
+
+(defstruct Player [(x i64) (y i64)])
+
+(def player (var-static Player (Player :x 400 :y 300)))
+
+(defn on-frame [] (-> i64)
+  (clear)
+  (bar 400 560 800 80 120)
+  (circle (.x (.cell player)) (.y (.cell player)) 16 40)
+  0)
+;;@ expect (.x (.cell player)) = 400
+;;@ shot 02

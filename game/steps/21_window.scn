@@ -1,0 +1,55 @@
+; The window's own module again, and its second struct edit: a shape gains a
+; width for its outline, and rings use it.
+;;@ edit
+(module game.canvas)
+
+(defstruct Shape
+  [(kind i64) (x i64) (y i64) (a i64) (b i64) (hue i64) (alpha f64 :default 0.85)
+   (line f64 :default 3.0)])
+
+(defn paint-shapes [(x f64) (y f64) (w f64) (h f64)] (-> i64)
+  (let [c (the-canvas)]
+    (set-fill-rgba! 0.031 0.043 0.059 1.0)
+    (fill-rect! x y w h)
+    (match (lock! (field c lock))
+      (Ok [_] 0)
+      (Err [_] (panic "game: the canvas lock could not be taken")))
+    (for [i 0 (len (.shown c))]
+      (let [s (get (.shown c) i)
+            turn (- (.hue s) (* 360 (/ (.hue s) 360)))
+            hue (primitive/cast f64 (if (< turn 0) (+ turn 360) turn))
+            r (channel hue 0.0)
+            g (channel hue 8.0)
+            b (channel hue 4.0)
+            sx (primitive/cast f64 (.x s))
+            sy (primitive/cast f64 (.y s))
+            sa (primitive/cast f64 (if (< (.a s) 1) 1 (.a s)))
+            sb (primitive/cast f64 (.b s))]
+        (cond (= (.kind s) 0)
+                (do
+                  (set-fill-rgba! r g b (.alpha s))
+                  (fill-oval! (- sx sa) (- sy sa) (* 2.0 sa) (* 2.0 sa)))
+              (= (.kind s) 1)
+                (do
+                  (set-stroke-rgba! r g b (.alpha s))
+                  (set-line-width! (.line s))
+                  (stroke-oval! (- sx sa) (- sy sa) (* 2.0 sa) (* 2.0 sa)))
+              (= (.kind s) 2)
+                (do
+                  (set-fill-rgba! r g b (.alpha s))
+                  (fill-rect! (- sx (/ sa 2.0)) (- sy (/ sb 2.0)) sa sb))
+              :else
+                (let [(mut text) (StrBuf::new (malloc-allocator))]
+                  (format! (mut text) "{}" (.a s))
+                  (set-fill-rgba! r g b 1.0)
+                  (draw-text! (str text) sx sy sb)
+                  (free! (mut text))
+                  0))))
+    (match (unlock! (field c lock))
+      (Ok [_] 0)
+      (Err [_] (panic "game: the canvas lock could not be released")))
+    0))
+;;@ reports (changed Shape)
+;;@ wait 0.5
+;;@ expect (mode-number) = 1
+;;@ shot 21

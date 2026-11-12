@@ -1,0 +1,44 @@
+; What was caught, by kind: a map from a kind's number to how many. And a
+; macro, written in an edit, for the bump every counter needs.
+;;@ edit
+(module game.play)
+(import "coil.hashmap" :use *)
+
+(def tally (Var :cell (primitive/alloc-static (HashMap i64 i64))))
+
+(live/migrate
+  (primitive/store! (.cell tally) (HashMap::new-scalar [i64 i64] (malloc-allocator))))
+
+;;; Add BY to the i64 the cell CELL holds.
+(defn bump! [(cell Code) (by Code)] (-> Code)
+  `(primitive/store! (.cell ~cell) (+ (primitive/load (.cell ~cell)) ~by)))
+
+(defn kind-number [(k Kind)] (-> i64)
+  (match k
+    (Plain [] 0)
+    (Golden [_] 1)))
+
+(defn caught! [(k Kind)] (-> i64)
+  (let [n (kind-number k)
+        had (match (get (primitive/load (.cell tally)) n) (Some [v] v) (None [] 0))]
+    (set! (.cell tally) n (+ had 1))
+    (bump! score (match k (Plain [] 1) (Golden [w] (* 2 w))))
+    0))
+
+(defn caught [(n i64)] (-> i64)
+  (match (get (primitive/load (.cell tally)) n) (Some [v] v) (None [] 0)))
+
+(impl Thing Seed
+  (step! [(self (ptr Seed))] (-> bool)
+    (let [p (.cell player)]
+      (set! (.y self) (+ (.y self) (.fall self)))
+      (cond (near? (.x self) (.y self) (.x p) (.y p) 24.0)
+              (do (caught! (.kind self)) true)
+            :else (> (.y self) 520.0))))
+  (paint [(self (ptr Seed))] (-> i64)
+    (circle (primitive/cast i64 (.x self)) (primitive/cast i64 (.y self)) 6 (hue (.kind self)))))
+;;@ do (primitive/store! (.cell score) 0)
+;;@ do (push! (.cell seeds) (Seed :x (.x (.cell player)) :y (.y (.cell player)) :fall 0.0 :kind (Golden 5)))
+;;@ wait 0.3
+;;@ expect (caught 1) = 1
+;;@ expect (if (>= (primitive/load (.cell score)) 10) 1 0) = 1

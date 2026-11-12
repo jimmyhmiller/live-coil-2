@@ -1,0 +1,33 @@
+; Numbers to tune. Globals that are plain values are constants: sending one
+; again changes what every reader sees.
+;;@ edit
+(module game.play)
+
+(def thrust f64 0.8)
+(def drag f64 0.9)
+
+(defn move [] (-> i64)
+  (let [p (.cell player)]
+    (when (input/left?) (set! (.vx p) (- (.vx p) thrust)))
+    (when (input/right?) (set! (.vx p) (+ (.vx p) thrust)))
+    (when (input/up?) (set! (.vy p) (- (.vy p) thrust)))
+    (when (input/down?) (set! (.vy p) (+ (.vy p) thrust)))
+    (set! (.vx p) (* (.vx p) drag))
+    (set! (.vy p) (* (.vy p) drag))
+    (set! (.x p) (clamp (+ (.x p) (.vx p)) 16.0 784.0))
+    (set! (.y p) (clamp (+ (.y p) (.vy p)) 16.0 504.0))
+    0))
+;;@ edit
+(module game.play)
+(def thrust f64 0.0)
+;;@ reports (redefined thrust)
+;;@ do (primitive/store! (.cell player) (Player :x 400.0 :y 300.0))
+;;@ do (on-key 124 1)
+;;@ wait 0.4
+;;@ expect (primitive/cast i64 (.x (.cell player))) = 400
+;;@ edit
+(module game.play)
+(def thrust f64 1.2)
+;;@ wait 0.4
+;;@ do (on-key 124 0)
+;;@ expect (if (> (.x (.cell player)) 420.0) 1 0) = 1

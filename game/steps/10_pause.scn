@@ -1,0 +1,68 @@
+; Pausing: the mode gains a variant, sent with nothing else. The frame's match
+; no longer covers the sum, so the frame stops where it is, on its last whole
+; picture, until the next edit says what a paused game looks like.
+;;@ edit
+(module game.play)
+
+(defsum Mode
+  (Title)
+  (Playing)
+  (Paused [(since i64)])
+  (Over [(final i64)]))
+;;@ reports (changed Mode)
+;;@ reports (paused on-frame
+;;@ edit
+(module game.play)
+
+(defn on-key [(code i64) (down i64)] (-> i64)
+  (input/key! code down)
+  (when (= down 1)
+    (cond (= code 49)
+            (match (primitive/load (.cell mode))
+              (Playing [] 0)
+              (Paused [_] 0)
+              (_ (begin)))
+          ; P
+          (= code 35)
+            (match (primitive/load (.cell mode))
+              (Playing [] (do (primitive/store! (.cell mode) (Paused :since (primitive/load (.cell ticks)))) 0))
+              (Paused [_] (do (primitive/store! (.cell mode) (Playing)) 0))
+              (_ 0))
+          :else 0))
+  0)
+
+(defn on-frame [] (-> i64)
+  (clear)
+  (primitive/store! (.cell ticks) (+ (primitive/load (.cell ticks)) 1))
+  (match (primitive/load (.cell mode))
+    (Title [] (do (ring 400 300 60 200) 0))
+    (Playing [] (do (play-frame) (paint-world) 0))
+    (Paused [since]
+      (do
+        (paint-world)
+        ; a ring that grows while the game waits
+        (ring 400 300 (+ 20 (/ (- (primitive/load (.cell ticks)) since) 4)) 280)
+        0))
+    (Over [final]
+      (do
+        (paint-world)
+        (for [i 0 final]
+          (bar (+ 20 (* i 12)) 20 8 20 50))
+        0)))
+  0)
+
+(defn mode-number [] (-> i64)
+  (match (primitive/load (.cell mode))
+    (Title [] 0)
+    (Playing [] 1)
+    (Over [_] 2)
+    (Paused [_] 3)))
+;;@ expect (mode-number) = 2
+;;@ do (on-key 49 1)
+;;@ expect (mode-number) = 1
+;;@ do (on-key 35 1)
+;;@ expect (mode-number) = 3
+;;@ wait 0.5
+;;@ shot 10-paused
+;;@ do (on-key 35 1)
+;;@ expect (mode-number) = 1

@@ -1,0 +1,45 @@
+; The file is getting long. The dice and the geometry move to a module of
+; their own: defined there, deleted here, and everything that called them
+; calls them where they are now.
+;;@ edit
+(module game.rules)
+(import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(export roll near? clamp toward)
+
+(def dice (var-static i64 12345))
+
+;;; A number from 0 up to, not including, N.
+(defn roll [(n i64)] (-> i64)
+  (let [next (+ (* (primitive/load (.cell dice)) 1103515245) 12345)
+        kept (- next (* (/ next 2147483648) 2147483648))]
+    (primitive/store! (.cell dice) kept)
+    (- (/ kept 65536) (* (/ (/ kept 65536) n) n))))
+
+(defn near? [(ax f64) (ay f64) (bx f64) (by f64) (reach f64)] (-> bool)
+  (let [dx (- ax bx)
+        dy (- ay by)]
+    (< (+ (* dx dx) (* dy dy)) (* reach reach))))
+
+(defn clamp [(v f64) (low f64) (high f64)] (-> f64)
+  (if (< v low) low (if (> v high) high v)))
+
+(defn toward [(from f64) (to f64) (speed f64)] (-> f64)
+  (cond (< (+ from speed) to) (+ from speed)
+        (> (- from speed) to) (- from speed)
+        :else to))
+;;@ edit
+(module game.play)
+(import "game.rules" :use [roll near? clamp toward])
+(live/delete roll)
+(live/delete near?)
+(live/delete clamp)
+(live/delete toward)
+;;@ wait 0.5
+;;@ expect (mode-number) = 1
+;;@ expect (if (< (roll 10) 10) 1 0) = 1
+;;@ do (primitive/store! (.cell score) 0)
+;;@ do (push! (.cell seeds) (Seed :x (.x (.cell player)) :y (.y (.cell player)) :fall 0.0 :kind (Plain)))
+;;@ wait 0.3
+;;@ expect (primitive/load (.cell score)) = 1

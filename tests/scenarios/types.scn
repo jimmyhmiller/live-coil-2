@@ -601,3 +601,71 @@
 ;;@ reports (redefined state)
 ;;@ expect (.kind (field (world) tag)) = 8
 ;;@ expect (.z (field (world) origin)) = 55
+
+;;@ scenario type.owned: storage a function owns, `alloc-static` in its body, is the program's as a global's is: it holds what it held when the function is defined again, and when an edit changes its type
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(defstruct Point [(x i64) (y i64)])
+(defstruct Counter [(at Point) (n i64)])
+(defn counter [] (-> (ptr Counter)) (primitive/alloc-static Counter))
+(defn bump [] (-> i64)
+  (let [c (counter)]
+    (set! (.n c) (+ (.n c) 1))
+    (set! (.x (.at c)) (+ (.x (.at c)) 10))
+    (+ (.n c) (.x (.at c)))))
+;;@ expect (bump) = 11
+;;@ expect (bump) = 22
+;;@ edit
+(module app)
+(defn counter [] (-> (ptr Counter))
+  (let [c (primitive/alloc-static Counter)]
+    c))
+;;@ expect (bump) = 33
+;;@ edit
+(module app)
+(defstruct Point [(z i64 :default 1000) (x i64) (y i64)])
+;;@ reports (changed Point)
+;;@ expect (bump) = 44
+;;@ expect (.z (.at (counter))) = 1000
+
+;;@ scenario type.generic.functions: a generic function that does not name a struct is, at that struct, an instance of its own; when the struct changes, in the same edit as a sum it holds, the instance is of the struct as it is now
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use *)
+(import "coil.var" :use [Var var-static])
+(deftrait Weigh [Self] (weigh [(self (ptr Self))] (-> i64)))
+(defsum Kind (Plain) (Golden [(worth i64)]))
+(defstruct Seed [(x i64) (fall i64) (kind Kind)])
+(impl Weigh Seed (weigh [(self (ptr Seed))] (-> i64) (+ (.x self) (match (.kind self) (Plain [] 100) (Golden [w] w)))))
+(def seeds (Var :cell (primitive/alloc-static (ArrayList Seed))))
+(defn fill [] (-> i64)
+  (primitive/store! (.cell seeds) (ArrayList::new [Seed] (malloc-allocator)))
+  (push! (.cell seeds) (Seed :x 1 :fall 2 :kind (Golden 5)))
+  (push! (.cell seeds) (Seed :x 10 :fall 20 :kind (Plain)))
+  (push! (.cell seeds) (Seed :x 3 :fall 4 :kind (Golden 6)))
+  0)
+(defn weigh-all [(T Weigh)] [(list (ptr (ArrayList T)))] (-> i64)
+  (let [(mut n) 0]
+    (for [i 0 (len (primitive/load list))]
+      (set! n (+ n (weigh (elem list i)))))
+    n))
+(defn total [] (-> i64) (weigh-all (.cell seeds)))
+;;@ expect (fill) = 0
+;;@ expect (total) = 125
+;;@ edit
+(module app)
+(defsum Kind (Plain) (Golden [(worth i64) (sway i64)]))
+(live/becomes Kind Golden (Golden :worth worth :sway 7))
+(defstruct Seed [(x i64) (speed i64) (kind Kind)])
+(live/init Seed speed (.fall old))
+;;@ reports (changed Kind)
+;;@ reports (changed Seed)
+;;@ reports (paused weigh
+;;@ edit
+(module app)
+(impl Weigh Seed (weigh [(self (ptr Seed))] (-> i64) (+ (.x self) (+ (.speed self) (match (.kind self) (Plain [] 100) (Golden [w sway] (+ w sway)))))))
+;;@ expect (total) = 165
+

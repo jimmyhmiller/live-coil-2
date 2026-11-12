@@ -1,0 +1,18 @@
+;;; The game. It starts as nothing: an empty frame, shown sixty times a second.
+(module game.play)
+(import "live")
+(import "game.canvas" :use [clear show rest])
+
+;;; A key went down (DOWN is 1) or came up (0). CODE is the key's number.
+(defn on-key [(code i64) (down i64)] (-> i64)
+  0)
+
+(defn on-frame [] (-> i64)
+  (clear)
+  0)
+
+(defn run [] (-> i64)
+  (loop
+    (live/steady (on-frame) (show))
+    (rest))
+  0)
