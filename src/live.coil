@@ -933,9 +933,9 @@
 ;;; its stub again as well: its signature names one of them, so the stub the
 ;;; program has takes or answers values laid out the old way. A method's stub
 ;;; is its impl's, which is declared again with the type.
-(defn restub? [(e Code) (names (ptr (ArrayList (slice u8))))] (-> bool)
+(defn restub? [(l (ptr Lowering)) (e Code) (names (ptr (ArrayList (slice u8))))] (-> bool)
   (and (> (len (load names)) 0)
-       (mentions-any? (entry-signature e) names)
+       (mentions-types? l (entry-signature e) (entry-module e) names)
        (match (find (primitive/code-source (entry-name e)) " of ")
          (Some [_] false)
          (None [] true))))
@@ -983,7 +983,7 @@
                   (primitive/code-list-push! (.out l)
                                              `(retire-defn ~(entry-implementation e)))
                   (primitive/code-list-push! (.out l) compiled)
-                  (when (restub? e names)
+                  (when (restub? l e names)
                     (primitive/code-list-push! (.out l) `(retire-defn ~key))
                     (primitive/code-list-push! (.out l) (stub-of (entry-cell e) source))
                     0)
@@ -994,7 +994,7 @@
                   (primitive/code-list-push! (.out there)
                                              `(retire-defn ~(entry-implementation e)))
                   (primitive/code-list-push! (.out there) compiled)
-                  (when (restub? e names)
+                  (when (restub? l e names)
                     (primitive/code-list-push! (.out there) `(retire-defn ~key))
                     (primitive/code-list-push! (.out there)
                                                (stub-of (entry-cell e) source))
@@ -1003,7 +1003,7 @@
                   (there-done! l (mut there) (primitive/code-nth source 1))))
             ; what calls a function whose stub is compiled again passes it
             ; values laid out the old way
-            (when (restub? e names)
+            (when (restub? l e names)
               (recheck-dependents! l entries (qualified (entry-module e) key) key names)
               0)
             (if later
@@ -1542,21 +1542,126 @@
 ; type holds, then writes the cells of the functions compiled against the new
 ; types. A global that is a constant is defined again from its source.
 
-;;; Whether FORM names NAME anywhere.
-(defn mentions? [(form Code) (name (slice u8))] (-> bool)
-  (cond (primitive/code-sym? form) (= (primitive/code-source form) name)
+;;; The last part of the name TEXT: what is after its last `/` or `.`.
+(defn last-part [(text (slice u8))] (-> (slice u8))
+  (let [(mut at) 0]
+    (for [i 0 (len text)]
+      (when (or (= (get text i) 47) (= (get text i) 46)) (set! at (+ i 1)) 0))
+    (subslice text (load at) (len text))))
+
+;;; The module of the qualified name TEXT: what is before its last dot.
+(defn module-of-name [(text (slice u8))] (-> (slice u8))
+  (let [(mut at) 0]
+    (for [i 0 (len text)]
+      (when (= (get text i) 46) (set! at i) 0))
+    (subslice text 0 (load at))))
+
+;;; The symbol the compiler names the definition Q, a qualified name, by.
+(defn qualified-symbol [(anchor Code) (q (slice u8))] (-> Code)
+  (primitive/syntax->datum (primitive/datum->syntax anchor q)))
+
+;;; How MODULE imports the module PATH: `(ALIAS USE)` of each import of it,
+;;; ALIAS its `:as` name or `()` and USE its `:use`, `*` or a vector, or `()`.
+(defn imports-of [(module Code) (path (slice u8))] (-> Code)
+  (let [header
+          (match (primitive/module-header module)
+            (primitive/Answer [forms] forms)
+            (primitive/NotInProgram [] `())
+            (primitive/NoProgram [] `()))
+        out (primitive/code-list-new)]
+    (for [i 0 (primitive/code-count header)]
+      (let [f (primitive/code-nth header i)]
+        (when (and (primitive/code-list? f)
+                   (>= (primitive/code-count f) 2)
+                   (= (primitive/code-source (primitive/code-nth f 0)) "import")
+                   (primitive/code-string? (primitive/code-nth f 1))
+                   (= (primitive/code-str (primitive/code-nth f 1)) path))
+          (let [(mut alias) `()
+                (mut use) `()]
+            (for [k 2 (- (primitive/code-count f) 1)]
+              (when (primitive/code-keyword? (primitive/code-nth f k))
+                (cond (= (primitive/code-source (primitive/code-nth f k)) ":as")
+                        (do (set! alias (primitive/code-nth f (+ k 1))) 0)
+                      (= (primitive/code-source (primitive/code-nth f k)) ":use")
+                        (do (set! use (primitive/code-nth f (+ k 1))) 0)
+                      :else 0)
+                0))
+            (primitive/code-list-push! out `(~(load alias) ~(load use))))
+          0)))
+    (primitive/code-list-done out)))
+
+;;; Whether the name TEXT, written in MODULE, is the type Q, a qualified name:
+;;; Q itself, Q's plain name in its own module or in one that imports it by
+;;; name, or that name under an alias of Q's module.
+(defn denotes? [(l (ptr Lowering)) (module Code) (text (slice u8)) (q (slice u8))] (-> bool)
+  (let [short (last-part q)
+        own (module-of-name q)
+        (mut slash) -1
+        (mut dot) false]
+    (for [i 0 (len text)]
+      (cond (= (get text i) 47) (do (set! slash i) 0)
+            (= (get text i) 46) (do (set! dot true) 0)
+            :else 0))
+    (cond (not (= (last-part text) short)) false
+          (= text q) true
+          (>= (load slash) 0)
+            (let [imports (imports-of module own)
+                  (mut found) false]
+              (for [i 0 (primitive/code-count imports)]
+                (let [alias (primitive/code-nth (primitive/code-nth imports i) 0)]
+                  (when (and (primitive/code-sym? alias)
+                             (= (primitive/code-source alias) (subslice text 0 (load slash))))
+                    (set! found true)
+                    0)))
+              (load found))
+          (load dot) false
+          (= (primitive/code-source module) own) true
+          ; a type of MODULE's own with that name is what the name means there
+          (entry? (records-get (.types l)
+                               (primitive/code-str (primitive/code-source module) " " short)))
+            false
+          :else
+            (let [imports (imports-of module own)
+                  (mut found) false]
+              (for [i 0 (primitive/code-count imports)]
+                (let [use (primitive/code-nth (primitive/code-nth imports i) 1)]
+                  (cond (and (primitive/code-sym? use) (= (primitive/code-source use) "*"))
+                          (do (set! found true) 0)
+                        (primitive/code-vector? use)
+                          (for [k 0 (primitive/code-count use)]
+                            (when (= (primitive/code-source (primitive/code-nth use k)) short)
+                              (set! found true)
+                              0))
+                        :else 0)))
+              (load found)))))
+
+;;; Which of the types NAMES, qualified names, the name TEXT written in MODULE
+;;; is: its place in NAMES, or -1.
+(defn denoted [(l (ptr Lowering))
+               (module Code)
+               (text (slice u8))
+               (names (ptr (ArrayList (slice u8))))] (-> i64)
+  (let [(mut at) -1]
+    (for [i 0 (len (load names))]
+      (when (and (< (load at) 0) (denotes? l module text (get (load names) i)))
+        (set! at i)
+        0))
+    (load at)))
+
+;;; Whether FORM, written in MODULE, names one of the types NAMES anywhere.
+(defn mentions-types? [(l (ptr Lowering))
+                       (form Code)
+                       (module Code)
+                       (names (ptr (ArrayList (slice u8))))] (-> bool)
+  (cond (primitive/code-sym? form) (>= (denoted l module (primitive/code-source form) names) 0)
         (or (primitive/code-list? form) (primitive/code-vector? form))
           (let [(mut found) false]
             (for [i 0 (primitive/code-count form)]
-              (when (mentions? (primitive/code-nth form i) name) (set! found true) 0))
+              (when (mentions-types? l (primitive/code-nth form i) module names)
+                (set! found true)
+                0))
             (load found))
         :else false))
-
-(defn mentions-any? [(form Code) (names (ptr (ArrayList (slice u8))))] (-> bool)
-  (let [(mut found) false]
-    (for [i 0 (len (load names))]
-      (when (mentions? form (get (load names) i)) (set! found true) 0))
-    (load found)))
 
 (defn named? [(names (ptr (ArrayList (slice u8)))) (name (slice u8))] (-> bool)
   (let [(mut found) false]
@@ -1571,19 +1676,31 @@
                                                "--was-"
                                                (primitive/int->str (primitive/code-session-submission)))))
 
-;;; FORM as if written where ANCHOR is, with each of NAMES as it was.
-(defn was-form [(form Code) (names (ptr (ArrayList (slice u8)))) (anchor Code)]
-  (-> Code)
+;;; The name the values of the type Q, a qualified name, are read under as
+;;; they were before this edit, as any module may write it.
+(defn was-qualified [(anchor Code) (q (slice u8))] (-> Code)
+  (primitive/datum->syntax anchor
+                           (primitive/code-str q
+                                               "--was-"
+                                               (primitive/int->str (primitive/code-session-submission)))))
+
+;;; FORM, written in L's module, as if written where ANCHOR is, with each of
+;;; the types NAMES as it was.
+(defn was-form [(l (ptr Lowering))
+                (form Code)
+                (names (ptr (ArrayList (slice u8))))
+                (anchor Code)] (-> Code)
   (cond (primitive/code-sym? form)
-          (let [text (primitive/code-source form)]
-            (if (named? names text)
-                (was-name anchor text)
+          (let [text (primitive/code-source form)
+                at (denoted l (.module l) text names)]
+            (if (>= at 0)
+                (was-qualified anchor (get (load names) at))
                 (primitive/datum->syntax anchor text)))
         (or (primitive/code-list? form) (primitive/code-vector? form))
           (let [out (primitive/code-list-new)]
             (for [i 0 (primitive/code-count form)]
               (primitive/code-list-push! out
-                                         (was-form (primitive/code-nth form i) names anchor)))
+                                         (was-form l (primitive/code-nth form i) names anchor)))
             (if (primitive/code-vector? form)
                 (primitive/code-nth `([~@(primitive/code-list-done out)]) 0)
                 (primitive/code-list-done out)))
@@ -1593,33 +1710,58 @@
 (defn type-body [(source Code)] (-> Code)
   `(~@(reload/rr-body source 2 (primitive/code-count source))))
 
-;;; The types of L's module this edit lays out anew because NAME changes: NAME
-;;; first, then each struct or sum the program has that names one of them.
+;;; The types this edit lays out anew because NAME of L's module changes, as
+;;; qualified names: NAME first, then each struct or sum of the program, in
+;;; any module, that names one of them. One that holds a changed type through
+;;; a name this does not follow, as an alias, is refused.
 (defn affected-types [(l (ptr Lowering)) (name Code)] (-> (ArrayList (slice u8)))
   (let [(mut out) (ArrayList::new [(slice u8)] (malloc-allocator))
         all (records-list (.types l))]
-    (push! (mut out) (primitive/code-source name))
+    (push! (mut out) (primitive/code-source (qualified (.module l) name)))
     (loop
       (let [(mut grew) false]
         (for [i 0 (primitive/code-count all)]
           (let [record (primitive/code-nth all i)
-                other (primitive/code-source (primitive/code-nth record 1))]
+                other
+                  (primitive/code-source (qualified (primitive/code-nth record 0)
+                                                    (primitive/code-nth record 1)))]
             (when (and (not (named? (mut out) other))
-                       (mentions-any? (type-body (primitive/code-nth record 2)) (mut out)))
-              (if (same-text? (primitive/code-nth record 0) (.module l))
-                  (do (push! (mut out) other) (set! grew true) 0)
-                  (do
-                    (primitive/report name
-                                      (primitive/code-str "live: not implemented: `"
-                                                          other
-                                                          "` of the module `"
-                                                          (primitive/code-source (primitive/code-nth record
-                                                                                                     0))
-                                                          "` holds a `"
-                                                          (primitive/code-source name)
-                                                          "`, and an edit lays out the types of one module"))
-                    0)))))
+                       (mentions-types? l
+                                        (type-body (primitive/code-nth record 2))
+                                        (primitive/code-nth record 0)
+                                        (mut out)))
+              (push! (mut out) other)
+              (set! grew true)
+              0)))
         (unless (load grew) (break))))
+    (for [i 0 (len out)]
+      (let [owners
+              (match (meta/dependents (qualified-symbol name (get out i)))
+                (primitive/Answer [records] records)
+                (primitive/NotInProgram [] `())
+                (primitive/NoProgram [] `()))]
+        (for [k 0 (primitive/code-count owners)]
+          (let [owner (primitive/code-nth (primitive/code-nth owners k) 0)
+                spelled (primitive/code-source owner)
+                type
+                  (match (primitive/definition-kind owner)
+                    (primitive/KindIs [kind]
+                                      (match kind
+                                        (primitive/Struct [] true)
+                                        (primitive/Sum [] true)
+                                        (_ false)))
+                    (primitive/KindNotInProgram [] false)
+                    (primitive/KindNoProgram [] false))]
+            (when (and type
+                       (not (named? (mut out) spelled))
+                       (match (find spelled "--was-") (Some [_] false) (None [] true)))
+              (primitive/report name
+                                (primitive/code-str "live: not implemented: `"
+                                                    spelled
+                                                    "` holds a `"
+                                                    (get out i)
+                                                    "` under a name live does not follow to it"))
+              0)))))
     (load out)))
 
 ;;; The `(HEAD TYPE MEMBER VALUE)` form of L's edit for MEMBER of TYPE, or `()`.
@@ -1637,13 +1779,13 @@
 
 ;;; The value that was HELD, a FIELD-TYPE as it was, as one is now: HELD itself
 ;;; when no changed type is in it.
-(defn carried [(names (ptr (ArrayList (slice u8)))) (field-type Code) (held Code)]
-  (-> Code)
-  (if (not (mentions-any? field-type names))
+(defn carried [(l (ptr Lowering))
+               (names (ptr (ArrayList (slice u8))))
+               (field-type Code)
+               (held Code)] (-> Code)
+  (if (not (mentions-types? l field-type (.module l) names))
       held
-      (let [slot (primitive/gensym)]
-        `(let [(mut ~slot) ~held]
-           (rt/reshaped [~field-type] (primitive/cast (ptr u8) (mut ~slot)))))))
+      `(rt/carried ~held)))
 
 ;;; What FIELD, a struct's field as written, says `:default` is: `(VALUE)`, or
 ;;; `()` for a field with none.
@@ -1726,12 +1868,13 @@
                     0))))))
     (for [i 0 (primitive/code-count before)]
       (primitive/code-list-push! kept
-                                 (was-form (field-layout (primitive/code-nth before i)) names name)))
+                                 (was-form l (field-layout (primitive/code-nth before i)) names name)))
     (primitive/code-list-push! (.out l) `(retire-struct ~name))
     (primitive/code-list-push! (.out l) new)
     (primitive/code-list-push! (.out l)
                                `(~(primitive/datum->syntax name "defstruct") ~mirror
-                                   ~@(was-form `(~@(reload/rr-body old 2 (struct-options-end old)))
+                                   ~@(was-form l
+                                               `(~@(reload/rr-body old 2 (struct-options-end old)))
                                                names
                                                name)
                                    ~@(if (generic-struct? old)
@@ -1788,7 +1931,7 @@
           (when (same-text? (primitive/code-nth new k) v) (set! same true) 0))
         (primitive/code-list-push! variants
                                    (if (> (primitive/code-count v-fields) 0)
-                                       `(~v-was ~(was-form v-fields names name))
+                                       `(~v-was ~(was-form l v-fields names name))
                                        `(~v-was)))
         (let [bound (primitive/code-list-done binders)]
           (cond (entry? given)
@@ -1805,7 +1948,8 @@
                                                    ; variant takes there
                                                    (if generic
                                                        `(rt/carried ~(primitive/code-nth bound k))
-                                                       (carried names
+                                                       (carried l
+                                                                names
                                                                 (primitive/code-nth field 1)
                                                                 (primitive/code-nth bound k))))))
                     (primitive/code-list-push! arms
@@ -1871,7 +2015,14 @@
     (primitive/code-list-push! (.out l) `(retire-def ~name))
     (primitive/code-list-push! (.out l) f)
     (define-root! l name f)
-    (primitive/code-list-push! (.relays l) `(rt/relay-from! ~name (~before)))
+    ; the edit's entry runs in the module the edit was sent to
+    (primitive/code-list-push! (.relays l)
+                               `(rt/relay-from! ~(primitive/datum->syntax name
+                                                                          (primitive/code-source (qualified (.module l)
+                                                                                                            name)))
+                                                (~(primitive/datum->syntax name
+                                                                           (primitive/code-source (qualified (.module l)
+                                                                                                             before))))))
     (recheck-dependents! l entries (qualified (.module l) name) name names)
     0))
 
@@ -1896,18 +2047,19 @@
               (primitive/code-list-push! (.out l) f)
               (define-root! l name f)))))
 
-;;; The globals of L's module that depend on the type NAME, which this edit
-;;; lays out anew, are defined again from their source.
+;;; The globals of the program that depend on the type TARGET, a qualified
+;;; symbol, which this edit lays out anew, are defined again from their
+;;; source, each in its own module.
 (defn reshape-globals! [(l (ptr Lowering))
                         (entries (ptr Table))
                         (name Code)
+                        (target Code)
                         (names (ptr (ArrayList (slice u8))))] (-> i64)
   (let [owners
-          (match (meta/dependents (qualified (.module l) name))
+          (match (meta/dependents target)
             (primitive/Answer [records] records)
             (primitive/NotInProgram [] `())
-            (primitive/NoProgram [] `()))
-        prefix (primitive/code-str (primitive/code-source (.module l)) ".")]
+            (primitive/NoProgram [] `()))]
     (for [i 0 (primitive/code-count owners)]
       (let [owner (primitive/code-nth (primitive/code-nth owners i) 0)
             spelled (primitive/code-source owner)
@@ -1917,25 +2069,17 @@
                 (primitive/KindNotInProgram [] false)
                 (primitive/KindNoProgram [] false))]
         (when global
-          (if (not (starts-with spelled prefix))
-              (do
-                (primitive/report name
-                                  (primitive/code-str "live: not implemented: the global `"
-                                                      spelled
-                                                      "` of another module holds a `"
-                                                      (primitive/code-source name)
-                                                      "`"))
-                0)
-              (let [local
-                      (primitive/datum->syntax name
-                                               (subslice spelled (len prefix) (len spelled)))
-                    known (records-get (.roots l) (key-of (.module l) local))
-                    key (primitive/code-str "global " (key-of (.module l) local))]
-                (when (and (entry? known)
-                           (match (get (load (.handled l)) key)
-                             (Some [_] false)
-                             (None [] true)))
-                  (set! (.handled l) key 1)
+          (let [short (last-part spelled)
+                local (primitive/datum->syntax name short)
+                where (primitive/code-str (module-of-name spelled) " " short)
+                known (records-get (.roots l) where)
+                key (primitive/code-str "global " where)]
+            (when (and (entry? known)
+                       (match (get (load (.handled l)) key)
+                         (Some [_] false)
+                         (None [] true)))
+              (set! (.handled l) key 1)
+              (if (same-text? (primitive/code-nth known 0) (.module l))
                   ; as the edit writes it, when it does
                   (let [written (submitted-global l local)]
                     (redefine-global! l
@@ -1945,7 +2089,15 @@
                                           written
                                           (written-at (primitive/code-nth known 3) name))
                                       names))
-                  0))))))
+                  (let [(mut there) (lowering-there l (primitive/code-nth known 0))]
+                    (redefine-global! (mut there)
+                                      entries
+                                      local
+                                      (written-at (primitive/code-nth known 3) name)
+                                      names)
+                    (there-done! l (mut there) local)))
+              0))
+          0)))
     0))
 
 ;;; The form of L's edit that defines the global NAME, or `()`.
@@ -1962,39 +2114,51 @@
 (defn change-type! [(l (ptr Lowering)) (entries (ptr Table)) (f Code) (known Code)]
   (-> i64)
   (let [name (primitive/code-nth f 1)
-        module (.module l)
         (mut names) (affected-types l name)
         (mut laid) (ArrayList::new [(slice u8)] (malloc-allocator))]
     ; every type is laid out, and its impls declared again, before anything
     ; that uses one is looked at: a method is its impl's, however many of the
-    ; types it reads
+    ; types it reads. Each is laid out in the module it is of.
     (for [i 0 (len names)]
-      (let [text (get names i)
+      (let [q (get names i)
             own (= i 0)
-            this (if own name (primitive/datum->syntax name text))
-            key (primitive/code-str "type " (key-of module this))
+            this (if own name (primitive/datum->syntax name (last-part q)))
+            where (primitive/code-str (module-of-name q) " " (last-part q))
+            record (records-get (.types l) where)
+            module (primitive/code-nth record 0)
+            home (same-text? module (.module l))
+            key (primitive/code-str "type " where)
             ; a type this edit changes itself is laid out where it is written
-            elsewhere
-              (and (not own)
-                   (named? (.changed l) (primitive/code-source (qualified module this))))]
+            elsewhere (and (not own) (named? (.changed l) q))]
         (unless (or elsewhere
                     (match (get (load (.handled l)) key)
                       (Some [_] true)
                       (None [] false)))
           (set! (.handled l) key 1)
-          (let [old (primitive/code-nth (records-get (.types l) (key-of module this)) 2)
+          (let [old (primitive/code-nth record 2)
                 new (if own f (written-at old name))]
-            (if (sum-form? old)
-                (reshape-sum! l this old new (mut names))
-                (reshape-struct! l this old new (mut names)))
-            (records-put! (.types l) (key-of module this) `(~module ~this ~new))
-            (declare-again! l entries this)
-            (push! (mut laid) text)
+            (if home
+                (do
+                  (if (sum-form? old)
+                      (reshape-sum! l this old new (mut names))
+                      (reshape-struct! l this old new (mut names)))
+                  (records-put! (.types l) where `(~module ~this ~new))
+                  (declare-again! l entries this))
+                (let [(mut there) (lowering-there l module)]
+                  (if (sum-form? old)
+                      (reshape-sum! (mut there) this old new (mut names))
+                      (reshape-struct! (mut there) this old new (mut names)))
+                  (records-put! (.types l) where `(~module ~this ~new))
+                  (declare-again! (mut there) entries this)
+                  (there-done! l (mut there) this)))
+            (push! (mut laid) q)
             0))))
     (for [i 0 (len laid)]
-      (let [this (primitive/datum->syntax name (get laid i))]
-        (recheck-dependents! l entries (qualified module this) this (mut names))
-        (reshape-globals! l entries this (mut names))))
+      (let [q (get laid i)
+            this (primitive/datum->syntax name (last-part q))
+            target (qualified-symbol name q)]
+        (recheck-dependents! l entries target this (mut names))
+        (reshape-globals! l entries name target (mut names))))
     (rebuild-instances! l name (mut names))
     (primitive/code-list-push! (.report l) `(changed ~name))
     0))
@@ -2019,28 +2183,21 @@
         :else false))
 
 ;;; ARGUMENT, a type argument as the compiler writes it, as it was before this
-;;; edit and written where ANCHOR is: each changed type, one of QUALIFIED, under
-;;; the name its values are read by as they were (NAMES, in the same order).
+;;; edit and written where ANCHOR is: each changed type, one of the qualified
+;;; names NAMES, under the name its values are read by as they were.
 (defn was-argument [(argument Code)
-                    (qualified (ptr (ArrayList (slice u8))))
                     (names (ptr (ArrayList (slice u8))))
                     (anchor Code)] (-> Code)
   (cond (primitive/code-sym? argument)
-          (let [text (primitive/code-source argument)
-                (mut out) (primitive/datum->syntax anchor text)]
-            (for [i 0 (len (load qualified))]
-              (when (= (get (load qualified) i) text)
-                (set! out (was-name anchor (get (load names) i)))
-                0))
-            (load out))
+          (let [text (primitive/code-source argument)]
+            (if (named? names text)
+                (was-qualified anchor text)
+                (primitive/datum->syntax anchor text)))
         (or (primitive/code-list? argument) (primitive/code-vector? argument))
           (let [out (primitive/code-list-new)]
             (for [i 0 (primitive/code-count argument)]
               (primitive/code-list-push! out
-                                         (was-argument (primitive/code-nth argument i)
-                                                       qualified
-                                                       names
-                                                       anchor)))
+                                         (was-argument (primitive/code-nth argument i) names anchor)))
             (if (primitive/code-vector? argument)
                 (primitive/code-nth `([~@(primitive/code-list-done out)]) 0)
                 (primitive/code-list-done out)))
@@ -2123,13 +2280,6 @@
 (defn ends-with [(text (slice u8)) (tail (slice u8))] (-> bool)
   (and (>= (len text) (len tail))
        (= (subslice text (- (len text) (len tail)) (len text)) tail)))
-
-;;; The module of the qualified name TEXT: what is before its last dot.
-(defn module-of-name [(text (slice u8))] (-> (slice u8))
-  (let [(mut at) 0]
-    (for [i 0 (len text)]
-      (when (= (get text i) 46) (set! at i) 0))
-    (subslice text 0 (load at))))
 
 ;;; Whether a module that GENERIC, a qualified name, could have its impl of
 ;;; `live.rt/Reshape` in says how every instance of it is built again: an impl
@@ -2222,16 +2372,12 @@
             text (primitive/code-source name)
             head (primitive/datum->syntax name (primitive/code-source (qualified (.module l) name)))
             out (primitive/code-list-new)
-            (mut qualified) (ArrayList::new [(slice u8)] (malloc-allocator))
             (mut said) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))
             impls
               (match (primitive/module-impls (.module l))
                 (primitive/Answer [forms] forms)
                 (primitive/NotInProgram [] `())
                 (primitive/NoProgram [] `()))]
-        (for [i 0 (len (load names))]
-          (push! (mut qualified)
-                 (primitive/code-str (primitive/code-source (.module l)) "." (get (load names) i))))
         (for [i 1 (primitive/code-count made)]
           (let [item (primitive/code-nth made i)]
             (when (and (primitive/code-list? item)
@@ -2245,14 +2391,11 @@
                     key (primitive/code-source arguments)]
                 (when (match (get said key) (Some [_] false) (None [] true))
                   (set! (mut said) key 1)
-                  (let [now `(~head ~@(was-argument arguments (no-types) (no-types) name))]
+                  (let [now `(~head ~@(was-argument arguments (no-types) name))]
                     (retire-instance-reshape! l impls now)
                     (primitive/code-list-push! out
                                                `(~now
-                                                   (~mirror ~@(was-argument arguments
-                                                                            (mut qualified)
-                                                                            names
-                                                                            name)))))
+                                                   (~mirror ~@(was-argument arguments names name)))))
                   0))
               0)))
         (primitive/code-list-done out))))
@@ -2332,7 +2475,8 @@
     (primitive/code-list-done out)))
 
 ;;; Each instance of a generic struct or sum the program has made that holds
-;;; one of the changed types NAMES by value is laid out anew with it, so its
+;;; one of the changed types NAMES, qualified names, by value is laid out anew
+;;; with it, so its
 ;;; values are built again too: `live` writes the impl of `live.rt/Reshape` for
 ;;; the instance, from the generic's definition, reading a value as it was as
 ;;; the same generic of the types as they were. A list and a cell say how
@@ -2345,16 +2489,13 @@
 (defn rebuild-instances! [(l (ptr Lowering)) (anchor Code) (names (ptr (ArrayList (slice u8))))]
   (-> i64)
   (let [made (primitive/code-session-monomorphs)
-        (mut qualified) (ArrayList::new [(slice u8)] (malloc-allocator))
+        qualified names
         (mut said) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))
         impls
           (match (primitive/module-impls (.module l))
             (primitive/Answer [forms] forms)
             (primitive/NotInProgram [] `())
             (primitive/NoProgram [] `()))]
-    (for [i 0 (len (load names))]
-      (push! (mut qualified)
-             (primitive/code-str (primitive/code-source (.module l)) "." (get (load names) i))))
     (for [i 1 (primitive/code-count made)]
       (let [item (primitive/code-nth made i)]
         (when (and (primitive/code-list? item)
@@ -2372,15 +2513,15 @@
                                       (primitive/code-source arguments))
                 (mut held) false]
             (for [k 0 (primitive/code-count arguments)]
-              (when (holds-by-value? (primitive/code-nth arguments k) (mut qualified))
+              (when (holds-by-value? (primitive/code-nth arguments k) qualified)
                 (set! held true)
                 0))
             (when (and (load held) (match (get said key) (Some [_] false) (None [] true)))
               (set! (mut said) key 1)
               (let [candidates
                       (generics-named short (= (primitive/code-int (primitive/code-nth item 1)) 3))
-                    now-arguments (was-argument arguments (no-types) (no-types) anchor)
-                    was-arguments (was-argument arguments (mut qualified) names anchor)]
+                    now-arguments (was-argument arguments (no-types) anchor)
+                    was-arguments (was-argument arguments names anchor)]
                 (for [c 0 (primitive/code-count candidates)]
                   (let [generic (primitive/code-source (primitive/code-nth candidates c))
                         head (primitive/datum->syntax anchor generic)
@@ -2397,11 +2538,11 @@
                             how (holds-parameters source)]
                         (cond (or (= generic "coil.var.Var")
                                   ; one this edit lays out anew says so itself
-                                  (or (named? (mut qualified) generic)
+                                  (or (named? qualified generic)
                                       (reshapes-itself? generic (.module l) anchor)))
                                 0
                               (= generic "coil.hashmap.HashMap")
-                                (if (holds-by-value? (primitive/code-nth arguments 0) (mut qualified))
+                                (if (holds-by-value? (primitive/code-nth arguments 0) qualified)
                                     (do
                                       (primitive/code-list-push! (.report l)
                                                                  `(not-rebuilt ~(primitive/code-nth item

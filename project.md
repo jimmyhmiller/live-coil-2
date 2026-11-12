@@ -63,8 +63,8 @@ convention of its own (`:cc`) are compiled as written.
 Send the definition again as it is to be. The type is laid out as it is
 written, at whatever size that is, and every value of it the program holds is
 built again: in a global, in a list, inside another struct, inside an
-`Option` or any other generic. Every type of the module that names the changed
-one is laid out again with it. A generic struct or sum is edited the same way,
+`Option` or any other generic. Every type of the program that names the
+changed one is laid out again with it, in whatever module it is. A generic struct or sum is edited the same way,
 and each of its instances is built again.
 
 - A field the struct keeps (same name, same type) keeps its value.
@@ -109,8 +109,11 @@ What an edit cannot reach, it does not build again:
   `(live/steady BODY…)` marks what must see one version of the program, a
   frame or a request: no edit lands while BODY runs.
 
-Types of other modules that hold a changed type, and globals of other modules
-that depend on one, are refused as `not-implemented`.
+A type or a global of another module that holds a changed type is laid out
+or defined again with it, in its own module, however that module names the
+type (`shapes/Point`, a `:use`d `Point`, `shapes.Point`). One that reaches the
+type through a name live does not follow, as an alias, is refused as
+`not-implemented`.
 
 A migration that calls a paused function waits there, as any thread does; the
 edit that redefines the function has to come over another connection.
