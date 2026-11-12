@@ -212,3 +212,45 @@
 (module app)
 (defsum Shape (Dot) (Square [(side f64)]))
 ;;@ expect (side-of (Square :side 5)) = 5
+
+;;@ scenario type.migrate: a struct says how much spare room its objects have; an edit that adds a field gives the objects the program holds their values with code of its own, which runs as the edit lands; the edit that changes a field's type reads the field as it was, so the new field's value is computed from the old one's, and again when it changes a second time
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(defstruct Dot :live/room 4 [(x i64) (on bool)])
+(import "coil.var" :use [var-static])
+(def kept (var-static Dot (Dot :x 7 :on true)))
+(defn spot [] (-> (ptr Dot)) (.cell kept))
+(defn shade [(d (ptr Dot))] (-> i64) (if (.on d) (.x d) 0))
+(defn steadily [] (-> i64) (live/steady (live/steady (shade (spot)))))
+;;@ expect (shade (spot)) = 7
+;;@ expect (steadily) = 7
+;;@ edit
+(module app)
+(defstruct Dot :live/room 4 [(x i64) (on bool) (hue i64)])
+(defn shade [(d (ptr Dot))] (-> i64) (if (.on d) (+ (.x d) (.hue d)) 0))
+(live/migrate (set! (.hue (spot)) 20))
+;;@ reports (changed Dot)
+;;@ reports (migrated)
+;;@ expect (shade (spot)) = 27
+;;@ expect (steadily) = 27
+;;@ edit
+(module app)
+(defsum Seen (Hidden) (Shown))
+(defstruct Dot :live/room 4 [(x i64) (on Seen) (hue i64)])
+(live/migrate (set! (.on (spot)) (if (live/old Dot on (spot)) (Shown) (Hidden))))
+;;@ reports (changed Dot)
+;;@ reports (migrated)
+;;@ reports (paused shade
+;;@ edit
+(module app)
+(defn shade [(d (ptr Dot))] (-> i64) (match (.on d) (Hidden [] 0) (Shown [] (+ (.x d) (.hue d)))))
+;;@ reports (redefined shade)
+;;@ expect (shade (spot)) = 27
+;;@ edit
+(module app)
+(defstruct Dot :live/room 4 [(x i64) (on u8) (hue i64)])
+(defn shade [(d (ptr Dot))] (-> i64) (* (cast i64 (.on d)) (+ (.x d) (.hue d))))
+(live/migrate (set! (.on (spot)) (match (live/old Dot on (spot)) (Hidden [] 0) (Shown [] 2))))
+;;@ reports (changed Dot)
+;;@ expect (shade (spot)) = 54

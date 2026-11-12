@@ -14,8 +14,9 @@
 (import "coil.str" :use *)
 (import "coil.fmt" :use *)
 (import "coil.jit" :as jit)
+(import "coil.cc" :as cc)
 
-(export submit!)
+(export submit! compile! lander land!)
 
 ;;; What follows MARK on its line in TEXT, or "" when TEXT does not have MARK.
 (defn after [(text (slice u8)) (mark (slice u8))] (-> (slice u8))
@@ -51,12 +52,36 @@
     (push-str! (mut out) "))")
     (finish! (mut out))))
 
-;;; Submit SOURCE, an edit, to SESSION. Answers what
+;;; Submit SOURCE, an edit, to SESSION, and land it: `compile!`, then `land!`.
+(defn submit! [(session (ptr jit/JitSession)) (a (dyn Allocator)) (source (slice u8))]
+  (-> i64)
+  (let [status (compile! session a source)]
+    (land! (lander session) status)
+    status))
+
+;;; Where the program SESSION compiles has the function that lands an edit, or
+;;; null when it has no live module yet. Asked of the session, so while the
+;;; caller has it.
+(defn lander [(session (ptr jit/JitSession))] (-> (ptr i8))
+  (jit/jit-symbol-address session "live.rt.land-of-program!"))
+
+;;; The edit `compile!` answered STATUS for has been through the session: run
+;;; its migrations (`live/migrate`) when it was accepted. LANDER is `lander`'s
+;;; answer. This runs outside the session, which a caller that serves several
+;;; clients may hand to the next one first: a migration can wait on a paused
+;;; function.
+(defn land! [(lander (ptr i8)) (status i64)] (-> i64)
+  (if (= (primitive/cast i64 lander) 0)
+      0
+      (primitive/call-ptr (primitive/cast (fnptr (cc/C) [i64] i64) lander)
+                          (if (= status 0) 1 0))))
+
+;;; Compile SOURCE, an edit, in SESSION, and write its cells. Answers what
 ;;; `jit/jit-compile-with-entry!` answers for the edit, and leaves the session's
 ;;; diagnostic and condition as the last submission it made left them: the
 ;;; edit's own, or the probe's when the probe does not compile (an added
-;;; field's type the program does not have, most often).
-(defn submit! [(session (ptr jit/JitSession)) (a (dyn Allocator)) (source (slice u8))]
+;;; field's type the program does not have, most often). `land!` follows.
+(defn compile! [(session (ptr jit/JitSession)) (a (dyn Allocator)) (source (slice u8))]
   (-> i64)
   (let [status (jit/jit-compile-with-entry! session source "(live/commit)")]
     (if (or (= status 0) (!= (jit/jit-condition-kind session) 2))

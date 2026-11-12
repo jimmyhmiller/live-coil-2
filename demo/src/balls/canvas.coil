@@ -1,0 +1,155 @@
+;;; The window the scene draws in, and the three shapes it can draw.
+;;;
+;;; The scene runs on a thread of its own and draws a frame as a list of
+;;; shapes; `frame` hands the finished list to the window, which paints the
+;;; last one it was handed. A scene that stops mid-frame, on a function an edit
+;;; broke, therefore leaves its last whole frame on screen.
+(module balls.canvas)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use *)
+(import "coil.sync" :as sync)
+(import "coil.time" :as time)
+(import "veneer.objc" :use *)
+(import "veneer.ui" :use *)
+
+(export open! clear circle ring bar frame width height)
+
+(defn width [] (-> i64)
+  640)
+
+(defn height [] (-> i64)
+  400)
+
+;;; One shape: KIND is 0 for a disc, 1 for a ring and 2 for a bar.
+(defstruct Shape [(kind i64) (x i64) (y i64) (a i64) (b i64) (hue i64)])
+
+(defstruct Canvas
+  [(lock sync/Mutex)
+   ; the frame being drawn, and the last whole one
+   (drawing (ArrayList Shape))
+   (shown (ArrayList Shape))
+   (view (ptr i8))])
+
+(defn the-canvas [] (-> (ptr Canvas))
+  (primitive/alloc-static Canvas))
+
+;;; Begin a frame.
+(defn clear [] (-> i64)
+  (clear! (field (the-canvas) drawing))
+  0)
+
+(defn shape! [(kind i64) (x i64) (y i64) (a i64) (b i64) (hue i64)] (-> i64)
+  (push! (field (the-canvas) drawing)
+         (Shape :kind kind :x x :y y :a a :b b :hue hue))
+  0)
+
+;;; A filled disc of radius R at X, Y.
+(defn circle [(x i64) (y i64) (r i64) (hue i64)] (-> i64)
+  (shape! 0 x y r 0 hue))
+
+;;; A stroked ring of radius R at X, Y.
+(defn ring [(x i64) (y i64) (r i64) (hue i64)] (-> i64)
+  (shape! 1 x y r 0 hue))
+
+;;; A filled bar W wide and H tall, centred at X, Y.
+(defn bar [(x i64) (y i64) (w i64) (h i64) (hue i64)] (-> i64)
+  (shape! 2 x y w h hue))
+
+;;; The frame is whole: show it, and wait for the next one's time.
+(defn frame [] (-> i64)
+  (let [c (the-canvas)]
+    (match (lock! (field c lock))
+      (Ok [_] 0)
+      (Err [_] (panic "balls: the canvas lock could not be taken")))
+    (clear! (field c shown))
+    (for [i 0 (len (.drawing c))]
+      (push! (field c shown) (get (.drawing c) i)))
+    (match (unlock! (field c lock))
+      (Ok [_] 0)
+      (Err [_] (panic "balls: the canvas lock could not be released")))
+    (match (time/Duration::millis 16)
+      (Ok [d] (do (time/sleep d) 0))
+      (Err [_] 0))))
+
+;;; One channel of the colour `hsl(HUE 72% 62%)`: N is 0 for red, 8 for green
+;;; and 4 for blue.
+(defn channel [(hue f64) (n f64)] (-> f64)
+  (let [k0 (+ n (/ hue 30.0))
+        k (- k0 (* 12.0 (primitive/cast f64 (primitive/cast i64 (/ k0 12.0)))))
+        a (* 0.72 0.38)
+        low (if (< (- k 3.0) (- 9.0 k)) (- k 3.0) (- 9.0 k))
+        m (if (< low 1.0) low 1.0)]
+    (- 0.62 (* a (if (> m -1.0) m -1.0)))))
+
+(defn paint [(view (ptr i8)) (x f64) (y f64) (w f64) (h f64)] (-> i64)
+  (let [c (the-canvas)]
+    (set-fill-rgba! 0.031 0.043 0.059 1.0)
+    (fill-rect! x y w h)
+    (match (lock! (field c lock))
+      (Ok [_] 0)
+      (Err [_] (panic "balls: the canvas lock could not be taken")))
+    (for [i 0 (len (.shown c))]
+      (let [s (get (.shown c) i)
+            turn (- (.hue s) (* 360 (/ (.hue s) 360)))
+            hue (primitive/cast f64 (if (< turn 0) (+ turn 360) turn))
+            r (channel hue 0.0)
+            g (channel hue 8.0)
+            b (channel hue 4.0)
+            sx (primitive/cast f64 (.x s))
+            sy (primitive/cast f64 (.y s))
+            sa (primitive/cast f64 (if (< (.a s) 1) 1 (.a s)))
+            sb (primitive/cast f64 (.b s))]
+        (cond (= (.kind s) 0)
+                (do
+                  (set-fill-rgba! r g b 0.85)
+                  (fill-oval! (- sx sa) (- sy sa) (* 2.0 sa) (* 2.0 sa)))
+              (= (.kind s) 1)
+                (do
+                  (set-stroke-rgba! r g b 0.85)
+                  (set-line-width! 3.0)
+                  (stroke-oval! (- sx sa) (- sy sa) (* 2.0 sa) (* 2.0 sa)))
+              :else
+                (do
+                  (set-fill-rgba! r g b 0.85)
+                  (fill-rect! (- sx (/ sa 2.0)) (- sy (/ sb 2.0)) sa sb)))))
+    (match (unlock! (field c lock))
+      (Ok [_] 0)
+      (Err [_] (panic "balls: the canvas lock could not be released")))
+    0))
+
+(defn repaint [(timer (ptr i8))] (-> i64)
+  (redraw! (.view (the-canvas))))
+
+;;; Open the window. Called once, on the main thread, before the scene starts.
+(defn open! [] (-> i64)
+  (let [c (the-canvas)
+        a (malloc-allocator)
+        view (mk-canvas (primitive/cast f64 (width)) (primitive/cast f64 (height)))
+        window
+          (mk-window "Bouncing balls (live)"
+                     (primitive/cast f64 (width))
+                     (primitive/cast f64 (height)))]
+    (match (sync/Mutex::init (field c lock))
+      (Ok [_] 0)
+      (Err [_] (panic "balls: the canvas lock could not be made")))
+    (set! (.drawing c) (ArrayList::new [Shape] a))
+    (set! (.shown c) (ArrayList::new [Shape] a))
+    (set! (.view c) view)
+    (wire-draw! view (primitive/cast (ptr i8) (primitive/fnptr-of paint)))
+    (set-content! window view)
+    ; at the left of the screen: the editor opens beside it
+    (let [screen
+            (msg Rect
+                 (msg (ptr i8) (class c"NSScreen") (sel c"mainScreen") [])
+                 (sel c"visibleFrame")
+                 [])]
+      (msg (ptr i8)
+           window
+           (sel c"setFrameTopLeftPoint:")
+           [f64 f64]
+           (+ (.x screen) 40.0)
+           (- (+ (.y screen) (.h screen)) 40.0)))
+    (show! window)
+    (every 0.016 repaint)
+    0))

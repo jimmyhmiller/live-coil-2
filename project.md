@@ -104,6 +104,48 @@ a default arm is recompiled.
 - Changing or removing a variant the sum has is `not-implemented`, and so is
   any edit to a generic sum.
 
+### Giving existing objects their values
+
+A struct says how much spare room its objects have with `:live/room N` (8-byte
+words) where it is defined; without it a struct has room for two words, or half
+as many as it has fields. The objects a program has built cannot grow, so an
+edit that needs more is rejected.
+
+`(live/migrate BODY…)` is a top-level form of an edit. BODY runs once as the
+edit lands, after its definitions are in place. It is where an edit that adds a
+field gives the objects the program holds their values: Coil's structs are
+values, copied and stored inline, so only the program knows where its objects
+are.
+
+    (defstruct Particle :live/room 4 [(x i64) (y i64) (hue i64)])
+    (live/migrate
+      (for [i 0 (len (load (world)))]
+        (set! (.hue (elem (world) i)) 20)))
+
+`(live/old TYPE FIELD AT)` reads FIELD of the object AT as it was before this
+edit removed it or gave it another type. Use it in the migration of that edit:
+an object keeps the old bytes only until code compiled after the edit builds
+it anew.
+
+`(live/steady BODY…)` marks what must see one version of the program, a frame
+or a request: no edit lands while BODY runs. An edit sent meanwhile lands when
+BODY ends, or where its thread stopped on a paused function. A program without
+it gets edits between any two of its instructions.
+
+- A migration that calls a paused function waits there, as any thread does.
+  The edit that redefines the function has to come over another connection.
+- Program state belongs in a `def`. A function that owns static storage
+  (`alloc-static`) gets new storage when it is recompiled.
+- A struct passed to C by value in a function pointer type written inside a
+  macro is not seen as a C struct: give it `:layout (layout/C)`.
+
+### The demo
+
+`demo/run.sh` builds and starts the bouncing balls (`demo/src/balls`, a native
+window) and its editor (`demo/editor`): the scene's source, seven steps to
+apply in order (`demo/steps`), and any number in the source drags. Both windows
+are Coil on Veneer (`../veneer`).
+
 An edit that changes a struct or a sum is three submissions, which `live.edit/submit!`
 makes (the nREPL server uses it): the edit, refused with what `live` has to
 know; a probe that answers with the sizes and offsets the program has; and the

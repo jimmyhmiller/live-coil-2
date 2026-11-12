@@ -1,0 +1,175 @@
+;;; Reading Coil source as text: its top-level forms, what each defines, and
+;;; the numbers in it.
+(module editor.text)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc)
+(import "coil.slice" :use *)
+(import "coil.str" :use *)
+(import "coil.arraylist" :use *)
+(import "coil.control" :use *)
+
+(export Span forms-of form-at head-of name-of number-at parse-number comment-before)
+
+;;; The bytes FROM up to TO of a text.
+(defstruct Span [(from i64) (to i64)])
+
+(defn byte [(text (slice u8)) (at i64)] (-> i64)
+  (primitive/cast i64 (get text at)))
+
+(defn space? [(c i64)] (-> bool)
+  (or (= c 32) (= c 9) (= c 10) (= c 13)))
+
+;;; Whether C ends a word: space, a bracket or a quote.
+(defn delimiter? [(c i64)] (-> bool)
+  (or (space? c) (= c 40) (= c 41) (= c 91) (= c 93) (= c 34)))
+
+;;; Where the line comment at AT ends: its newline, or the text's end.
+(defn comment-end [(text (slice u8)) (at i64)] (-> i64)
+  (let [(mut i) at]
+    (loop (if (or (>= i (len text)) (= (byte text i) 10)) (break) (set! i (+ i 1))))
+    i))
+
+;;; Where the string that opens at AT ends: after its closing quote.
+(defn string-end [(text (slice u8)) (at i64)] (-> i64)
+  (let [(mut i) (+ at 1)]
+    (loop (cond (>= i (len text)) (break)
+                (= (byte text i) 92) (set! i (+ i 2))
+                (= (byte text i) 34) (do (set! i (+ i 1)) (break))
+                :else (set! i (+ i 1))))
+    (if (> i (len text)) (len text) i)))
+
+;;; Where the list that opens at AT ends: after its closing bracket, or the
+;;; text's end when it is not closed.
+(defn list-end [(text (slice u8)) (at i64)] (-> i64)
+  (let [(mut i) at
+        (mut depth) 0]
+    (loop
+      (when (>= i (len text)) (break))
+      (let [c (byte text i)]
+        (cond (= c 59) (set! i (comment-end text i))
+              (= c 34) (set! i (string-end text i))
+              (or (= c 40) (= c 91))
+                (do (set! depth (+ depth 1)) (set! i (+ i 1)))
+              (or (= c 41) (= c 93))
+                (do
+                  (set! depth (- depth 1))
+                  (set! i (+ i 1))
+                  (when (<= depth 0) (break)))
+              :else (set! i (+ i 1)))))
+    i))
+
+;;; The top-level forms of TEXT, in order. Comments between them are not part
+;;; of any.
+(defn forms-of [(a (dyn alloc/Allocator)) (text (slice u8))] (-> (ArrayList Span))
+  (let [(mut out) (ArrayList::new [Span] a)
+        (mut i) 0]
+    (loop
+      (when (>= i (len text)) (break))
+      (let [c (byte text i)]
+        (cond (space? c) (set! i (+ i 1))
+              (= c 59) (set! i (comment-end text i))
+              (= c 40)
+                (let [end (list-end text i)]
+                  (push! (mut out) (Span :from i :to end))
+                  (set! i end))
+              (= c 34) (set! i (string-end text i))
+              :else (set! i (+ i 1)))))
+    out))
+
+;;; Which of FORMS holds the byte AT, or -1.
+(defn form-at [(forms (ptr (ArrayList Span))) (at i64)] (-> i64)
+  (let [(mut found) -1]
+    (for [i 0 (len (load forms))]
+      (let [s (get (load forms) i)]
+        (when (and (>= at (.from s)) (< at (.to s))) (set! found i))))
+    found))
+
+;;; The word that starts at or after AT in TEXT, spaces skipped; "" at a
+;;; bracket or the end.
+(defn word-from [(text (slice u8)) (at i64)] (-> Span)
+  (let [(mut i) at]
+    (loop (if (and (< i (len text)) (space? (byte text i))) (set! i (+ i 1)) (break)))
+    (let [start i]
+      (loop (if (and (< i (len text)) (not (delimiter? (byte text i))))
+                (set! i (+ i 1))
+                (break)))
+      (Span :from start :to i))))
+
+;;; The head of FORM, the text of one form: `defn` of `(defn f …)`.
+(defn head-of [(form (slice u8))] (-> (slice u8))
+  (if (or (= (len form) 0) (!= (byte form 0) 40))
+      ""
+      (let [w (word-from form 1)]
+        (subslice form (.from w) (.to w)))))
+
+;;; What FORM defines: the word after its head, or "" when the head is not a
+;;; defining one.
+(defn name-of [(form (slice u8))] (-> (slice u8))
+  (let [head (head-of form)]
+    (if (or (not (starts-with head "def")) (= (len form) 0))
+        ""
+        (let [h (word-from form 1)
+              w (word-from form (.to h))]
+          (subslice form (.from w) (.to w))))))
+
+;;; Whether the byte AT of TEXT is in a line comment.
+(defn commented? [(text (slice u8)) (at i64)] (-> bool)
+  (let [(mut i) at
+        (mut found) false]
+    (loop
+      (when (or (<= i 0) (= (byte text (- i 1)) 10)) (break))
+      (set! i (- i 1)))
+    ; I is the start of the line
+    (loop
+      (when (>= i at) (break))
+      (cond (= (byte text i) 59) (do (set! found true) (break))
+            (= (byte text i) 34) (set! i (string-end text i))
+            :else (set! i (+ i 1))))
+    found))
+
+;;; The whole number the byte AT of TEXT is part of: a word of digits, with a
+;;; minus sign before them or not. A span of no length when AT is not in one,
+;;; or is in a comment.
+(defn number-at [(text (slice u8)) (at i64)] (-> Span)
+  (let [none (Span :from 0 :to 0)]
+    (if (or (< at 0) (>= at (len text)) (delimiter? (byte text at)) (commented? text at))
+        none
+        (let [(mut from) at
+              (mut to) at]
+          (loop (if (and (> from 0) (not (delimiter? (byte text (- from 1)))))
+                    (set! from (- from 1))
+                    (break)))
+          (loop (if (and (< to (len text)) (not (delimiter? (byte text to))))
+                    (set! to (+ to 1))
+                    (break)))
+          (let [digits (if (= (byte text from) 45) (+ from 1) from)
+                (mut all) (< digits to)]
+            (for [i digits to]
+              (when (or (< (byte text i) 48) (> (byte text i) 57)) (set! all false)))
+            (if all (Span :from from :to to) none))))))
+
+;;; The number TEXT, a word `number-at` found, spells.
+(defn parse-number [(text (slice u8))] (-> i64)
+  (let [negative (and (> (len text) 0) (= (byte text 0) 45))
+        (mut n) 0]
+    (for [i (if negative 1 0) (len text)]
+      (set! n (+ (* n 10) (- (byte text i) 48))))
+    (if negative (- 0 n) n)))
+
+;;; The comment lines that open TEXT, without their `;` and the space after:
+;;; what a step file says about itself.
+(defn comment-before [(a (dyn alloc/Allocator)) (text (slice u8))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)
+        (mut i) 0]
+    (loop
+      (when (>= i (len text)) (break))
+      (cond (space? (byte text i)) (set! i (+ i 1))
+            (= (byte text i) 59)
+              (let [end (comment-end text i)
+                    (mut from) (+ i 1)]
+                (when (and (< from end) (= (byte text from) 32)) (set! from (+ from 1)))
+                (push-str! (mut out) (subslice text from end))
+                (push-str! (mut out) "\n")
+                (set! i end))
+            :else (break)))
+    (finish! (mut out))))

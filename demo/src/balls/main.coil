@@ -1,0 +1,39 @@
+;;; The bouncing balls: a native window whose scene (`balls.scene`) is edited
+;;; while it runs, over nREPL.
+(module balls.main)
+(import "live")
+(import "live.nrepl")
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use *)
+(import "coil.cc" :as cc)
+(import "coil.io" :use *)
+(import "coil.thread" :as thread)
+(import "veneer.ui" :use *)
+(import "balls.canvas" :as canvas)
+(import "balls.scene" :as scene)
+
+;;; The scene's thread: the world is made once, and then it runs.
+(defn animate :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (scene/seed)
+  (scene/run)
+  argument)
+
+(defn build [] (-> i64)
+  (let [(mut worker) (primitive/zeroed thread/Thread)]
+    (canvas/open!)
+    (store! (scene/world) (ArrayList::new [scene/Particle] (malloc-allocator)))
+    (when (!= (thread/Thread::spawn (mut worker)
+                                    (primitive/fnptr-of animate)
+                                    (primitive/cast (ptr i8) 0))
+              (: 0 i32))
+      (panic "balls: the scene's thread could not be started"))
+    0))
+
+(defn main [] (-> i64)
+  (let [port (live/start-nrepl! "127.0.0.1" 0)]
+    (if (< port 0)
+        1
+        (do
+          (println "{}" port)
+          (app build)))))

@@ -1,0 +1,9 @@
+; STEP 4: repair the code without reverting the type change.
+;
+; `tint` matches the sum. The frame that stopped at its call of `tint` goes on
+; from there: nothing is restarted, and the particles are where they were.
+
+(defn tint [(p Particle)] (-> i64)
+  (match (.visible p)
+    (Hidden [] 0)
+    (Visible [] (+ (.hue p) (/ (.x p) 3)))))

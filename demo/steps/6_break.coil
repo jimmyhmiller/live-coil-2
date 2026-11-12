@@ -1,0 +1,13 @@
+; STEP 6: add a variant; the match that does not cover it is paused.
+;
+; `Kind` gains `Bar`, so `draw`'s two-arm match no longer covers the sum. It
+; does not fall through and it does not fail later: `draw` is checked again as
+; the edit lands, and paused. The animation freezes at the next call of `draw`,
+; and stays that way until a repair arrives.
+
+(defsum Kind (Dot) (Ring) (Bar))
+
+(defn kind-of [(p Particle)] (-> Kind)
+  (cond (> (.x p) 430) (Bar)
+        (> (.x p) 320) (Ring)
+        :else (Dot)))

@@ -1,0 +1,8 @@
+; STEP 1: redefine a function while it runs.
+;
+; `radius` is called once per particle per frame. The new version takes effect
+; at the next frame: the particles resize mid-flight. `run` is never restarted
+; and the window is never reopened.
+
+(defn radius [(p Particle)] (-> i64)
+  (+ 8 (/ (.y p) 24)))

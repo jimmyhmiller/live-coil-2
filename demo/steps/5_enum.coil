@@ -1,0 +1,15 @@
+; STEP 5: introduce a sum and dispatch on it.
+;
+; Particles on the right half become rings: the two arms call different
+; drawing functions, so the sum shows up as a difference in shape. `radius` is
+; untouched and still sizes both arms.
+
+(defsum Kind (Dot) (Ring))
+
+(defn kind-of [(p Particle)] (-> Kind)
+  (if (> (.x p) 320) (Ring) (Dot)))
+
+(defn draw [(p Particle)] (-> i64)
+  (match (kind-of p)
+    (Dot [] (circle (.x p) (.y p) (radius p) (tint p)))
+    (Ring [] (ring (.x p) (.y p) (+ (radius p) 6) (tint p)))))

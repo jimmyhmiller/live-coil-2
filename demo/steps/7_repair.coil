@@ -1,0 +1,11 @@
+; STEP 7: repair the frozen program; it resumes where it stopped.
+;
+; Adding the missing arm makes `draw` valid again. The frozen `run` is not
+; restarted: it makes the call it was waiting to make. The far right of the
+; window is now drawn by a third function, so the repair shows as bars.
+
+(defn draw [(p Particle)] (-> i64)
+  (match (kind-of p)
+    (Dot [] (circle (.x p) (.y p) (radius p) (tint p)))
+    (Ring [] (ring (.x p) (.y p) (+ (radius p) 6) (tint p)))
+    (Bar [] (bar (.x p) (.y p) (* (radius p) 3) (radius p) (tint p)))))

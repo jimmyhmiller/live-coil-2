@@ -3,6 +3,9 @@
 (module live.rt)
 (import "coil.primitive" :as primitive)
 (import "coil.sync" :as sync)
+(import "coil.cc" :as cc)
+(import "coil.control" :use *)
+(import "coil.thread" :as thread)
 (import "coil.str" :use *)
 (import "coil.io" :use *)
 (import "coil.fmt" :use [Display])
@@ -10,6 +13,12 @@
 (export publish-begin!
         publish-end!
         await-redefinition
+        ready-gate
+        migration!
+        land!
+        land-of-program!
+        steady-begin!
+        steady-end!
         last-report
         held
         answer
@@ -33,9 +42,10 @@
 
 ;;; Every edit publishes its var cells while holding `lock` and then notifies
 ;;; `published`, so a thread waiting on a paused function sees a cell change it
-;;; is waiting for and never misses one.
+;;; is waiting for and never misses one. `owner` is the thread that holds the
+;;; lock as an edit being published or as a `steady` body, or 0.
 (defstruct Gate
-  [(lock sync/Mutex) (published sync/Condition) (ready bool)])
+  [(lock sync/Mutex) (published sync/Condition) (ready bool) (owner i64)])
 
 (defn gate [] (-> (ptr Gate))
   (primitive/alloc-static Gate))
@@ -47,10 +57,10 @@
      (Ok [value] value)
      (Err [_] (panic ~what))))
 
-;;; Begin publishing an edit's cells. Edits are published one at a time, and the
-;;; first one makes the gate: no thread can be waiting before a cell holds a
-;;; pause, and only a published edit puts one there.
-(defn publish-begin! [] (-> i64)
+;;; The gate, made. The first caller makes it, and is alone: a program that
+;;; serves edits makes it as it starts to (`live/start-nrepl!`), before any
+;;; edit can arrive, and a session's host publishes from one thread.
+(defn ready-gate [] (-> (ptr Gate))
   (let [g (gate)]
     (unless (.ready g)
       (match (sync/Mutex::init (field g lock))
@@ -59,9 +69,18 @@
       (match (sync/Condition::init (field g published))
         (Ok [_] 0)
         (Err [_] (panic "live: the publish condition could not be made")))
+      (set! (.owner g) 0)
       (set! (.ready g) true)
       0)
-    (must "live: the publish lock could not be taken" (lock! (field g lock)))))
+    g))
+
+;;; Begin publishing an edit's cells. Edits are published one at a time, and
+;;; never while a thread is inside a `steady` body.
+(defn publish-begin! [] (-> i64)
+  (let [g (ready-gate)]
+    (must "live: the publish lock could not be taken" (lock! (field g lock)))
+    (set! (.owner g) (thread/current-id))
+    0))
 
 ;;; What the last published edit did, as the text of a list of records such as
 ;;; `(redefined f)`, `(recompiled g)` and `(paused h "why")`.
@@ -71,31 +90,110 @@
 (defn last-report [] (-> (slice u8))
   (primitive/load (report-cell)))
 
-;;; The edit's cells are written and REPORT says what it did: wake every thread
-;;; waiting on a paused function.
+;;; How many migrations one edit may have.
+(defn migrations-capacity [] (-> i64)
+  64)
+
+;;; The migrations of the edit being published, which run once the session has
+;;; accepted it (`land!`): how many, and each.
+(defstruct Migrations
+  [(count i64) (each (array (fnptr (cc/C) [] i64) 64))])
+
+(defn migrations [] (-> (ptr Migrations))
+  (primitive/alloc-static Migrations))
+
+;;; F is a migration of the edit being published.
+(defn migration! [(f (fnptr (cc/C) [] i64))] (-> i64)
+  (let [m (migrations)]
+    (when (>= (.count m) (migrations-capacity))
+      (panic "live: an edit has more migrations than live.rt holds"))
+    (set! (.each m) (.count m) f)
+    (set! (.count m) (+ (.count m) 1))
+    0))
+
+;;; Let go of the gate and wake every thread waiting on a paused function.
+(defn release-gate! [(g (ptr Gate))] (-> i64)
+  (must "live: waiting threads could not be notified"
+        (notify-all! (field g published)))
+  (set! (.owner g) 0)
+  (must "live: the publish lock could not be released"
+        (unlock! (field g lock))))
+
+;;; The edit's cells are written and REPORT says what it did. An edit with
+;;; migrations keeps the gate until `land!` has run them.
 (defn publish-end! [(report (slice u8))] (-> i64)
   (let [g (gate)]
     (primitive/store! (report-cell) report)
-    (must "live: waiting threads could not be notified"
-          (notify-all! (field g published)))
-    (must "live: the publish lock could not be released"
-          (unlock! (field g lock)))))
+    (if (= (.count (migrations)) 0) (release-gate! g) 0)))
+
+;;; The submission of an edit has returned, ACCEPTED or not: run the migrations
+;;; it left, when it was accepted, and let go of the gate it kept for them. A
+;;; migration that calls a paused function waits there as any thread does, with
+;;; the gate let go, so the edit that redefines the function can land.
+;;; `land!` as the host of a session calls it, by its address in the program
+;;; the session compiles: a host's own `live.rt` is another program's.
+(defn land-of-program! :cc (cc/C) [(accepted i64)] (-> i64)
+  (land! (!= accepted 0)))
+
+(defn land! [(accepted bool)] (-> i64)
+  (let [m (migrations)
+        g (gate)
+        count (.count m)]
+    (if (or (= count 0) (not (.ready g)) (!= (.owner g) (thread/current-id)))
+        0
+        (do
+          (set! (.count m) 0)
+          (when accepted
+            (for [i 0 count]
+              (primitive/call-ptr (get (.each m) i))))
+          (release-gate! g)))))
+
+;;; Begin a `steady` body: no edit is published until it ends. True when this
+;;; call took the gate, which `steady-end!` is then given; false inside another
+;;; `steady` body of the same thread, or in an edit's own code.
+(defn steady-begin! [] (-> bool)
+  (let [g (ready-gate)
+        self (thread/current-id)]
+    (if (= (.owner g) self)
+        false
+        (do
+          (must "live: the publish lock could not be taken" (lock! (field g lock)))
+          (set! (.owner g) self)
+          true))))
+
+(defn steady-end! [(took bool)] (-> i64)
+  (if took
+      (let [g (gate)]
+        (set! (.owner g) 0)
+        (must "live: the publish lock could not be released"
+              (unlock! (field g lock))))
+      0))
 
 ;;; Park the calling thread until CELL, a function's var cell, holds something
 ;;; other than PAUSE, the address of the pause it holds now: until the function
-;;; is redefined. Only the calling thread waits.
+;;; is redefined. Only the calling thread waits. A thread that parks inside a
+;;; `steady` body, or as an edit's own code, lets go of the gate while it is
+;;; parked: the edit that redefines the function has to be published.
 (defn await-redefinition [(cell (ptr (ptr i8))) (pause (ptr i8))] (-> i64)
-  (let [g (gate)]
-    (must "live: the publish lock could not be taken" (lock! (field g lock)))
+  (let [g (ready-gate)
+        self (thread/current-id)
+        held (= (.owner g) self)]
+    (unless held
+      (must "live: the publish lock could not be taken" (lock! (field g lock)))
+      0)
     (loop (if (!= (primitive/cast i64 (primitive/load cell))
                   (primitive/cast i64 pause))
               (break)
               (do
+                (when held (set! (.owner g) 0) 0)
                 (must "live: waiting for a redefinition failed"
                       (wait! (field g published) (field g lock)))
+                (when held (set! (.owner g) self) 0)
                 0)))
-    (must "live: the publish lock could not be released"
-          (unlock! (field g lock)))))
+    (if held
+        0
+        (must "live: the publish lock could not be released"
+              (unlock! (field g lock))))))
 
 ;;; How many numbers a probe leaves at most, the count among them.
 (defn numbers-capacity [] (-> i64)

@@ -1,0 +1,153 @@
+;;; An nREPL client, as much as an editor of a live program needs: send source
+;;; to a module of the program and read what the program answers.
+(module editor.nrepl)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc)
+(import "coil.slice" :use *)
+(import "coil.str" :use *)
+(import "coil.control" :use *)
+(import "coil.socket" :as socket)
+
+(export Answer evaluate)
+
+;;; What the program answered: ACCEPTED with what the edit did, or not with why.
+(defstruct Answer [(accepted bool) (text (slice u8))])
+
+(defn bytes! [(out (ptr StrBuf)) (s (slice u8))] (-> i64)
+  (push-i64! out (len s))
+  (push-str! out ":")
+  (push-str! out s)
+  0)
+
+;;; The decimal number at CURSOR, which is moved past it and the byte after;
+;;; -1 when the input stops first.
+(defn number [(input (slice u8)) (cursor (ptr i64)) (stop i64)] (-> i64)
+  (let [(mut n) 0
+        (mut done) false]
+    (loop
+      (when (>= (load cursor) (len input)) (break))
+      (let [c (primitive/cast i64 (get input (load cursor)))]
+        (store! cursor (+ (load cursor) 1))
+        (if (= c stop)
+            (do (set! done true) (break))
+            (set! n (+ (* n 10) (- c 48))))))
+    (if done n -1)))
+
+;;; Skip the value at CURSOR. False when the input stops inside it.
+(defn skip! [(input (slice u8)) (cursor (ptr i64))] (-> bool)
+  (if (>= (load cursor) (len input))
+      false
+      (let [c (primitive/cast i64 (get input (load cursor)))]
+        (cond (or (= c 100) (= c 108))
+                (do
+                  (store! cursor (+ (load cursor) 1))
+                  (let [(mut whole) true]
+                    (loop
+                      (cond (>= (load cursor) (len input))
+                              (do (set! whole false) (break))
+                            (= (primitive/cast i64 (get input (load cursor))) 101)
+                              (do (store! cursor (+ (load cursor) 1)) (break))
+                            (not (skip! input cursor)) (do (set! whole false) (break))
+                            :else 0))
+                    whole))
+              (= c 105)
+                (do (store! cursor (+ (load cursor) 1)) (>= (number input cursor 101) 0))
+              :else
+                (let [n (number input cursor 58)]
+                  (if (or (< n 0) (> (+ (load cursor) n) (len input)))
+                      false
+                      (do (store! cursor (+ (load cursor) n)) true)))))))
+
+;;; The string at CURSOR, which is moved past it; "" and false in WHOLE when
+;;; the input stops inside it.
+(defn string! [(input (slice u8)) (cursor (ptr i64)) (whole (ptr bool))] (-> (slice u8))
+  (let [n (number input cursor 58)]
+    (if (or (< n 0) (> (+ (load cursor) n) (len input)))
+        (do (store! whole false) "")
+        (let [from (load cursor)]
+          (store! cursor (+ from n))
+          (subslice input from (+ from n))))))
+
+;;; Read the reply at the start of INPUT, a dictionary. True when it is all
+;;; there; VALUE and ERR are then its `value` and `err`, views of INPUT.
+(defn reply? [(input (slice u8)) (value (ptr (slice u8))) (err (ptr (slice u8)))] (-> bool)
+  (let [(mut cursor) 1
+        (mut whole) true
+        (mut done) false]
+    (if (or (= (len input) 0) (!= (primitive/cast i64 (get input 0)) 100))
+        false
+        (do
+          (loop
+            (cond (>= cursor (len input)) (break)
+                  (= (primitive/cast i64 (get input cursor)) 101)
+                    (do (set! done true) (break))
+                  :else
+                    (let [key (string! input (mut cursor) (mut whole))]
+                      (when (not whole) (break))
+                      (cond (= key "value")
+                              (store! value (string! input (mut cursor) (mut whole)))
+                            (= key "err")
+                              (store! err (string! input (mut cursor) (mut whole)))
+                            :else (when (not (skip! input (mut cursor))) (set! whole false)))
+                      (when (not whole) (break)))))
+          (and done whole)))))
+
+;;; Send CODE to the module NS of the program serving nREPL at PORT, and wait
+;;; for its answer. Each call is a connection of its own: an edit whose
+;;; migration waits on a paused function holds its connection until then.
+(defn evaluate [(port i64) (ns (slice u8)) (code (slice u8))] (-> Answer)
+  (let [a (alloc/malloc-allocator)
+        (mut connection) (primitive/zeroed socket/TcpConnection)
+        (mut request) (StrBuf::new a)]
+    (push-str! (mut request) "d4:code")
+    (bytes! (mut request) code)
+    (push-str! (mut request) "2:id1:12:ns")
+    (bytes! (mut request) ns)
+    (push-str! (mut request) "2:op4:evale")
+    (match (socket/TcpConnection::connect a (mut connection) "127.0.0.1" port)
+      (Err [_] (Answer :accepted false :text "the program is not answering (is it running?)"))
+      (Ok [_]
+          (let [bytes (str (load request))
+                (mut sent) 0
+                (mut failed) false]
+            (loop
+              (when (>= sent (len bytes)) (break))
+              (match (socket/TcpConnection::write (mut connection)
+                                                  (primitive/cast (ptr i8)
+                                                                  (primitive/index (data bytes) sent))
+                                                  (- (len bytes) sent))
+                (Err [_] (do (set! failed true) (break)))
+                (Ok [n] (if (<= n 0) (do (set! failed true) (break)) (set! sent (+ sent n))))))
+            (let [capacity 1048576
+                  buffer
+                    (match (alloc/alloc-bytes a capacity 1)
+                      (Some [memory] memory)
+                      (None [] (panic "editor: out of memory")))
+                  (mut used) 0
+                  (mut value) ""
+                  (mut err) ""
+                  (mut got) false]
+              (loop
+                (when (or failed (>= used capacity)) (break))
+                (match (socket/TcpConnection::read (mut connection)
+                                                   (primitive/cast (ptr i8)
+                                                                   (primitive/index (data buffer) used))
+                                                   (- capacity used))
+                  (Err [_] (break))
+                  (Ok [n]
+                      (do
+                        (when (<= n 0) (break))
+                        (set! used (+ used n))
+                        (when (reply? (subslice buffer 0 used) (mut value) (mut err))
+                          (set! got true)
+                          (break))))))
+              (socket/TcpConnection::close! (mut connection))
+              (cond (not got)
+                      (Answer :accepted false :text "the program closed the connection")
+                    (> (len err) 0) (Answer :accepted false :text (copy a err))
+                    :else (Answer :accepted true :text (copy a value)))))))))
+
+(defn copy [(a (dyn alloc/Allocator)) (text (slice u8))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (push-str! (mut out) text)
+    (finish! (mut out))))

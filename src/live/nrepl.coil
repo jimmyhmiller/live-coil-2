@@ -290,7 +290,8 @@
                                     (or (= head "transform")
                                         (or (= head "checker")
                                             (or (= head "static-assert")
-                                                (= head "live/delete"))))))))))))))
+                                                (or (= head "live/delete")
+                                                    (= head "live/migrate")))))))))))))))
 
 ;;; An expression that was compiled and is to run: on a thread of its own, so
 ;;; one that waits (a call of a paused function parks, SPEC.md A1) holds
@@ -368,25 +369,29 @@
         ; the entry names `live`, which a module of a live program may not
         ; have imported itself
         source (text3 a "(module " ns (text3 a ")\n(import \"live\")\n" body ""))
-        status (edit/submit! (field s session) a source)]
+        status (edit/compile! (field s session) a source)
+        report (if (= status 0) (copy (rt/last-report)) (copy ""))
+        kind (jit/jit-condition-kind (field s session))
+        why (if (= status 0) (copy "") (copy (jit/jit-diagnostic (field s session))))]
+    ; The edit's migrations run with the session free for the next client: one
+    ; that waits on a paused function waits for an edit only another client
+    ; can send.
+    (must "live.nrepl: the session's lock could not be released"
+          (unlock! (field s lock)))
+    ; this program's own `live.rt` is the one the edit was compiled against
+    (rt/land! (= status 0))
+    (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
     (alloc/free a source)
     (alloc/free a body)
     (alloc/free a retired)
-    (cond (= status 0) (answer! c id session ns (rt/last-report))
+    (cond (= status 0) (answer! c id session ns report)
           ; the condition live's transform gives an edit of a kind it does not
           ; support yet (`live/not-implemented`)
-          (= (jit/jit-condition-kind (field s session)) 1)
-            (refuse! c
-                     id
-                     session
-                     "not-implemented"
-                     (jit/jit-diagnostic (field s session)))
-          :else
-            (refuse! c
-                     id
-                     session
-                     "does-not-compile"
-                     (jit/jit-diagnostic (field s session))))))
+          (= kind 1) (refuse! c id session "not-implemented" why)
+          :else (refuse! c id session "does-not-compile" why))
+    (alloc/free a report)
+    (alloc/free a why)
+    0))
 
 ;;; Start CODE, the address of a compiled expression, on a thread of its own,
 ;;; which replies to the request ID when it returns.
@@ -600,6 +605,8 @@
   (let [s (server)
         a (alloc/malloc-allocator)]
     (set! (.module s) module)
+    ; before any edit can arrive, or any thread of the program can race one
+    (rt/ready-gate)
     (set! (.finished s) (ArrayList::new [(slice u8)] a))
     (must "live.nrepl: the session's lock could not be made"
           (sync/Mutex::init (field s lock)))

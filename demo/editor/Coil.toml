@@ -1,0 +1,11 @@
+[package]
+name = "editor"
+entry = "src/editor/main.coil"
+source-roots = ["src"]
+
+[dependencies]
+veneer = { path = "../../../veneer" }
+
+[link]
+frameworks = ["AppKit"]
+libs = ["objc"]

@@ -59,7 +59,10 @@
         align-of
         offset-of
         not-implemented
-        needs-layouts)
+        needs-layouts
+        steady
+        migrate
+        old)
 
 ;;; The transaction entry of an edit. The transform replaces it with the edit's
 ;;; cell updates.
@@ -70,6 +73,42 @@
 ;;; defined. A live function that calls it no longer typechecks, and is paused.
 (defn delete [(name Code)] (-> Code)
   (primitive/error "live/delete is a top-level form of a submission whose entry is (live/commit)"))
+
+;;; `(live/steady BODY…)`: no edit lands while BODY runs. An edit sent meanwhile
+;;; lands when BODY ends, or when its thread parks on a paused function. A
+;;; program wraps what must see one version of itself: a frame, a request.
+(defn steady [& (body Code)] (-> Code)
+  `(let [took (rt/steady-begin!)]
+     (defer (rt/steady-end! took))
+     ~@body))
+
+;;; `(live/migrate BODY…)`, a top-level form of an edit: BODY runs once as the
+;;; edit lands, after its definitions are in place and before any thread
+;;; leaves or enters a `steady` body. It is the edit's own code: it is compiled
+;;; with the edit, and an edit whose migration does not compile is rejected.
+;;; This is where an edit that adds a field gives the objects the program
+;;; already holds their values: only the program knows where its objects are.
+(defn migrate [& (body Code)] (-> Code)
+  (primitive/error "live/migrate is a top-level form of an edit"))
+
+;;; The name of the function that reads FIELD as it was in the struct TYPE
+;;; before an edit took it away or gave it another type.
+(defn old-reader [(type Code) (field Code)] (-> Code)
+  (primitive/datum->syntax type
+                           (primitive/code-str "live--old-"
+                                               (primitive/code-source type)
+                                               "-"
+                                               (primitive/code-source field))))
+
+;;; `(live/old TYPE FIELD AT)`: what the field FIELD held in the object AT, a
+;;; pointer to a TYPE, before an edit removed FIELD from TYPE or gave it another
+;;; type. For the migration of the edit that does so: the new field's value is
+;;; computed from the old one's. An object keeps those bytes only until code
+;;; compiled after the edit builds it anew (a constructor fills what it does
+;;; not name with zero), so a later edit can count on them only for objects no
+;;; such code has rebuilt.
+(defn old [(type Code) (field Code) (at Code)] (-> Code)
+  `(~(old-reader type field) ~at))
 
 ;;; `(lowered)`, a top-level form the transform leaves in a module it lowered.
 ;;; It is nothing.
@@ -355,6 +394,11 @@
   (and (reload/rr-defn? f)
        (= (primitive/code-count f) 5)
        (commit-marker? (primitive/code-nth f 4))))
+
+(defn migrate-form? [(f Code)] (-> bool)
+  (and (primitive/code-list? f)
+       (> (primitive/code-count f) 0)
+       (primitive/code-eq (primitive/code-nth f 0) `live/migrate)))
 
 (defn delete-form? [(f Code)] (-> bool)
   (and (primitive/code-list? f)
@@ -711,6 +755,8 @@
    (forms Code)
    (out CodeBuilder)
    (updates CodeBuilder)
+   ; the calls of this edit's migrations, which run after its cells are written
+   (migrations CodeBuilder)
    (recheck CodeBuilder)
    (report CodeBuilder)
    ; the keys this submission defines or deletes itself
@@ -783,6 +829,7 @@
     :forms `(~module)
     :out (primitive/code-list-new)
     :updates (primitive/code-list-new)
+    :migrations (.migrations l)
     :recheck (.recheck l)
     :report (.report l)
     :submitted (.submitted l)
@@ -946,6 +993,25 @@
                               `(~module ~name ~implementation ~signature ~f ~cell))
           0)))
   0)
+
+;;; Lower F, `(live/migrate BODY…)`, the form numbered AT of L's module: BODY
+;;; is a function of the module, which the edit's entry calls once its cells
+;;; are written.
+(defn lower-migration! [(l (ptr Lowering)) (f Code) (at i64)] (-> i64)
+  (let [anchor (primitive/code-nth f 0)
+        name
+          (primitive/datum->syntax (.module l)
+                                   (primitive/code-str "live--migrate-"
+                                                       (primitive/int->str (primitive/code-session-submission))
+                                                       "-"
+                                                       (primitive/int->str at)))]
+    (primitive/code-list-push! (.out l)
+                               `(defn* ~name :cc (cc/C) [] (-> i64)
+                                  (do ~@(reload/rr-body f 1 (primitive/code-count f)) 0)))
+    (primitive/code-list-push! (.migrations l)
+                               `(rt/migration! (primitive/fnptr-of ~name)))
+    (primitive/code-list-push! (.report l) `(migrated))
+    0))
 
 (defn lower-deletion! [(l (ptr Lowering)) (entries (ptr Table)) (f Code)] (-> i64)
   (let [name (primitive/code-nth f 1)
@@ -1441,6 +1507,53 @@
 (defn room-words [(n i64)] (-> i64)
   (if (< n 4) 2 (/ (+ n 1) 2)))
 
+;;; `:live/room N` on a struct: its objects have N 8-byte words of spare room
+;;; for the fields edits add, in place of the default (`room-words`).
+(defannotation :live/room i64)
+
+;;; Whether X is the struct option `:live/room`.
+(defn room-option? [(x Code)] (-> bool)
+  (and (primitive/code-keyword? x) (= (primitive/code-source x) ":live/room")))
+
+;;; How many words of spare room the objects of the struct F have: what its
+;;; option `:live/room N` says, or `room-words` of its fields. A struct that
+;;; will gain more than the default holds says so where it is defined; the
+;;; objects a program has built cannot grow.
+(defn struct-room [(f Code)] (-> i64)
+  (let [end (struct-options-end f)
+        (mut words) (room-words (primitive/code-count (struct-fields f)))
+        (mut at) 2]
+    (loop (if (>= (load at) end)
+              (break)
+              (do
+                (when (room-option? (primitive/code-nth f (load at)))
+                  (if (primitive/code-int? (primitive/code-nth f (+ (load at) 1)))
+                      (set! words (primitive/code-int (primitive/code-nth f (+ (load at) 1))))
+                      (do
+                        (primitive/report (primitive/code-nth f (+ (load at) 1))
+                                          "live: :live/room is a number of 8-byte words")
+                        0))
+                  0)
+                (set! at (+ (load at) 2)))))
+    (load words)))
+
+;;; `defstruct NAME` and F's options, without `:live/room`, which is live's.
+(defn struct-head [(f Code)] (-> Code)
+  (let [end (struct-options-end f)
+        out (primitive/code-list-new)
+        (mut at) 2]
+    (primitive/code-list-push! out (primitive/code-nth f 0))
+    (primitive/code-list-push! out (primitive/code-nth f 1))
+    (loop (if (>= (load at) end)
+              (break)
+              (do
+                (unless (room-option? (primitive/code-nth f (load at)))
+                  (primitive/code-list-push! out (primitive/code-nth f (load at)))
+                  (primitive/code-list-push! out (primitive/code-nth f (+ (load at) 1)))
+                  0)
+                (set! at (+ (load at) 2)))))
+    (primitive/code-list-done out)))
+
 ;;; FORM as plain text would read: no name in it means anything but what it
 ;;; spells, and it is written nowhere. The compiler keeps each definition a
 ;;; session accepts as text, to build the program again for the metaprograms of
@@ -1463,11 +1576,11 @@
 (defn define-struct! [(l (ptr Lowering)) (f Code)] (-> i64)
   (let [name (primitive/code-nth f 1)
         end (struct-options-end f)
-        words (room-words (primitive/code-count (struct-fields f)))
+        words (struct-room f)
         zeros (primitive/code-list-new)]
     (for [i 0 words] (primitive/code-list-push! zeros `0))
     (primitive/code-list-push! (.out l)
-                               (unwritten `(~@(reload/rr-body f 0 end)
+                               (unwritten `(~@(struct-head f)
                                               :hidden
                                               [(~(room-name) (array u64 ~words)
                                                   [~@(primitive/code-list-done zeros)])]
@@ -1583,6 +1696,19 @@
       (set! out (primitive/code-str (load out) " " (get (load asked) i))))
     (primitive/code-str (load out) ")")))
 
+;;; F, a type this edit defines, is defined in the edit's probe as well: a
+;;; struct the edit changes may have a field of it, whose size the probe is
+;;; asked. The probe's candidate is refused, so the type is defined once.
+(defn try-type! [(l (ptr Lowering)) (f Code)] (-> i64)
+  (let [text (primitive/code-source f)
+        (mut flat) (StrBuf::new (malloc-allocator))]
+    ; a probe is one line of a diagnostic
+    (for [i 0 (len text)]
+      (let [c (get text i)]
+        (push! (mut flat) (if (or (= (cast i64 c) 10) (= (cast i64 c) 13)) (: 32 u8) c))))
+    (push! (.trial l) (str (load flat)))
+    0))
+
 (defn align-up [(n i64) (a i64)] (-> i64)
   (* (/ (+ n (- a 1)) a) a))
 
@@ -1607,6 +1733,15 @@
                    (same-text? (primitive/code-nth f 1) type))
           (set! found true)
           0)))
+    (load found)))
+
+;;; Whether GONE, each `(NAME)`, has the field NAME.
+(defn old-field? [(gone Code) (name Code)] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (primitive/code-count gone)]
+      (when (same-text? (primitive/code-nth (primitive/code-nth gone i) 0) name)
+        (set! found true)
+        0))
     (load found)))
 
 ;;; FORM as if it were written where NAME is, now: each of its names is the
@@ -1748,10 +1883,18 @@
                 (mut used)
                   (if recorded
                       (primitive/code-int (primitive/code-nth record 4))
-                      (- size
-                         (* 8 (room-words (primitive/code-count before)))))
+                      (- size (* 8 (struct-room (primitive/code-nth known 2)))))
                 placed (primitive/code-list-new)
-                slots (primitive/code-list-new)]
+                slots (primitive/code-list-new)
+                ; the fields an earlier edit took away, each `(NAME)`
+                gone
+                  (if (and recorded (> (primitive/code-count record) 6))
+                      (primitive/code-nth record 6)
+                      `())
+                after (primitive/code-list-new)
+                now-gone (primitive/code-list-new)]
+            (for [i 0 (primitive/code-count gone)]
+              (primitive/code-list-push! now-gone (primitive/code-nth gone i)))
             (for [i 0 (primitive/code-count fields)]
               (let [field (primitive/code-nth fields i)
                     field-name (primitive/code-nth field 0)
@@ -1790,13 +1933,35 @@
                                                     " (a removed field's bytes are not used again); build the program again to make room"))
               0)
             (primitive/code-list-push! (.out l) `(retire-struct ~name))
+            ; A field that went away, or has another type now, can still be
+            ; read where it was (`live/old`). The reader of one that went away
+            ; before under the same name is replaced.
+            (for [i 0 (primitive/code-count placed-before)]
+              (let [b (primitive/code-nth placed-before i)]
+                (unless (has-field? fields (primitive/code-nth b 0) (primitive/code-nth b 1))
+                  (let [reader (old-reader name (primitive/code-nth b 0))]
+                    (when (old-field? gone (primitive/code-nth b 0))
+                      (primitive/code-list-push! after `(retire-defn ~reader))
+                      0)
+                    (primitive/code-list-push! after
+                                               `(defn* ~reader [(of (ptr ~name))]
+                                                  (-> ~(written-at (primitive/code-nth b 1) name))
+                                                  (primitive/load (primitive/cast (ptr ~(written-at (primitive/code-nth b
+                                                                                                                        1)
+                                                                                                    name))
+                                                                                  (primitive/index (primitive/cast (ptr u8)
+                                                                                                                   of)
+                                                                                                   ~(primitive/code-nth b
+                                                                                                                        2))))))
+                    (unless (old-field? gone (primitive/code-nth b 0))
+                      (primitive/code-list-push! now-gone `(~(primitive/code-nth b 0)))
+                      0)
+                    0))))
             ; the layout is named as the module's own text names it
             (primitive/code-list-push! (.out l)
                                        (unwritten `(import "coil.layout" :as live--layout)))
             (primitive/code-list-push! (.out l)
-                                       (unwritten `(~@(reload/rr-body f
-                                                                      0
-                                                                      (struct-options-end f))
+                                       (unwritten `(~@(struct-head f)
                                                       :layout
                                                       (live--layout/Explicit)
                                                       :size
@@ -1806,10 +1971,14 @@
                                                       :align
                                                       ~align
                                                       [~@(primitive/code-list-done placed)])))
+            (let [readers (primitive/code-list-done after)]
+              (for [i 0 (primitive/code-count readers)]
+                (primitive/code-list-push! (.out l) (primitive/code-nth readers i))))
             (records-put! (.layouts l)
                           (key-of module name)
                           `(~module ~name ~size ~align ~(load used)
-                              ~(primitive/code-list-done slots)))
+                              ~(primitive/code-list-done slots)
+                              ~(primitive/code-list-done now-gone)))
             (records-put! (.types l) (key-of module name) `(~module ~name ~f))
             (declare-again! l entries name)
             (recheck-dependents! l entries (qualified module name) name)
@@ -1939,9 +2108,11 @@
                   :else (change-sum! l entries f known))
           (> (len (unsupported-change (.module l) f)) 0)
             (refuse-unsupported! f (unsupported-change (.module l) f))
-          (plain-sum? f) (do (primitive/code-list-push! (.out l) f) 0)
+          (plain-sum? f)
+            (do (try-type! l f) (primitive/code-list-push! (.out l) f) 0)
           :else
             (do
+              (try-type! l f)
               (primitive/code-list-push! (.out l) f)
               (records-put! (.types l)
                             (key-of (.module l) name)
@@ -1965,8 +2136,9 @@
                   :else (change-struct! l entries f known))
           (> (len (unsupported-change (.module l) f)) 0)
             (refuse-unsupported! f (unsupported-change (.module l) f))
-          (plain-struct? l f) (do (primitive/code-list-push! (.out l) f) 0)
-          :else (define-struct! l f))))
+          (plain-struct? l f)
+            (do (try-type! l f) (primitive/code-list-push! (.out l) f) 0)
+          :else (do (try-type! l f) (define-struct! l f)))))
 
 ;;; The text the transaction entry is lowered with where it reports what the
 ;;; edit did; the transform over the checked program puts the report there.
@@ -1996,6 +2168,7 @@
             :forms m
             :out (primitive/code-list-new)
             :updates (primitive/code-list-new)
+            :migrations (primitive/code-list-new)
             :recheck recheck
             :report report
             :submitted (submitted-keys m)
@@ -2012,7 +2185,8 @@
             :trial trial
             :changed changed
             :handled handled
-            :c-structs c-structs)]
+            :c-structs c-structs)
+        (mut migrates) false]
     (primitive/code-list-push! (.out l) (.module l))
     ; a module the program does not have yet gets the function that says
     ; which module it is
@@ -2030,9 +2204,12 @@
                                                          0)))
       0)
     (for [i 1 (primitive/code-count m)]
+      (when (migrate-form? (primitive/code-nth m i)) (set! migrates true) 0))
+    (for [i 1 (primitive/code-count m)]
       (let [f (primitive/code-nth m i)]
         (cond (commit-entry? f) 0
               (delete-form? f) (lower-deletion! (mut l) entries f)
+              (migrate-form? f) (lower-migration! (mut l) f i)
               (live-defn? f) (lower-definition! (mut l) entries f)
               (impl-form? f)
                 (do
@@ -2052,6 +2229,10 @@
     ; Only an edit writes cells, and it writes them in its transaction entry.
     ; A module compiled for the first time defines its functions, whose cells
     ; start out holding them.
+    (when (and (not (commits? m)) (load migrates))
+      (primitive/report (primitive/code-nth m 0)
+                        "live: live/migrate is a form of an edit; a program being built has no objects yet")
+      0)
     (when (and (not (commits? m)) (> (.writes l) 0))
       (primitive/report (primitive/code-nth m 0)
                         "live: a submission that redefines a live function has the transaction entry (live/commit)")
@@ -2068,6 +2249,7 @@
                                          (do
                                            (rt/publish-begin!)
                                            ~@(primitive/code-list-done (.updates l))
+                                           ~@(primitive/code-list-done (.migrations l))
                                            (rt/publish-end! ~(report-placeholder))
                                            0)))
           0)))

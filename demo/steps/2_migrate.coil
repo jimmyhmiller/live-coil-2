@@ -1,0 +1,30 @@
+; STEP 2: change a struct under live data.
+;
+; `Particle` gains two fields. The 18 particles on screen were built before the
+; edit and are still moving: they are the same objects, and `live/migrate` gives
+; each its values as the edit lands, between two frames. No reseeding, no
+; restart. Coil has no field defaults, so the code that builds a Particle says
+; what the new fields are.
+
+(defstruct Particle :live/room 4
+  [(x i64) (y i64) (vx i64) (vy i64) (hue i64) (visible bool)])
+
+(defn tint [(p Particle)] (-> i64)
+  (if (.visible p) (+ (.hue p) (/ (.x p) 3)) 0))
+
+(defn advance [(p Particle)] (-> Particle)
+  (let [(mut nx) (+ (.x p) (.vx p))
+        (mut ny) (+ (.y p) (.vy p))
+        (mut nvx) (.vx p)
+        (mut nvy) (.vy p)]
+    (when (< nx 14) (set! nx 14) (set! nvx (- 0 nvx)))
+    (when (> nx 626) (set! nx 626) (set! nvx (- 0 nvx)))
+    (when (< ny 14) (set! ny 14) (set! nvy (- 0 nvy)))
+    (when (> ny 386) (set! ny 386) (set! nvy (- 0 nvy)))
+    (Particle :x nx :y ny :vx nvx :vy nvy :hue (.hue p) :visible (.visible p))))
+
+(live/migrate
+  (for [i 0 (len (load (world)))]
+    (let [p (elem (world) i)]
+      (set! (.hue p) 20)
+      (set! (.visible p) true))))
