@@ -63,7 +63,8 @@
         steady
         migrate
         init
-        becomes)
+        becomes
+        eager)
 
 ;;; The transaction entry of an edit. The transform replaces it with the edit's
 ;;; cell updates.
@@ -98,6 +99,13 @@
 ;;; was, `old`: `(live/init Particle visible (if (.visible old) (Shown) (Hidden)))`.
 (defn init [(type Code) (member Code) (value Code)] (-> Code)
   (primitive/error "live/init is a top-level form of an edit that changes the struct it names"))
+
+;;; `(live/eager N)`, a top-level form of an edit: the edit compiles at most N
+;;; of the functions it has to compile again itself, and leaves the rest to be
+;;; compiled when they are first called, or when the program's compiler gets
+;;; to them (`eager-limit` is what an edit that does not say compiles).
+(defn eager [(count Code)] (-> Code)
+  (primitive/error "live/eager is a top-level form of an edit"))
 
 ;;; `(live/becomes TYPE VARIANT VALUE)`, a top-level form of an edit that
 ;;; changes the sum TYPE: what a VARIANT the program holds, which the edit
@@ -402,6 +410,18 @@
        (= (primitive/code-count f) 4)
        (primitive/code-eq (primitive/code-nth f 0) head)))
 
+;;; How many functions an edit compiles again itself when it does not say
+;;; (`live/eager`): enough for an edit to a small program to be whole when it
+;;; lands, and few enough that one to a large program lands as soon.
+(defn eager-limit [] (-> i64)
+  16)
+
+(defn eager-form? [(f Code)] (-> bool)
+  (and (primitive/code-list? f)
+       (= (primitive/code-count f) 2)
+       (primitive/code-eq (primitive/code-nth f 0) `live/eager)
+       (primitive/code-int? (primitive/code-nth f 1))))
+
 (defn migrate-form? [(f Code)] (-> bool)
   (and (primitive/code-list? f)
        (> (primitive/code-count f) 0)
@@ -583,6 +603,21 @@
        ~params
        ~(primitive/code-nth f (+ (params-at f) 1))
        ~(call-through cell (primitive/code-nth f 1) f params))))
+
+;;; An implementation of F, a function of MODULE, that is not compiled yet: it
+;;; asks for F to be compiled, and calls what the cell named CELL then holds.
+;;; It has F's signature, so it is a function the cell may hold.
+(defn thunk-of [(implementation Code) (cell Code) (module Code) (f Code)] (-> Code)
+  (let [params (plain-parameters f)]
+    `(defn ~implementation
+       ~@(reload/rr-body f 2 (header-end f))
+       ~@(type-parameters f)
+       ~params
+       ~(primitive/code-nth f (+ (params-at f) 1))
+       (do
+         (rt/realize! ~(primitive/code-nth `(~(primitive/code-source module)) 0)
+                      ~(primitive/code-nth `(~(primitive/code-source f)) 0))
+         ~(call-through cell implementation f params)))))
 
 ;;; MODULE.NAME, as the compiler names a definition.
 (defn qualified [(module Code) (name Code)] (-> Code)
@@ -939,6 +974,20 @@
          (Some [_] false)
          (None [] true))))
 
+;;; Whether the next function L's edit has to compile again is left for later:
+;;; the edit has compiled as many as it compiles itself (`live/eager`), and the
+;;; program can compile at run time, which one that serves edits can.
+(defn defer? [(l (ptr Lowering))] (-> bool)
+  (let [(mut limit) (eager-limit)]
+    (for [i 1 (primitive/code-count (.forms l))]
+      (let [f (primitive/code-nth (.forms l) i)]
+        (when (eager-form? f) (set! limit (primitive/code-int (primitive/code-nth f 1))) 0)))
+    (and (>= (primitive/load (.cursor l)) (load limit))
+         (match (primitive/definition-kind (primitive/syntax->datum (primitive/code-symbol "live.nrepl.start!")))
+           (primitive/KindIs [_] true)
+           (primitive/KindNotInProgram [] false)
+           (primitive/KindNoProgram [] false)))))
+
 ;;; Add the dependents of TARGET, a definition this edit retires, to the
 ;;; submission again from their accepted source, each as a new implementation
 ;;; its cell is to hold; the checker then says which still typecheck. SELF is
@@ -956,14 +1005,18 @@
         (unless (or (and home (or (same-text? key self) (submits? (.submitted l) key)))
                     (handled! l (entry-module e) key))
           (let [source (entry-source e)
-                implementation (implementation-name (primitive/code-nth source 1))]
+                implementation (implementation-name (primitive/code-nth source 1))
+                later (defer? l)
+                compiled
+                  (if later
+                      (thunk-of implementation (entry-cell e) (entry-module e) source)
+                      (implementation-of implementation source))]
+            (primitive/store! (.cursor l) (+ (primitive/load (.cursor l)) 1))
             (if home
                 (do
                   (primitive/code-list-push! (.out l)
                                              `(retire-defn ~(entry-implementation e)))
-                  (primitive/code-list-push! (.out l)
-                                             (implementation-of implementation
-                                                                source))
+                  (primitive/code-list-push! (.out l) compiled)
                   (when (restub? e names)
                     (primitive/code-list-push! (.out l) `(retire-defn ~key))
                     (primitive/code-list-push! (.out l) (stub-of (entry-cell e) source))
@@ -974,9 +1027,7 @@
                 (let [(mut there) (lowering-there l (entry-module e))]
                   (primitive/code-list-push! (.out there)
                                              `(retire-defn ~(entry-implementation e)))
-                  (primitive/code-list-push! (.out there)
-                                             (implementation-of implementation
-                                                                source))
+                  (primitive/code-list-push! (.out there) compiled)
                   (when (restub? e names)
                     (primitive/code-list-push! (.out there) `(retire-defn ~key))
                     (primitive/code-list-push! (.out there)
@@ -989,8 +1040,18 @@
             (when (restub? e names)
               (recheck-dependents! l entries (qualified (entry-module e) key) key names)
               0)
-            (primitive/code-list-push! (.recheck l)
-                                       `(~(entry-module e) ~implementation ~key))
+            (if later
+                ; compiled when it is called, or when the compiler gets to it
+                (do
+                  (primitive/code-list-push! (.migrations l)
+                                             `(rt/defer! ~(primitive/code-nth `(~(primitive/code-source (entry-module e)))
+                                                                              0)
+                                                         ~(primitive/code-nth `(~(primitive/code-source source))
+                                                                              0)))
+                  (primitive/code-list-push! (.report l)
+                                             `(deferred ~(primitive/code-nth source 1))))
+                (primitive/code-list-push! (.recheck l)
+                                           `(~(entry-module e) ~implementation ~key)))
             (entries-put! entries
                           (entry-module e)
                           key
@@ -2427,6 +2488,7 @@
               (migrate-form? f) (lower-migration! (mut l) f i)
               (global-form? f) (lower-global! (mut l) entries f)
               (or (member-form? f `live/init) (member-form? f `live/becomes)) 0
+              (eager-form? f) 0
               (live-defn? f) (lower-definition! (mut l) entries f)
               (impl-form? f)
                 (do

@@ -1,0 +1,40 @@
+;;@ scenario type.later: an edit that changes a type compiles as many of the functions that use it as it says and leaves the rest; one left is compiled when it is first called, the others when the program's compiler gets to them, and one that no longer typechecks is paused then
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defn at [] (-> (ptr Point)) (.cell kept))
+(defn xs [] (-> i64) (.x (at)))
+(defn ys [] (-> i64) (.y (at)))
+(defn both [] (-> i64) (+ (xs) (ys)))
+(defn twice [(p Point)] (-> i64) (* 2 (+ (.x p) (.y p))))
+(defn doubled [] (-> i64) (twice (primitive/load (at))))
+;;@ expect (both) = 7
+;;@ expect (doubled) = 14
+;;@ edit
+(module app)
+(live/eager 0)
+(defstruct Point [(x i64) (z i64) (y i64)])
+(live/init Point z 100)
+(def kept (var-static Point (Point :x 0 :z 0 :y 0)))
+;;@ reports (changed Point)
+;;@ reports (deferred xs)
+;;@ reports (deferred twice)
+;;@ expect (both) = 7
+;;@ expect (doubled) = 14
+;;@ expect (.z (at)) = 100
+;;@ wait
+;;@ edit
+(module app)
+(live/eager 0)
+(defstruct Point [(x i64) (z i64)])
+(def kept (var-static Point (Point :x 0 :z 0)))
+;;@ reports (deferred ys)
+;;@ wait
+;;@ expect (xs) = 3
+;;@ edit
+(module app)
+(defn ys [] (-> i64) (.z (at)))
+;;@ expect (both) = 103

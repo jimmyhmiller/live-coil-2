@@ -291,7 +291,10 @@
                                         (or (= head "checker")
                                             (or (= head "static-assert")
                                                 (or (= head "live/delete")
-                                                    (= head "live/migrate")))))))))))))))
+                                                    (or (= head "live/migrate")
+                                                        (or (= head "live/init")
+                                                            (or (= head "live/becomes")
+                                                                (= head "live/eager"))))))))))))))))))
 
 ;;; An expression that was compiled and is to run: on a thread of its own, so
 ;;; one that waits (a call of a paused function parks, SPEC.md A1) holds
@@ -481,6 +484,76 @@
 
 (extern pthread_detach :cc (cc/C) [(ptr i8)] (-> i32))
 
+; ---- functions compiled when they are called -------------------------------------------
+
+;;; Compile SOURCE as an edit of MODULE: a function an edit left for later
+;;; (`live.rt/realize!`, and `compile-later` below). What it came to is said on
+;;; standard error when it is not simply compiled: there is no request to
+;;; answer.
+(defn realize :cc (cc/C) [(module (ptr u8))
+                          (module-length i64)
+                          (source (ptr u8))
+                          (source-length i64)] (-> i64)
+  (let [s (server)
+        a (alloc/malloc-allocator)
+        ns (slice::new module module-length)
+        code (slice::new source source-length)]
+    (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+    (let [status
+            (if (not (ready? s))
+                1
+                (let [retired (retirements! s a ns)
+                      text
+                        (text3 a
+                               "(module "
+                               ns
+                               (text3 a ")\n(import \"live\")\n" retired (text3 a code "\n" "")))
+                      status (edit/compile! (field s session) a text)]
+                  (alloc/free a text)
+                  (alloc/free a retired)
+                  (if (= status 0)
+                      (match (find (rt/last-report) "(paused ")
+                        (Some [_] (do (eprintln "live: compiled when called: {}" (rt/last-report)) 0))
+                        (None [] 0))
+                      (do
+                        (eprintln "live: a function left for later does not compile:\n{}"
+                                  (jit/jit-diagnostic (field s session)))
+                        0))
+                  status))]
+      (must "live.nrepl: the session's lock could not be released"
+            (unlock! (field s lock)))
+      (rt/land! (= status 0))
+      status)))
+
+;;; How many functions left for later are compiled in one submission: the
+;;; session is held that long, and an edit sent meanwhile waits for it.
+(defn later-batch [] (-> i64)
+  32)
+
+;;; The thread that compiles what edits leave for later, a module's functions
+;;; together.
+(defn compile-later [(argument (ptr i8))] (-> (ptr i8))
+  (let [a (alloc/malloc-allocator)]
+    (loop
+      (let [(mut next) (primitive/zeroed rt/Deferred)
+            (mut code) (StrBuf::new a)
+            (mut count) 1]
+        (rt/take-deferred! (mut next))
+        (push-str! (mut code) (.source next))
+        (push-str! (mut code) "\n")
+        (let [module (.module next)]
+          (loop
+            (when (>= count (later-batch)) (break))
+            (if (rt/take-deferred-of! module (mut next))
+                (do
+                  (push-str! (mut code) (.source next))
+                  (push-str! (mut code) "\n")
+                  (set! count (+ count 1)))
+                (break)))
+          (realize (data module) (len module) (data (str (load code))) (len (str (load code)))))
+        (free! (mut code))))
+    argument))
+
 ; ---- requests ----------------------------------------------------------------------
 
 (defn describe! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
@@ -607,6 +680,14 @@
     (set! (.module s) module)
     ; before any edit can arrive, or any thread of the program can race one
     (rt/ready-gate)
+    (rt/set-realizer! (primitive/fnptr-of realize))
+    (let [(mut worker) (primitive/zeroed thread/Thread)]
+      (if (= (thread/Thread::spawn (mut worker)
+                                   (primitive/fnptr-of compile-later)
+                                   (primitive/cast (ptr i8) 0))
+             (: 0 i32))
+          (do (pthread_detach (.handle worker)) 0)
+          (panic "live.nrepl: the thread that compiles what edits leave for later could not be started")))
     (set! (.finished s) (ArrayList::new [(slice u8)] a))
     (must "live.nrepl: the session's lock could not be made"
           (sync/Mutex::init (field s lock)))

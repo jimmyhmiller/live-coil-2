@@ -22,6 +22,12 @@
         migration!
         land!
         land-of-program!
+        defer!
+        realize!
+        set-realizer!
+        take-deferred!
+        take-deferred-of!
+        Deferred
         Reshape
         was-size
         was-align
@@ -319,3 +325,119 @@
                         (reshape! (.cell self) (data held))
                         (alloc/free-bytes a held 16)
                         0)))))))
+
+; ---- functions compiled when they are called ----------------------------------
+; An edit that changes a type leaves most of the functions that use it to be
+; compiled later: each has a thunk in its cell that asks for the function when
+; it is first called (`realize!`), and the edit queues them (`defer!`) for the
+; program's compiler to work through meanwhile. The compiler is the nREPL
+; server's (`live.nrepl`), which gives this module its `realizer`.
+
+;;; A function left to be compiled: the module it is of and its source.
+(defstruct Deferred [(module (slice u8)) (source (slice u8))])
+
+(defstruct Later
+  [(lock sync/Mutex)
+   (some sync/Condition)
+   (queue (ArrayList Deferred))
+   ; compiles SOURCE as an edit of MODULE: each is where its bytes are and how many
+   (realizer (fnptr (cc/C) [(ptr u8) i64 (ptr u8) i64] i64))
+   (set bool)])
+
+(defn later [] (-> (ptr Later))
+  (primitive/alloc-static Later))
+
+;;; Take the entry AT out of QUEUE; the ones after it move up.
+(defn drop-at! [(queue (ptr (ArrayList Deferred))) (at i64)] (-> i64)
+  (for [i at (- (len (load queue)) 1)]
+    (set! queue i (get (load queue) (+ i 1))))
+  (pop! queue)
+  0)
+
+;;; F compiles what is left for later. Called once, as the program begins to
+;;; serve edits, before any can arrive.
+(defn set-realizer! [(f (fnptr (cc/C) [(ptr u8) i64 (ptr u8) i64] i64))] (-> i64)
+  (let [l (later)]
+    (unless (.set l)
+      (match (sync/Mutex::init (field l lock))
+        (Ok [_] 0)
+        (Err [_] (panic "live: the lock of what is compiled later could not be made")))
+      (match (sync/Condition::init (field l some))
+        (Ok [_] 0)
+        (Err [_] (panic "live: the condition of what is compiled later could not be made")))
+      (set! (.queue l) (ArrayList::new [Deferred] (alloc/malloc-allocator)))
+      (set! (.realizer l) f)
+      (set! (.set l) true)
+      0)
+    0))
+
+;;; SOURCE, a function of MODULE, is to be compiled when the compiler is free.
+(defn defer! [(module (slice u8)) (source (slice u8))] (-> i64)
+  (let [l (later)]
+    (unless (.set l)
+      (panic "live: a function was left to be compiled later, and this program has no compiler: it does not serve edits"))
+    (must "live: the lock of what is compiled later could not be taken" (lock! (field l lock)))
+    (push! (field l queue) (Deferred :module module :source source))
+    (must "live: the compiler could not be told there is work" (notify-all! (field l some)))
+    (must "live: the lock of what is compiled later could not be released"
+          (unlock! (field l lock)))))
+
+;;; Wait for a function left for later and take it.
+(defn take-deferred! [(out (ptr Deferred))] (-> i64)
+  (let [l (later)]
+    (must "live: the lock of what is compiled later could not be taken" (lock! (field l lock)))
+    (loop (if (> (len (.queue l)) 0)
+              (break)
+              (do
+                (must "live: waiting for work failed" (wait! (field l some) (field l lock)))
+                0)))
+    (primitive/store! out (get (.queue l) 0))
+    (drop-at! (field l queue) 0)
+    (must "live: the lock of what is compiled later could not be released"
+          (unlock! (field l lock)))))
+
+;;; Take another function of MODULE left for later, when there is one.
+(defn take-deferred-of! [(module (slice u8)) (out (ptr Deferred))] (-> bool)
+  (let [l (later)
+        (mut found) false]
+    (must "live: the lock of what is compiled later could not be taken" (lock! (field l lock)))
+    (for [i 0 (len (.queue l))]
+      (when (and (not found) (= (.module (get (.queue l) i)) module))
+        (primitive/store! out (get (.queue l) i))
+        (drop-at! (field l queue) i)
+        (set! found true)))
+    (must "live: the lock of what is compiled later could not be released"
+          (unlock! (field l lock)))
+    found))
+
+;;; Compile SOURCE, a function of MODULE whose thunk was called, now. The
+;;; calling thread waits for the compiler as it would wait on a paused
+;;; function: a `steady` body it is in lets edits land meanwhile.
+(defn realize! [(module (slice u8)) (source (slice u8))] (-> i64)
+  (let [l (later)
+        g (ready-gate)
+        self (thread/current-id)
+        held (= (.owner g) self)]
+    (unless (.set l)
+      (panic "live: a function was left to be compiled when it is called, and this program has no compiler: it does not serve edits"))
+    ; it is being compiled now: not again later
+    (must "live: the lock of what is compiled later could not be taken" (lock! (field l lock)))
+    (let [(mut i) 0]
+      (loop (if (>= i (len (.queue l)))
+                (break)
+                (if (= (primitive/cast i64 (data (.source (get (.queue l) i))))
+                       (primitive/cast i64 (data source)))
+                    (do (drop-at! (field l queue) i) 0)
+                    (set! i (+ i 1))))))
+    (must "live: the lock of what is compiled later could not be released"
+          (unlock! (field l lock)))
+    (when held
+      (set! (.owner g) 0)
+      (must "live: the publish lock could not be released" (unlock! (field g lock)))
+      0)
+    (primitive/call-ptr (.realizer l) (data module) (len module) (data source) (len source))
+    (when held
+      (must "live: the publish lock could not be taken" (lock! (field g lock)))
+      (set! (.owner g) self)
+      0)
+    0))
