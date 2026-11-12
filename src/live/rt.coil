@@ -38,6 +38,7 @@
         reshape!
         reshaped
         carried
+        redyn!
         rebuild-map!
         Root
         cell-address
@@ -300,6 +301,22 @@
   (let [slot (primitive/alloc-stack T)]
     (reshape! slot was)
     (primitive/load slot)))
+
+;;; SELF is the trait object at WAS, made again of its trait as it is now. A
+;;; trait object is where its data is and a table of its trait's methods as
+;;; they were when it was made. The first of them is the one `live` gives every
+;;; trait: it makes the object again from its data, and being a live method it
+;;; is, through the table an old object has, the method as it is now.
+(defn redyn! [(self (ptr u8)) (was (ptr u8))] (-> i64)
+  (let [data (primitive/load (primitive/cast (ptr (ptr u8)) was))
+        table
+          (primitive/load (primitive/cast (ptr (ptr u8))
+                                          (primitive/cast i64 (+ (primitive/cast i64 was) 8))))]
+    (if (= (primitive/cast i64 table) 0)
+        (do (mem/copy self was 16) 0)
+        (let [again
+                (primitive/load (primitive/cast (ptr (fnptr (cc/C) [(ptr u8) (ptr u8)] i64)) table))]
+          (again data self)))))
 
 ;;; HELD, a value as the program held it before the edit, as a T is now. T is
 ;;; whatever the place the answer goes to takes: a variant of a generic sum

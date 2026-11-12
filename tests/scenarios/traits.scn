@@ -1,0 +1,106 @@
+;;@ scenario trait.methods: a trait gains a method, loses one and has one's signature changed; each impl is declared again, in whatever module it is, and what uses the trait is compiled again or paused
+;;@ module shapes
+(module shapes) (import "live")
+(import "coil.primitive" :as primitive)
+(deftrait Area [Self] (area [(s (ptr Self))] (-> i64)) (label [(s (ptr Self))] (-> i64)))
+(defstruct Square [(side i64)])
+(impl Area Square (area [(s (ptr Square))] (-> i64) (* (.side s) (.side s))) (label [(s (ptr Square))] (-> i64) 4))
+(defn measure [(T Area)] [(s (ptr T))] (-> i64) (+ (area s) (label s)))
+(defn square [] (-> i64) (let [(mut q) (Square :side 3)] (measure (mut q))))
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "shapes" :as shapes)
+(defstruct Rect [(w i64) (h i64)])
+(impl shapes/Area Rect (area [(r (ptr Rect))] (-> i64) (* (.w r) (.h r))) (label [(r (ptr Rect))] (-> i64) 40))
+(defn rect [] (-> i64) (let [(mut r) (Rect :w 2 :h 5)] (shapes/measure (mut r))))
+(defn labelled [] (-> i64) (let [(mut r) (Rect :w 2 :h 5)] (shapes/label (mut r))))
+;;@ expect (shapes/square) = 13
+;;@ expect (rect) = 50
+;;@ edit
+(module shapes)
+(deftrait Area [Self] (area [(s (ptr Self))] (-> i64)))
+(defn measure [(T Area)] [(s (ptr T))] (-> i64) (area s))
+;;@ reports (changed Area)
+;;@ reports (paused labelled
+;;@ expect (shapes/square) = 9
+;;@ expect (rect) = 10
+;;@ reject live: `(impl Area Square)` of the module `shapes` has no `sides`
+(module shapes)
+(deftrait Area [Self] (area [(s (ptr Self))] (-> i64)) (sides [(s (ptr Self))] (-> i64)))
+;;@ expect (rect) = 10
+;;@ edit
+(module shapes)
+(deftrait Area [Self] (area [(s (ptr Self)) (scale i64)] (-> i64)) (sides [(s (ptr Self))] (-> i64)))
+(impl Area Square (area [(s (ptr Square)) (scale i64)] (-> i64) (* scale (* (.side s) (.side s)))) (sides [(s (ptr Square))] (-> i64) 4))
+(defn measure [(T Area)] [(s (ptr T))] (-> i64) (+ (area s 2) (sides s)))
+(module app)
+(impl shapes/Area Rect (area [(r (ptr Rect)) (scale i64)] (-> i64) (* scale (* (.w r) (.h r)))) (sides [(r (ptr Rect))] (-> i64) 4))
+;;@ reports (changed Area)
+;;@ expect (shapes/square) = 22
+;;@ expect (rect) = 24
+;;@ reject live does not support deleting a trait yet
+(module shapes)
+(live/delete Area)
+;;@ expect (rect) = 24
+
+;;@ scenario trait.objects: a trait object the program holds, in a global, a struct, a list or an option, is made again when its trait changes: it is the object it was, of the trait as it is now
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use *)
+(import "coil.var" :use [Var var-static])
+(deftrait Speak [Self] (speak [(self (ptr Self))] (-> i64)))
+(defstruct Dog [(age i64)])
+(defstruct Cat [(lives i64) (name i64)])
+(impl Speak Dog (speak [(self (ptr Dog))] (-> i64) (.age self)))
+(impl Speak Cat (speak [(self (ptr Cat))] (-> i64) (* 10 (.lives self))))
+(defstruct Kennel [(first (dyn Speak)) (n i64)])
+(def dog (var-static Dog (Dog :age 3)))
+(def cat (var-static Cat (Cat :lives 9 :name 1)))
+(def pet (Var :cell (primitive/alloc-static (dyn Speak))))
+(def kennel (Var :cell (primitive/alloc-static Kennel)))
+(def pets (Var :cell (primitive/alloc-static (ArrayList (dyn Speak)))))
+(def maybe (Var :cell (primitive/alloc-static (Option (dyn Speak)))))
+(defn fill [] (-> i64)
+  (primitive/store! (.cell pet) (primitive/make-dyn Speak (.cell dog)))
+  (primitive/store! (.cell kennel) (Kennel :first (primitive/make-dyn Speak (.cell cat)) :n 2))
+  (primitive/store! (.cell pets) (ArrayList::new [(dyn Speak)] (malloc-allocator)))
+  (push! (.cell pets) (primitive/make-dyn Speak (.cell dog)))
+  (push! (.cell pets) (primitive/make-dyn Speak (.cell cat)))
+  (primitive/store! (.cell maybe) (Some (primitive/make-dyn Speak (.cell cat))))
+  0)
+(defn heard [] (-> i64)
+  (+ (speak (primitive/load (.cell pet)))
+     (+ (speak (.first (.cell kennel)))
+        (+ (.n (.cell kennel))
+           (+ (speak (get (primitive/load (.cell pets)) 0))
+              (+ (speak (get (primitive/load (.cell pets)) 1))
+                 (match (primitive/load (.cell maybe)) (Some [p] (speak p)) (None [] 0))))))))
+;;@ expect (fill) = 0
+;;@ expect (heard) = 278
+;;@ edit
+(module app)
+(deftrait Speak [Self] (loud [(self (ptr Self))] (-> i64)) (speak [(self (ptr Self))] (-> i64)))
+(impl Speak Dog (loud [(self (ptr Dog))] (-> i64) 1000) (speak [(self (ptr Dog))] (-> i64) (.age self)))
+(impl Speak Cat (loud [(self (ptr Cat))] (-> i64) 2000) (speak [(self (ptr Cat))] (-> i64) (* 10 (.lives self))))
+(defn louds [] (-> i64)
+  (+ (loud (primitive/load (.cell pet)))
+     (+ (loud (.first (.cell kennel)))
+        (+ (loud (get (primitive/load (.cell pets)) 0))
+           (+ (loud (get (primitive/load (.cell pets)) 1))
+              (match (primitive/load (.cell maybe)) (Some [p] (loud p)) (None [] 0)))))))
+;;@ reports (changed Speak)
+;;@ expect (heard) = 278
+;;@ expect (louds) = 8000
+;;@ edit
+(module app)
+(deftrait Speak [Self] (speak [(self (ptr Self))] (-> i64)) (quiet [(self (ptr Self))] (-> i64)) (loud [(self (ptr Self))] (-> i64)))
+(impl Speak Dog (loud [(self (ptr Dog))] (-> i64) 1000) (quiet [(self (ptr Dog))] (-> i64) 1) (speak [(self (ptr Dog))] (-> i64) (.age self)))
+(impl Speak Cat (loud [(self (ptr Cat))] (-> i64) 2000) (quiet [(self (ptr Cat))] (-> i64) 2) (speak [(self (ptr Cat))] (-> i64) (* 10 (.lives self))))
+(defn quiets [] (-> i64) (+ (quiet (primitive/load (.cell pet))) (quiet (.first (.cell kennel)))))
+;;@ reports (changed Speak)
+;;@ expect (heard) = 278
+;;@ expect (louds) = 8000
+;;@ expect (quiets) = 3

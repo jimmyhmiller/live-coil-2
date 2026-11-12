@@ -47,8 +47,8 @@ the server):
 - An expression runs on a thread of its own and replies with its value as `{}`
   prints it.
 - A refused edit replies `eval-error` with `ex` its category: `does-not-compile`
-  with Coil's diagnostic, or `not-implemented` for a change to a trait, alias,
-  global or constant the program already defines. When the
+  with Coil's diagnostic, or `not-implemented` for a change to an alias or a
+  constant the program already defines. When the
   program's state file is missing or is another build's, every `eval` replies
   `state-unavailable` and says where it looked.
 
@@ -124,6 +124,27 @@ as `(deferred f)`. Each of those is compiled when it is first called, or when
 the nREPL server's own thread gets to it, a module's together; one that no
 longer typechecks is paused then, which the program says on standard error. A
 program that does not serve edits compiles everything in the edit.
+
+### Changing a trait
+
+Send the trait again as it is to be. It is declared again, and with it every
+impl the program has of it, in whatever module each is.
+
+- A method the trait loses goes from each impl; what called it is paused.
+- A method the trait gains, or one whose signature changes, needs each impl to
+  have it: the edit sends those impls too, in their own modules
+  (`(module shapes) (deftrait …) (impl …) (module app) (impl …)`). An edit that
+  leaves an impl without a method the trait has is rejected and names the impl.
+- A function that uses the trait, in a bound or through a trait object, is
+  compiled again, or paused.
+- A trait object the program holds, `(dyn Trait)`, in a global, a struct, a
+  list or any other generic, is made again: it is the object it was, of the
+  trait as it is now. `live` gives each trait of one parameter a first method
+  of its own for this, which each impl gets with it.
+
+Deleting a trait (`(live/delete Trait)`) is refused as `not-implemented`.
+
+An edit may write several modules. One entry, `(live/commit)`, lands all of it.
 
 ### The demo
 

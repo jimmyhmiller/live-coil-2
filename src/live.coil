@@ -59,7 +59,9 @@
         migrate
         init
         becomes
-        eager)
+        eager
+        dyn-again
+        dyn-never)
 
 ;;; The transaction entry of an edit. The transform replaces it with the edit's
 ;;; cell updates.
@@ -70,6 +72,18 @@
 ;;; defined. A live function that calls it no longer typechecks, and is paused.
 (defn delete [(name Code)] (-> Code)
   (primitive/error "live/delete is a top-level form of a submission whose entry is (live/commit)"))
+
+;;; What the method `live` gives every trait does (`again-method`): the trait
+;;; object at OUT is SELF as a TRAIT, of TRAIT as it is when this is compiled.
+(defn dyn-again [(trait Code) (self Code) (out Code)] (-> Code)
+  `(do
+     (primitive/store! (primitive/cast (ptr (dyn ~trait)) ~out) (primitive/make-dyn ~trait ~self))
+     0))
+
+;;; What that method does in a generic impl, which has no trait objects: it is
+;;; never called.
+(defn dyn-never [] (-> Code)
+  `(panic "live: a generic impl has no trait objects, and one was asked to make its own again"))
 
 ;;; `(live/steady BODY…)`: no edit lands while BODY runs. An edit sent meanwhile
 ;;; lands when BODY ends, or when its thread parks on a paused function. A
@@ -1093,12 +1107,16 @@
 
 (defn lower-deletion! [(l (ptr Lowering)) (entries (ptr Table)) (f Code)] (-> i64)
   (let [name (primitive/code-nth f 1)
-        known (entry-of entries (.module l) name)]
-    (if (not (entry? known))
+        known (entry-of entries (.module l) name)
+        type (records-get (.types l) (key-of (.module l) name))]
+    (cond (and (entry? type) (trait-form? (primitive/code-nth type 2)))
+            (delete-trait! l entries name)
+          (not (entry? known))
         (do
           (primitive/report f
-                            "live/delete: this module has no live function by that name")
+                            "live/delete: this module has no live function or trait by that name")
           0)
+          :else
         (do
           (primitive/code-list-push! (.out l) `(retire-defn ~name))
           (primitive/code-list-push! (.out l)
@@ -1255,7 +1273,9 @@
                     (if again
                         (primitive/code-list-push! (.recheck l)
                                                    `(~module ~implementation ~key))
-                        (primitive/code-list-push! (.report l) `(redefined ~name)))
+                        (unless (again-name? name)
+                          (primitive/code-list-push! (.report l) `(redefined ~name))
+                          0))
                     0)
                   (do
                     (when (entry? e)
@@ -1274,10 +1294,12 @@
                                                         definition))
                     (primitive/code-list-push! (.out l)
                                                (method-type cell definition))
-                    (primitive/code-list-push! (.report l)
-                                               (if (entry? e)
-                                                   `(retyped ~name)
-                                                   `(defined ~name)))
+                    (unless (again-name? name)
+                      (primitive/code-list-push! (.report l)
+                                                 (if (entry? e)
+                                                     `(retyped ~name)
+                                                     `(defined ~name)))
+                      0)
                     0))
               (primitive/code-list-push! stubs (method-stub cell definition))
               (entries-put! entries
@@ -1393,11 +1415,19 @@
     (Some [position] (get (.items r) position))
     (None [] `())))
 
+;;; R's records: those it still has (`records-drop!`).
 (defn records-list [(r (ptr Records))] (-> Code)
   (let [out (primitive/code-list-new)]
     (for [i 0 (len (.items r))]
-      (primitive/code-list-push! out (get (.items r) i)))
+      (when (entry? (get (.items r) i))
+        (primitive/code-list-push! out (get (.items r) i))))
     (primitive/code-list-done out)))
+
+;;; R no longer has a record of KEY.
+(defn records-drop! [(r (ptr Records)) (key (slice u8))] (-> i64)
+  (match (get (.index r) key)
+    (Some [position] (do (set! (mut (.items r)) position `()) 0))
+    (None [] 0)))
 
 (defn derive-form? [(f Code)] (-> bool)
   (and (primitive/code-list? f)
@@ -1435,13 +1465,15 @@
             (load found))
         :else false))
 
-;;; Whether F, an impl or a derive, names a struct this submission changes.
+;;; Whether F, an impl or a derive, names a struct or sum this submission
+;;; changes, or is an impl of a trait it changes.
 (defn names-changed? [(l (ptr Lowering)) (f Code)] (-> bool)
   (let [(mut found) false
         header (form-header f)]
     (for [i 0 (len (load (.changed l)))]
-      (when (names-type? `(~@(reload/rr-body header 1 (primitive/code-count header)))
-                         (get (load (.changed l)) i))
+      (when (or (names-type? `(~@(reload/rr-body header 1 (primitive/code-count header)))
+                             (get (load (.changed l)) i))
+                (impl-of-trait? l (.module l) f (get (load (.changed l)) i)))
         (set! found true)
         0))
     (load found)))
@@ -1508,14 +1540,15 @@
                                                     1
                                                     (primitive/code-count header)))
                                 wanted))
-          (cond (and home (impl-form? form)) (lower-impl! l entries form true)
+          (cond (and home (impl-form? form))
+                  (lower-impl! l entries (with-again l module form) true)
                 home
                   (do
                     (primitive/code-list-push! (.out l) (written-at form name))
                     0)
                 (impl-form? form)
                   (let [(mut there) (lowering-there l module)]
-                    (lower-impl! (mut there) entries form true)
+                    (lower-impl! (mut there) entries (with-again l module form) true)
                     (there-done! l (mut there) (primitive/code-nth form 0)))
                 :else
                   (do
@@ -1560,34 +1593,42 @@
 (defn qualified-symbol [(anchor Code) (q (slice u8))] (-> Code)
   (primitive/syntax->datum (primitive/datum->syntax anchor q)))
 
-;;; How MODULE imports the module PATH: `(ALIAS USE)` of each import of it,
-;;; ALIAS its `:as` name or `()` and USE its `:use`, `*` or a vector, or `()`.
-(defn imports-of [(module Code) (path (slice u8))] (-> Code)
-  (let [header
-          (match (primitive/module-header module)
-            (primitive/Answer [forms] forms)
-            (primitive/NotInProgram [] `())
-            (primitive/NoProgram [] `()))
-        out (primitive/code-list-new)]
-    (for [i 0 (primitive/code-count header)]
-      (let [f (primitive/code-nth header i)]
-        (when (and (primitive/code-list? f)
-                   (>= (primitive/code-count f) 2)
-                   (= (primitive/code-source (primitive/code-nth f 0)) "import")
-                   (primitive/code-string? (primitive/code-nth f 1))
-                   (= (primitive/code-str (primitive/code-nth f 1)) path))
-          (let [(mut alias) `()
-                (mut use) `()]
-            (for [k 2 (- (primitive/code-count f) 1)]
-              (when (primitive/code-keyword? (primitive/code-nth f k))
-                (cond (= (primitive/code-source (primitive/code-nth f k)) ":as")
-                        (do (set! alias (primitive/code-nth f (+ k 1))) 0)
-                      (= (primitive/code-source (primitive/code-nth f k)) ":use")
-                        (do (set! use (primitive/code-nth f (+ k 1))) 0)
-                      :else 0)
-                0))
-            (primitive/code-list-push! out `(~(load alias) ~(load use))))
-          0)))
+;;; Add to OUT how each import among FORMS that is of the module PATH names
+;;; it: `(ALIAS USE)`, ALIAS its `:as` name or `()` and USE its `:use`, `*` or
+;;; a vector, or `()`.
+(defn imports-among! [(out CodeBuilder) (forms Code) (path (slice u8))] (-> i64)
+  (for [i 0 (primitive/code-count forms)]
+    (let [f (primitive/code-nth forms i)]
+      (when (and (primitive/code-list? f)
+                 (>= (primitive/code-count f) 2)
+                 (= (primitive/code-source (primitive/code-nth f 0)) "import")
+                 (primitive/code-string? (primitive/code-nth f 1))
+                 (= (primitive/code-str (primitive/code-nth f 1)) path))
+        (let [(mut alias) `()
+              (mut use) `()]
+          (for [k 2 (- (primitive/code-count f) 1)]
+            (when (primitive/code-keyword? (primitive/code-nth f k))
+              (cond (= (primitive/code-source (primitive/code-nth f k)) ":as")
+                      (do (set! alias (primitive/code-nth f (+ k 1))) 0)
+                    (= (primitive/code-source (primitive/code-nth f k)) ":use")
+                      (do (set! use (primitive/code-nth f (+ k 1))) 0)
+                    :else 0)
+              0))
+          (primitive/code-list-push! out `(~(load alias) ~(load use))))
+        0)))
+  0)
+
+;;; How MODULE imports the module PATH (`imports-among!`): as the program has
+;;; it, and as L's edit writes it when MODULE is the one L lowers.
+(defn imports-of [(l (ptr Lowering)) (module Code) (path (slice u8))] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (imports-among! out
+                    (match (primitive/module-header module)
+                      (primitive/Answer [forms] forms)
+                      (primitive/NotInProgram [] `())
+                      (primitive/NoProgram [] `()))
+                    path)
+    (when (same-text? module (.module l)) (imports-among! out (.forms l) path) 0)
     (primitive/code-list-done out)))
 
 ;;; Whether the name TEXT, written in MODULE, is the type Q, a qualified name:
@@ -1605,7 +1646,7 @@
     (cond (not (= (last-part text) short)) false
           (= text q) true
           (>= (load slash) 0)
-            (let [imports (imports-of module own)
+            (let [imports (imports-of l module own)
                   (mut found) false]
               (for [i 0 (primitive/code-count imports)]
                 (let [alias (primitive/code-nth (primitive/code-nth imports i) 0)]
@@ -1621,7 +1662,7 @@
                                (primitive/code-str (primitive/code-source module) " " short)))
             false
           :else
-            (let [imports (imports-of module own)
+            (let [imports (imports-of l module own)
                   (mut found) false]
               (for [i 0 (primitive/code-count imports)]
                 (let [use (primitive/code-nth (primitive/code-nth imports i) 1)]
@@ -1676,6 +1717,12 @@
                                                "--was-"
                                                (primitive/int->str (primitive/code-session-submission)))))
 
+;;; Whether Q, a qualified name, is a trait the program has.
+(defn trait-name? [(l (ptr Lowering)) (q (slice u8))] (-> bool)
+  (let [record
+          (records-get (.types l) (primitive/code-str (module-of-name q) " " (last-part q)))]
+    (and (entry? record) (trait-form? (primitive/code-nth record 2)))))
+
 ;;; The name the values of the type Q, a qualified name, are read under as
 ;;; they were before this edit, as any module may write it.
 (defn was-qualified [(anchor Code) (q (slice u8))] (-> Code)
@@ -1693,7 +1740,8 @@
   (cond (primitive/code-sym? form)
           (let [text (primitive/code-source form)
                 at (denoted l (.module l) text names)]
-            (if (>= at 0)
+            ; a trait has no layout: a trait object of it is two words, as it was
+            (if (and (>= at 0) (not (trait-name? l (get (load names) at))))
                 (was-qualified anchor (get (load names) at))
                 (primitive/datum->syntax anchor text)))
         (or (primitive/code-list? form) (primitive/code-vector? form))
@@ -1726,6 +1774,7 @@
                   (primitive/code-source (qualified (primitive/code-nth record 0)
                                                     (primitive/code-nth record 1)))]
             (when (and (not (named? (mut out) other))
+                       (not (trait-form? (primitive/code-nth record 2)))
                        (mentions-types? l
                                         (type-body (primitive/code-nth record 2))
                                         (primitive/code-nth record 0)
@@ -2118,41 +2167,8 @@
         (mut laid) (ArrayList::new [(slice u8)] (malloc-allocator))]
     ; every type is laid out, and its impls declared again, before anything
     ; that uses one is looked at: a method is its impl's, however many of the
-    ; types it reads. Each is laid out in the module it is of.
-    (for [i 0 (len names)]
-      (let [q (get names i)
-            own (= i 0)
-            this (if own name (primitive/datum->syntax name (last-part q)))
-            where (primitive/code-str (module-of-name q) " " (last-part q))
-            record (records-get (.types l) where)
-            module (primitive/code-nth record 0)
-            home (same-text? module (.module l))
-            key (primitive/code-str "type " where)
-            ; a type this edit changes itself is laid out where it is written
-            elsewhere (and (not own) (named? (.changed l) q))]
-        (unless (or elsewhere
-                    (match (get (load (.handled l)) key)
-                      (Some [_] true)
-                      (None [] false)))
-          (set! (.handled l) key 1)
-          (let [old (primitive/code-nth record 2)
-                new (if own f (written-at old name))]
-            (if home
-                (do
-                  (if (sum-form? old)
-                      (reshape-sum! l this old new (mut names))
-                      (reshape-struct! l this old new (mut names)))
-                  (records-put! (.types l) where `(~module ~this ~new))
-                  (declare-again! l entries this))
-                (let [(mut there) (lowering-there l module)]
-                  (if (sum-form? old)
-                      (reshape-sum! (mut there) this old new (mut names))
-                      (reshape-struct! (mut there) this old new (mut names)))
-                  (records-put! (.types l) where `(~module ~this ~new))
-                  (declare-again! (mut there) entries this)
-                  (there-done! l (mut there) this)))
-            (push! (mut laid) q)
-            0))))
+    ; types it reads
+    (lay-out! l entries name f (mut names) 0 (mut laid))
     (for [i 0 (len laid)]
       (let [q (get laid i)
             this (primitive/datum->syntax name (last-part q))
@@ -2168,7 +2184,12 @@
 ;;; one. What a pointer or a slice points at is not held.
 (defn holds-by-value? [(argument Code) (qualified (ptr (ArrayList (slice u8))))]
   (-> bool)
-  (cond (primitive/code-sym? argument) (named? qualified (primitive/code-source argument))
+  (cond (primitive/code-sym? argument)
+          (let [text (primitive/code-source argument)]
+            ; the compiler writes a trait object's type as the struct it is
+            (or (named? qualified text)
+                (and (ends-with text "-dyn")
+                     (named? qualified (subslice text 0 (- (len text) 4))))))
         (and (primitive/code-list? argument) (> (primitive/code-count argument) 0))
           (let [head (primitive/code-source (primitive/code-nth argument 0))
                 (mut found) false]
@@ -2185,19 +2206,23 @@
 ;;; ARGUMENT, a type argument as the compiler writes it, as it was before this
 ;;; edit and written where ANCHOR is: each changed type, one of the qualified
 ;;; names NAMES, under the name its values are read by as they were.
-(defn was-argument [(argument Code)
+(defn was-argument [(l (ptr Lowering))
+                    (argument Code)
                     (names (ptr (ArrayList (slice u8))))
                     (anchor Code)] (-> Code)
   (cond (primitive/code-sym? argument)
           (let [text (primitive/code-source argument)]
-            (if (named? names text)
-                (was-qualified anchor text)
-                (primitive/datum->syntax anchor text)))
+            (cond (and (named? names text) (not (trait-name? l text))) (was-qualified anchor text)
+                  ; a trait object's type, as it is written
+                  (and (ends-with text "-dyn") (trait-name? l (subslice text 0 (- (len text) 4))))
+                    `(~(primitive/datum->syntax anchor "dyn")
+                        ~(primitive/datum->syntax anchor (subslice text 0 (- (len text) 4))))
+                  :else (primitive/datum->syntax anchor text)))
         (or (primitive/code-list? argument) (primitive/code-vector? argument))
           (let [out (primitive/code-list-new)]
             (for [i 0 (primitive/code-count argument)]
               (primitive/code-list-push! out
-                                         (was-argument (primitive/code-nth argument i) names anchor)))
+                                         (was-argument l (primitive/code-nth argument i) names anchor)))
             (if (primitive/code-vector? argument)
                 (primitive/code-nth `([~@(primitive/code-list-done out)]) 0)
                 (primitive/code-list-done out)))
@@ -2391,11 +2416,11 @@
                     key (primitive/code-source arguments)]
                 (when (match (get said key) (Some [_] false) (None [] true))
                   (set! (mut said) key 1)
-                  (let [now `(~head ~@(was-argument arguments (no-types) name))]
+                  (let [now `(~head ~@(was-argument l arguments (no-types) name))]
                     (retire-instance-reshape! l impls now)
                     (primitive/code-list-push! out
                                                `(~now
-                                                   (~mirror ~@(was-argument arguments names name)))))
+                                                   (~mirror ~@(was-argument l arguments names name)))))
                   0))
               0)))
         (primitive/code-list-done out))))
@@ -2520,8 +2545,8 @@
               (set! (mut said) key 1)
               (let [candidates
                       (generics-named short (= (primitive/code-int (primitive/code-nth item 1)) 3))
-                    now-arguments (was-argument arguments (no-types) anchor)
-                    was-arguments (was-argument arguments names anchor)]
+                    now-arguments (was-argument l arguments (no-types) anchor)
+                    was-arguments (was-argument l arguments names anchor)]
                 (for [c 0 (primitive/code-count candidates)]
                   (let [generic (primitive/code-source (primitive/code-nth candidates c))
                         head (primitive/datum->syntax anchor generic)
@@ -2632,6 +2657,302 @@
                             `(~(.module l) ~name ~f))
               0))))
 
+; ---- traits ---------------------------------------------------------------------
+; `(deftrait NAME [Self] OPTION… (METHOD PARAMS RET)…)`. An edit to a trait
+; retires it and declares it again, and with it every impl the program has of
+; it, in whatever module each is: an impl the edit writes is declared as
+; written, and any other from its accepted source, without the methods the
+; trait no longer has. An impl that lacks a method the trait has now is not
+; an impl of it, and the edit that leaves one so is rejected. What uses the
+; trait is compiled again, or paused.
+
+(defn trait-form? [(f Code)] (-> bool)
+  (and (primitive/code-list? f)
+       (>= (primitive/code-count f) 3)
+       (= (primitive/code-source (primitive/code-nth f 0)) "deftrait")
+       (primitive/code-sym? (primitive/code-nth f 1))))
+
+;;; Whether X, a part of a trait or an impl, is a method's: a name, then its
+;;; parameters.
+(defn method-part? [(x Code)] (-> bool)
+  (and (primitive/code-list? x)
+       (>= (primitive/code-count x) 2)
+       (primitive/code-sym? (primitive/code-nth x 0))
+       (primitive/code-vector? (primitive/code-nth x 1))))
+
+;;; Whether FORM, of MODULE, is an impl of the trait Q, a qualified name.
+(defn impl-of-trait? [(l (ptr Lowering)) (module Code) (form Code) (q (slice u8))] (-> bool)
+  (and (impl-form? form)
+       (not (inherent? form))
+       (let [trait (primitive/code-nth form (impl-header-at form))]
+         (and (primitive/code-sym? trait)
+              (denotes? l module (primitive/code-source trait) q)))))
+
+;;; Whether the trait or impl F has a method named NAME.
+(defn has-method? [(f Code) (name (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (for [i 2 (primitive/code-count f)]
+      (let [part (primitive/code-nth f i)]
+        (when (and (method-part? part)
+                   (= (primitive/code-source (primitive/code-nth part 0)) name))
+          (set! found true)
+          0)))
+    (load found)))
+
+;;; IMPL, an impl of MODULE the program has, as an impl of TRAIT as it is to
+;;; be: without the methods TRAIT no longer has. An impl that lacks a method
+;;; TRAIT has now is reported at TRAIT.
+(defn fit-impl [(module Code) (impl Code) (trait Code)] (-> Code)
+  (let [out (primitive/code-list-new)
+        first (impl-methods-at impl)]
+    (for [i 0 (primitive/code-count impl)]
+      (let [part (primitive/code-nth impl i)]
+        (when (or (< i first)
+                  (not (method-part? part))
+                  (has-method? trait (primitive/code-source (primitive/code-nth part 0))))
+          (primitive/code-list-push! out part))))
+    (for [i 2 (primitive/code-count trait)]
+      (let [part (primitive/code-nth trait i)]
+        (when (and (method-part? part)
+                   (not (has-method? impl (primitive/code-source (primitive/code-nth part 0)))))
+          (primitive/report part
+                            (primitive/code-str "live: `"
+                                                (primitive/code-source (form-header impl))
+                                                "` of the module `"
+                                                (primitive/code-source module)
+                                                "` has no `"
+                                                (primitive/code-source (primitive/code-nth part 0))
+                                                "`: an edit that gives a trait a method sends each impl of the trait with it"))
+          0)))
+    (primitive/code-list-done out)))
+
+;;; The name of the method `live` gives the trait NAME: the one that makes a
+;;; trait object again (`live.rt/redyn!`).
+(defn again-name [(name Code)] (-> Code)
+  (primitive/datum->syntax name (primitive/code-str (primitive/code-source name) "--live-again")))
+
+;;; Whether NAME is such a method's.
+(defn again-name? [(name Code)] (-> bool)
+  (ends-with (primitive/code-source name) "--live-again"))
+
+;;; Whether the trait F gets the method: one of `Self` alone. A trait with
+;;; other parameters has no trait objects.
+(defn again-trait? [(f Code)] (-> bool)
+  (and (primitive/code-vector? (primitive/code-nth f 2))
+       (= (primitive/code-count (primitive/code-nth f 2)) 1)))
+
+;;; The trait F as the program has it: with the method that makes a trait
+;;; object again before its own, so that it is the first in every table of
+;;; the trait's methods, whatever the trait's own are.
+(defn lowered-trait [(f Code)] (-> Code)
+  (if (not (again-trait? f))
+      f
+      (let [(mut at) (primitive/code-count f)
+            name (primitive/code-nth f 1)
+            self (primitive/code-nth (primitive/code-nth f 2) 0)]
+        (for [i 3 (primitive/code-count f)]
+          (when (and (= (load at) (primitive/code-count f))
+                     (method-part? (primitive/code-nth f i)))
+            (set! at i)
+            0))
+        `(~@(reload/rr-body f 0 (load at))
+            (~(again-name name) [(~(primitive/datum->syntax name "self") (ptr ~self))
+                                 (~(primitive/datum->syntax name "out") (ptr u8))]
+                                (-> i64))
+            ~@(reload/rr-body f (load at) (primitive/code-count f))))))
+
+;;; The record of the live trait that IMPL, of MODULE, is an impl of, or `()`.
+(defn trait-of-impl [(l (ptr Lowering)) (module Code) (impl Code)] (-> Code)
+  (let [(mut found) `()]
+    (when (and (impl-form? impl) (not (inherent? impl)))
+      (let [all (records-list (.types l))]
+        (for [i 0 (primitive/code-count all)]
+          (let [record (primitive/code-nth all i)]
+            (when (and (trait-form? (primitive/code-nth record 2))
+                       (impl-of-trait? l
+                                       module
+                                       impl
+                                       (primitive/code-source (qualified (primitive/code-nth record 0)
+                                                                         (primitive/code-nth record 1)))))
+              (set! found record)
+              0))))
+      0)
+    (load found)))
+
+;;; IMPL, of MODULE, with the method `live` gives its trait: the object is its
+;;; data as that trait, of the trait as it is when the method is compiled.
+(defn with-again [(l (ptr Lowering)) (module Code) (impl Code)] (-> Code)
+  (let [record (trait-of-impl l module impl)]
+    (if (or (not (entry? record)) (not (again-trait? (primitive/code-nth record 2))))
+        impl
+        (let [at (impl-header-at impl)
+              trait (primitive/code-nth impl at)
+              type (primitive/code-nth impl (+ at 1))
+              first (impl-methods-at impl)
+              self (primitive/datum->syntax trait "self")
+              out (primitive/datum->syntax trait "out")]
+          `(~@(reload/rr-body impl 0 first)
+              (~(again-name (primitive/code-nth record 1)) [(~self (ptr ~type)) (~out (ptr u8))]
+                                                           (-> i64)
+                                                           ~(if (= at 2)
+                                                                `(~(primitive/datum->syntax trait
+                                                                                            "live.dyn-never"))
+                                                                `(~(primitive/datum->syntax trait
+                                                                                            "live.dyn-again")
+                                                                    ~trait
+                                                                    ~self
+                                                                    ~out)))
+              ~@(reload/rr-body impl first (primitive/code-count impl)))))))
+
+;;; Lay out anew, each in its own module, the types NAMES from FIRST on: the
+;;; qualified names an edit to NAME of L's module changes. F is the edit's
+;;; own definition of the first of them, when FIRST is 0. The names of those
+;;; laid out are added to LAID.
+(defn lay-out! [(l (ptr Lowering))
+                (entries (ptr Table))
+                (name Code)
+                (f Code)
+                (names (ptr (ArrayList (slice u8))))
+                (first i64)
+                (laid (ptr (ArrayList (slice u8))))] (-> i64)
+  (for [i first (len (load names))]
+    (let [q (get (load names) i)
+          own (= i 0)
+          this (if own name (primitive/datum->syntax name (last-part q)))
+          where (primitive/code-str (module-of-name q) " " (last-part q))
+          record (records-get (.types l) where)
+          module (primitive/code-nth record 0)
+          home (same-text? module (.module l))
+          key (primitive/code-str "type " where)
+          ; a type this edit changes itself is laid out where it is written
+          elsewhere (and (not own) (named? (.changed l) q))]
+      (unless (or elsewhere
+                  (match (get (load (.handled l)) key)
+                    (Some [_] true)
+                    (None [] false)))
+        (set! (.handled l) key 1)
+        (let [old (primitive/code-nth record 2)
+              new (if own f (written-at old name))]
+          (if home
+              (do
+                (if (sum-form? old)
+                    (reshape-sum! l this old new names)
+                    (reshape-struct! l this old new names))
+                (records-put! (.types l) where `(~module ~this ~new))
+                (declare-again! l entries this))
+              (let [(mut there) (lowering-there l module)]
+                (if (sum-form? old)
+                    (reshape-sum! (mut there) this old new names)
+                    (reshape-struct! (mut there) this old new names))
+                (records-put! (.types l) where `(~module ~this ~new))
+                (declare-again! (mut there) entries this)
+                (there-done! l (mut there) this)))
+          (push! laid q)
+          0))))
+  0)
+
+;;; Lower F, an edit to the trait KNOWN is the program's record of.
+(defn change-trait! [(l (ptr Lowering)) (entries (ptr Table)) (f Code) (known Code)]
+  (-> i64)
+  (let [name (primitive/code-nth f 1)
+        q (primitive/code-source (qualified (.module l) name))
+        kept (records-list (.kept l))
+        ; the trait, then each struct and sum that holds a trait object of it
+        (mut names) (affected-types l name)
+        (mut laid) (ArrayList::new [(slice u8)] (malloc-allocator))
+        self (primitive/gensym)
+        held (primitive/gensym)
+        object `(dyn ~name)]
+    (primitive/code-list-push! (.out l) `(retire-trait ~name))
+    (primitive/code-list-push! (.out l) (lowered-trait f))
+    (records-put! (.types l) (key-of (.module l) name) `(~(.module l) ~name ~f))
+    (for [i 0 (primitive/code-count kept)]
+      (let [record (primitive/code-nth kept i)
+            module (primitive/code-nth record 0)
+            form (primitive/code-nth record 1)]
+        (when (and (impl-of-trait? l module form q)
+                   ; one the edit writes is declared where it is written
+                   (match (get (load (.handled l))
+                               (primitive/code-str "written " (form-key module form)))
+                     (Some [_] false)
+                     (None [] true)))
+          (let [again (fit-impl module form f)]
+            (records-put! (.kept l) (form-key module again) `(~module ~again))
+            (if (same-text? module (.module l))
+                (lower-impl! l entries (with-again l module again) true)
+                (let [(mut there) (lowering-there l module)]
+                  (lower-impl! (mut there) entries (with-again l module again) true)
+                  (there-done! l (mut there) (primitive/code-nth again 0)))))
+          0)))
+    ; A trait object the program holds was made of the trait as it was: each
+    ; is made again, wherever it is held.
+    (when (again-trait? f)
+      (retire-instance-reshape! l
+                                (match (primitive/module-impls (.module l))
+                                  (primitive/Answer [forms] forms)
+                                  (primitive/NotInProgram [] `())
+                                  (primitive/NoProgram [] `()))
+                                object)
+      (primitive/code-list-push! (.out l)
+                                 (instance-reshape object
+                                                   object
+                                                   self
+                                                   held
+                                                   `(rt/redyn! (primitive/cast (ptr u8) ~self)
+                                                               (primitive/cast (ptr u8) ~held))))
+      (lay-out! l entries name `() (mut names) 1 (mut laid))
+      ; An object is made again by its impl's method as the edit leaves it, so
+      ; what the globals hold is carried over once the edit's cells are
+      ; written, where its other code runs.
+      (let [first (.relays l)]
+        (set! (.relays l) (.migrations l))
+        (reshape-globals! l entries name (qualified (.module l) name) (mut names))
+        ; a global that holds a trait object depends on the struct one is
+        (reshape-globals! l
+                          entries
+                          name
+                          (qualified-symbol name (primitive/code-str q "-dyn"))
+                          (mut names))
+        (for [i 0 (len laid)]
+          (let [held-by (get laid i)
+                this (primitive/datum->syntax name (last-part held-by))
+                target (qualified-symbol name held-by)]
+            (recheck-dependents! l entries target this (mut names))
+            (reshape-globals! l entries name target (mut names))))
+        (set! (.relays l) first))
+      (rebuild-instances! l name (mut names))
+      0)
+    (recheck-dependents! l entries (qualified (.module l) name) name (no-types))
+    (primitive/code-list-push! (.report l) `(changed ~name))
+    0))
+
+;;; Refuse to delete the trait NAME. A function whose signature names the
+;;; trait, in a bound or a trait object, cannot be compiled without it, not
+;;; even as one that waits to be redefined, so there is nothing to leave in
+;;; its place yet.
+(defn delete-trait! [(l (ptr Lowering)) (entries (ptr Table)) (name Code)] (-> i64)
+  (primitive/code-session-condition! (not-implemented))
+  (primitive/report name
+                    (primitive/code-str "live does not support deleting a trait yet: `"
+                                        (primitive/code-source name)
+                                        "` is named in the signatures of functions that would have nothing to become"))
+  0)
+
+(defn lower-trait! [(l (ptr Lowering)) (entries (ptr Table)) (f Code)] (-> i64)
+  (let [name (primitive/code-nth f 1)
+        known (records-get (.types l) (key-of (.module l) name))
+        new
+          (match (get (load (.handled l))
+                      (primitive/code-str "new-trait " (key-of (.module l) name)))
+            (Some [_] true)
+            (None [] false))]
+    (cond new (do (primitive/code-list-push! (.out l) (lowered-trait f)) 0)
+          (entry? known)
+            (if (same-text? (primitive/code-nth known 2) f)
+                0
+                (change-trait! l entries f known))
+          :else (refuse-unsupported! f (unsupported-change (.module l) f)))))
+
 ;;; The text the transaction entry is lowered with where it reports what the
 ;;; edit did; the transform over the checked program puts the report there.
 (defn report-placeholder [] (-> (slice u8))
@@ -2649,7 +2970,11 @@
                     (roots (ptr Records))
                     (compiled (ptr i64))
                     (changed (ptr (ArrayList (slice u8))))
-                    (handled (ptr (HashMap (slice u8) i64)))] (-> Code)
+                    (handled (ptr (HashMap (slice u8) i64)))
+                    ; whether the edit has its entry in a module, and what the
+                    ; entry calls for the modules it is not in
+                    (committing bool)
+                    (calls CodeBuilder)] (-> Code)
   (let [(mut l)
           (Lowering
             :module (primitive/code-nth m 0)
@@ -2701,9 +3026,13 @@
               (impl-form? f)
                 (do
                   (keep-form! (mut l) f)
-                  (lower-impl! (mut l) entries f (names-changed? (mut l) f)))
+                  (lower-impl! (mut l)
+                               entries
+                               (with-again (mut l) (.module l) f)
+                               (names-changed? (mut l) f)))
               (struct-form? f) (lower-struct! (mut l) entries f)
               (sum-form? f) (lower-sum! (mut l) entries f)
+              (trait-form? f) (lower-trait! (mut l) entries f)
               (> (len (unsupported-change (.module l) f)) 0)
                 (refuse-unsupported! f (unsupported-change (.module l) f))
               (derive-form? f)
@@ -2719,9 +3048,29 @@
       (primitive/report (primitive/code-nth m 0)
                         "live: live/migrate is a form of an edit; a program being built has no objects yet")
       0)
-    (when (and (not (commits? m)) (> (.writes l) 0))
+    (when (and (not (commits? m)) (> (.writes l) 0) (not committing))
       (primitive/report (primitive/code-nth m 0)
                         "live: a submission that redefines a live function has the transaction entry (live/commit)")
+      0)
+    ; A module of an edit whose entry is in another: what the edit does here is
+    ; a function of this module, which the entry calls.
+    (when (and (not (commits? m)) committing)
+      (let [publish
+              (primitive/code-str "live--edit-"
+                                  (primitive/int->str (primitive/code-session-submission)))]
+        (primitive/code-list-push! (.out l)
+                                   `(defn* ~(primitive/datum->syntax (.module l) publish) [] (-> i64)
+                                      (do
+                                        ~@(primitive/code-list-done (.relays l))
+                                        ~@(primitive/code-list-done (.updates l))
+                                        ~@(primitive/code-list-done (.migrations l))
+                                        0)))
+        (primitive/code-list-push! calls
+                                   `(~(primitive/datum->syntax (.module l)
+                                                               (primitive/code-str (primitive/code-source (.module l))
+                                                                                   "."
+                                                                                   publish))))
+        0)
       0)
     ; the entry: publish every cell this edit writes, under the gate
     (for [i 1 (primitive/code-count m)]
@@ -2736,6 +3085,7 @@
                                            (rt/publish-begin!)
                                            (rt/epoch! ~(primitive/code-session-submission))
                                            ~@(primitive/code-list-done (.relays l))
+                                           ~@(primitive/code-list-done calls)
                                            ~@(primitive/code-list-done (.updates l))
                                            ~@(primitive/code-list-done (.migrations l))
                                            (rt/publish-end! ~(report-placeholder))
@@ -2807,7 +3157,26 @@
               (when (lowers? m)
                 (for [k 1 (primitive/code-count m)]
                   (let [f (primitive/code-nth m k)]
-                    (when (or (struct-form? f) (sum-form? f))
+                    (when (or (impl-form? f) (derive-form? f))
+                      (set! (mut handled)
+                            (primitive/code-str "written " (form-key (primitive/code-nth m 0) f))
+                            1)
+                      0)
+                    (when (and (trait-form? f)
+                               (not (entry? (records-get (mut types)
+                                                         (key-of (primitive/code-nth m 0)
+                                                                 (primitive/code-nth f 1)))))
+                               (= (len (unsupported-change (primitive/code-nth m 0) f)) 0))
+                      (records-put! (mut types)
+                                    (key-of (primitive/code-nth m 0) (primitive/code-nth f 1))
+                                    `(~(primitive/code-nth m 0) ~(primitive/code-nth f 1) ~f))
+                      (set! (mut handled)
+                            (primitive/code-str "new-trait "
+                                                (key-of (primitive/code-nth m 0)
+                                                        (primitive/code-nth f 1)))
+                            1)
+                      0)
+                    (when (or (struct-form? f) (sum-form? f) (trait-form? f))
                       (let [known
                               (records-get (mut types)
                                            (key-of (primitive/code-nth m 0)
@@ -2821,22 +3190,38 @@
                           0))
                       0)))
                 0)))
-          (for [i 0 (primitive/code-count modules)]
-            (let [m (primitive/code-nth modules i)]
-              (primitive/code-list-push! out
-                                         (if (lowers? m)
-                                             (lower-module m
-                                                           (mut table)
-                                                           recheck
-                                                           report
-                                                           elsewhere
-                                                           (mut types)
-                                                           (mut kept)
-                                                           (mut roots)
-                                                           (mut compiled)
-                                                           (mut changed)
-                                                           (mut handled))
-                                             m))))
+          ; The module the edit's entry is in is lowered last: its entry
+          ; calls what the edit does in the others.
+          (let [(mut lowered) (ArrayList::new [Code] (malloc-allocator))
+                calls (primitive/code-list-new)
+                (mut committing) false]
+            (for [i 0 (primitive/code-count modules)]
+              (push! (mut lowered) (primitive/code-nth modules i))
+              (when (and (lowers? (primitive/code-nth modules i))
+                         (commits? (primitive/code-nth modules i)))
+                (set! committing true)
+                0))
+            (for [pass 0 2]
+              (for [i 0 (primitive/code-count modules)]
+                (let [m (primitive/code-nth modules i)]
+                  (when (and (lowers? m) (= (commits? m) (= pass 1)))
+                    (set! (mut lowered)
+                          i
+                          (lower-module m
+                                        (mut table)
+                                        recheck
+                                        report
+                                        elsewhere
+                                        (mut types)
+                                        (mut kept)
+                                        (mut roots)
+                                        (mut compiled)
+                                        (mut changed)
+                                        (mut handled)
+                                        (load committing)
+                                        calls))
+                    0))))
+            (for [i 0 (len lowered)] (primitive/code-list-push! out (get lowered i))))
           (primitive/code-session-stage! `(~(table-entries (mut table)) ~(primitive/code-list-done recheck)
                                              ~(primitive/code-list-done report)
                                              ~(records-list (mut types))
@@ -2961,8 +3346,10 @@
                                                  (if (= (primitive/code-count error)
                                                         0)
                                                      (do
-                                                       (primitive/code-list-push! report
-                                                                                  `(recompiled ~name))
+                                                       (unless (again-name? name)
+                                                         (primitive/code-list-push! report
+                                                                                    `(recompiled ~name))
+                                                         0)
                                                        f)
                                                      (do
                                                        (primitive/code-list-push! report
