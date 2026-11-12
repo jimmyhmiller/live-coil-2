@@ -27,11 +27,8 @@ ROOT = Path(__file__).resolve().parents[2]
 COIL = os.environ.get("COIL") or shutil.which("coil")
 
 # Programs that cannot be live as written, each with the text its build must
-# stop with. Every struct of a live program carries a header (coexist 3, 7),
-# so a program that asserts the size of a struct it has not frozen with
-# `:layout` is told so by its own assertion (coexist 23, "C layout").
+# stop with. There are none: a live program's types are laid out as written.
 REFUSED = {
-    "layout.coil": "static assertion failed: this one happens to also be 8",
 }
 
 

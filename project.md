@@ -58,86 +58,51 @@ sum. A
 `defn*`, a function that takes or returns `Code`, and a function with a calling
 convention of its own (`:cc`) are compiled as written.
 
-### Changing a struct
+### Changing a struct or a sum
 
-Send the struct again with other fields. The reply says `(changed Point)`, and
-then what became of each function and method that uses the struct:
-`(recompiled area)` when it still typechecks, `(paused sum "…")` when it does
-not. A paused function waits for a definition that does.
+Send the definition again as it is to be. The type is laid out as it is
+written, at whatever size that is, and every value of it the program holds is
+built again: in a global, in a list, inside another struct. Every type of the
+module that names the changed one is laid out again with it.
 
-- The struct's objects stay the size they were, and a field it keeps (same name
-  and type) stays where it was. So the objects the program already holds, in
-  the heap, on a stack, inside other structs and in collections, are objects of
-  the changed struct, and code compiled before the edit and after it read the
-  same ones.
-- A field the edit adds is zero bytes in every object built before the edit.
-  Nothing runs to give it a value.
-- A removed field's bytes are left unused, and a field whose type changes is a
-  new field.
-- Every struct is built with spare room after its fields: 16 bytes, or 8 bytes
-  for every two fields when that is more. That room is all a session has. An
-  edit that needs more is rejected, and so is a field aligned more strictly
-  than the struct was built with; build the program again to get either.
-- Adding a field stops every construction of the struct from typechecking, so
-  the functions that construct it are paused until they are sent again.
-- The impls and derives of the struct are declared again for it. A derive of
-  the struct written in another module is not.
-- A struct that fixes its own layout (`:layout`, `:size`, `:align`), has hidden
-  fields, is generic, or is passed to or returned from an `extern` by value is
-  left exactly as written, and an edit to it is `not-implemented`.
-- A field's type has to be one the program already has: define a new type in
-  one edit and add the field in the next. An edit changes the structs of one
-  module.
-- A struct that is written to a file or a socket as its bytes is bigger in a
-  live build than in a plain one.
+- A field the struct keeps (same name, same type) keeps its value.
+- A field the edit adds, or gives another type, takes what the edit says:
 
-### Changing a sum
+      (defstruct Particle [(x i64) (y i64) (hue i64) (visible Visibility)])
+      (live/init Particle hue 20)
+      (live/init Particle visible (if (.visible old) (Visible) (Hidden)))
 
-Send the sum again with more variants after the ones it has. The variants it
-has stay as they are, in their order, so the values the program holds are the
-values they were. A match that does not cover a new variant is paused; one with
-a default arm is recompiled.
+  `old` is the object as it was. An edit that does not say is rejected: live
+  does not invent a value.
+- A sum goes by its variants' names: a variant that is written as it was is
+  that variant still, wherever it is now in the sum. One the edit removes or
+  gives other fields takes `(live/becomes Shape Square (Box :w side :h side))`,
+  which reads the old variant's fields by name.
+- A function that uses the type is compiled again against it, or paused when
+  it no longer typechecks (a constructor that does not name a new field, a
+  match that does not cover a new variant). Impls and derives are declared
+  again.
+- A global that depends on the type is defined again from its source, and
+  what its cell held is carried into the new one. Defining any global again is
+  an edit like any other: a cell (`var-static`, `alloc-static`) keeps its
+  value, and a constant is what its source says now.
 
-- The sum's values stay the size they were. A new variant that holds more than
-  the sum has room for is rejected: a sum has no spare room of its own, only
-  what its largest variant takes.
-- Changing or removing a variant the sum has is `not-implemented`, and so is
-  any edit to a generic sum.
+What an edit cannot reach, it does not build again:
 
-### Giving existing objects their values
+- a value the program reaches only through a raw pointer (`(ptr T)` fields are
+  copied as pointers). `(live/migrate BODY…)`, code of the edit that runs once
+  as the edit lands, is for those;
+- a value of a generic struct of the program's own that holds the changed type
+  by value (`ArrayList` and `Var` are known; others are copied as bytes);
+- a value in a local of a function that is mid-flight when the edit lands.
+  `(live/steady BODY…)` marks what must see one version of the program, a
+  frame or a request: no edit lands while BODY runs.
 
-A struct says how much spare room its objects have with `:live/room N` (8-byte
-words) where it is defined; without it a struct has room for two words, or half
-as many as it has fields. The objects a program has built cannot grow, so an
-edit that needs more is rejected.
+Types of other modules that hold a changed type, and globals of other modules
+that depend on one, are refused as `not-implemented`.
 
-`(live/migrate BODY…)` is a top-level form of an edit. BODY runs once as the
-edit lands, after its definitions are in place. It is where an edit that adds a
-field gives the objects the program holds their values: Coil's structs are
-values, copied and stored inline, so only the program knows where its objects
-are.
-
-    (defstruct Particle :live/room 4 [(x i64) (y i64) (hue i64)])
-    (live/migrate
-      (for [i 0 (len (load (world)))]
-        (set! (.hue (elem (world) i)) 20)))
-
-`(live/old TYPE FIELD AT)` reads FIELD of the object AT as it was before this
-edit removed it or gave it another type. Use it in the migration of that edit:
-an object keeps the old bytes only until code compiled after the edit builds
-it anew.
-
-`(live/steady BODY…)` marks what must see one version of the program, a frame
-or a request: no edit lands while BODY runs. An edit sent meanwhile lands when
-BODY ends, or where its thread stopped on a paused function. A program without
-it gets edits between any two of its instructions.
-
-- A migration that calls a paused function waits there, as any thread does.
-  The edit that redefines the function has to come over another connection.
-- Program state belongs in a `def`. A function that owns static storage
-  (`alloc-static`) gets new storage when it is recompiled.
-- A struct passed to C by value in a function pointer type written inside a
-  macro is not seen as a C struct: give it `:layout (layout/C)`.
+A migration that calls a paused function waits there, as any thread does; the
+edit that redefines the function has to come over another connection.
 
 ### The demo
 
@@ -145,11 +110,6 @@ it gets edits between any two of its instructions.
 window) and its editor (`demo/editor`): the scene's source, seven steps to
 apply in order (`demo/steps`), and any number in the source drags. Both windows
 are Coil on Veneer (`../veneer`).
-
-An edit that changes a struct or a sum is three submissions, which `live.edit/submit!`
-makes (the nREPL server uses it): the edit, refused with what `live` has to
-know; a probe that answers with the sizes and offsets the program has; and the
-edit again with those numbers.
 
 ## Tests
 

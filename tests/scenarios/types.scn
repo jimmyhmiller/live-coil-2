@@ -1,87 +1,97 @@
-;;@ scenario type.add-field: a struct gains a field while the program holds objects of it; the objects it has are objects of the changed struct, with the new field zero, and code compiled before the edit and after it read the same ones; a function that constructs the struct without the field is paused, and a derive of the struct is declared again
+;;@ scenario type.add-field: a struct gains a field while the program holds objects of it; each object is built again with what the edit says the field is, a struct that holds one grows with it, and a global keeps its value; a function that constructs the struct without the field is paused, and a derive of the struct is declared again
 ;;@ edit
 (module app) (import "live")
 (import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
 (defstruct Point [(x i64) (y i64)])
 (derive Eq Point)
 (defstruct World [(origin Point) (n i64)])
-(defn world [] (-> (ptr World))
-  (primitive/alloc-static World (World :origin (Point :x 3 :y 4) :n 9)))
+(def state (var-static World (World :origin (Point :x 3 :y 4) :n 9)))
+(defn world [] (-> (ptr World)) (.cell state))
 (defn area [(p (ptr Point))] (-> i64) (* (.x p) (.y p)))
 (defn same [] (-> i64) (if (= (Point :x 1 :y 2) (Point :x 1 :y 2)) 1 0))
 (defn sum [(p Point)] (-> i64) (let [(Point :x a :y b) p] (+ a b)))
+(defn bump [] (-> i64) (set! (.n (world)) (+ (.n (world)) 1)) (.n (world)))
 ;;@ expect (area (field (world) origin)) = 12
 ;;@ expect (same) = 1
 ;;@ expect (sum (Point :x 3 :y 4)) = 7
-;;@ expect (primitive/sizeof Point) = 32
+;;@ expect (bump) = 10
+;;@ expect (primitive/sizeof Point) = 16
 ;;@ edit
 (module app)
 (defstruct Point [(x i64) (y i64) (z i64)])
-(defn world [] (-> (ptr World))
-  (primitive/alloc-static World (World :origin (Point :x 3 :y 4 :z 0) :n 9)))
+(live/init Point z (+ (.x old) (.y old)))
+(def state (var-static World (World :origin (Point :x 0 :y 0 :z 0) :n 0)))
 (defn volume [(p (ptr Point))] (-> i64) (* (area p) (+ (.z p) 1)))
 (defn lift [(p (ptr Point)) (by i64)] (-> i64) (set! (.z p) (+ (.z p) by)) (.z p))
 ;;@ reports (changed Point)
 ;;@ reports (recompiled sum)
 ;;@ reports (paused same "constructor 'app.Point' is missing field :z")
 ;;@ reports (recompiled area)
-;;@ expect (primitive/sizeof Point) = 32
-;;@ expect (primitive/sizeof World) = 56
+;;@ expect (primitive/sizeof Point) = 24
+;;@ expect (primitive/sizeof World) = 32
 ;;@ expect (area (field (world) origin)) = 12
-;;@ expect (volume (field (world) origin)) = 12
-;;@ expect (lift (field (world) origin) 2) = 2
-;;@ expect (volume (field (world) origin)) = 36
-;;@ expect (.n (world)) = 9
+;;@ expect (.z (field (world) origin)) = 7
+;;@ expect (.n (world)) = 10
+;;@ expect (bump) = 11
+;;@ expect (volume (field (world) origin)) = 96
+;;@ expect (lift (field (world) origin) 2) = 9
 ;;@ expect (let [(mut p) (Point :x 2 :y 3 :z 4)] (volume (mut p))) = 30
 ;;@ expect (if (= (Point :x 1 :y 2 :z 3) (Point :x 1 :y 2 :z 4)) 1 0) = 0
 
-;;@ scenario type.remove-field: a field is removed and another retyped; the fields the struct keeps stay where they were, and a function that named the removed field is paused
+;;@ scenario type.remove-field: a field is removed, the fields reordered and one added; a function that named the removed field is paused, and one that did not is compiled again
 ;;@ edit
 (module app) (import "live")
 (import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
 (defstruct Point [(x i64) (y i64) (z i64)])
-(defn keep [] (-> (ptr Point)) (primitive/alloc-static Point (Point :x 3 :y 4 :z 5)))
+(def kept (var-static Point (Point :x 3 :y 4 :z 5)))
+(defn keep [] (-> (ptr Point)) (.cell kept))
 (defn xz [(p (ptr Point))] (-> i64) (+ (.x p) (.z p)))
 (defn ys [(p (ptr Point))] (-> i64) (.y p))
 ;;@ expect (xz (keep)) = 8
 ;;@ edit
 (module app)
 (defstruct Point [(z i64) (x i64) (w f64)])
-(defn keep [] (-> (ptr Point)) (primitive/alloc-static Point (Point :x 3 :z 5 :w 0.0)))
+(live/init Point w 1.5)
+(def kept (var-static Point (Point :x 0 :z 0 :w 0.0)))
 ;;@ reports (changed Point)
 ;;@ reports (recompiled xz)
 ;;@ reports (paused ys
 ;;@ expect (xz (keep)) = 8
-;;@ expect (primitive/offsetof Point z) = 16
-;;@ expect (primitive/offsetof Point w) = 24
-;;@ expect (primitive/sizeof Point) = 40
+;;@ expect (primitive/offsetof Point z) = 0
+;;@ expect (primitive/sizeof Point) = 24
 ;;@ edit
 (module app)
-(defn ys [(p (ptr Point))] (-> i64) (cast i64 (.w p)))
-;;@ expect (ys (keep)) = 0
+(defn ys [(p (ptr Point))] (-> i64) (cast i64 (* 2.0 (.w p))))
+;;@ expect (ys (keep)) = 3
 
 ;;@ scenario type.methods: the impls of a struct that changes are declared for the changed struct, and a method that no longer typechecks is paused
 ;;@ edit
 (module app) (import "live")
 (import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
 (defstruct Point [(x i64) (y i64)])
 (deftrait Norm [Self] (norm [(p (ptr Self))] (-> i64)))
 (impl Point
   (total [(p (ptr Point))] (-> i64) (+ (.x p) (.y p)))
   (first [(p (ptr Point))] (-> i64) (.x p)))
 (impl Norm Point (norm [(p (ptr Point))] (-> i64) (* (.x p) (.x p))))
-(defn keep [] (-> (ptr Point)) (primitive/alloc-static Point (Point :x 3 :y 4)))
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defn keep [] (-> (ptr Point)) (.cell kept))
 ;;@ expect (total (keep)) = 7
 ;;@ expect (norm (keep)) = 9
 ;;@ edit
 (module app)
 (defstruct Point [(x i64) (z i64)])
-(defn keep [] (-> (ptr Point)) (primitive/alloc-static Point (Point :x 3 :z 0)))
+(live/init Point z (* 10 (.y old)))
+(def kept (var-static Point (Point :x 0 :z 0)))
 ;;@ reports (changed Point)
 ;;@ reports (recompiled first)
 ;;@ reports (paused total
 ;;@ expect (first (keep)) = 3
 ;;@ expect (norm (keep)) = 9
+;;@ expect (.z (keep)) = 40
 ;;@ expect (let [(mut p) (Point :x 5 :z 6)] (+ (first (mut p)) (norm (mut p)))) = 30
 
 ;;@ scenario type.same: an edit that writes a struct as the program has it changes nothing
@@ -96,21 +106,6 @@
 ;;@ report ((redefined area))
 ;;@ expect (let [(mut p) (Point :x 3 :y 4)] (area (mut p))) = 7
 
-;;@ scenario type.room: a struct has room for a few fields more, and an edit that needs more than it has is rejected and changes nothing
-;;@ edit
-(module app) (import "live")
-(import "coil.primitive" :as primitive)
-(defstruct Point [(x i64) (y i64)])
-(defn area [(p (ptr Point))] (-> i64) (* (.x p) (.y p)))
-;;@ reject has no room left
-(module app)
-(defstruct Point [(x i64) (y i64) (more (array i64 3))])
-;;@ expect (let [(mut p) (Point :x 3 :y 4)] (area (mut p))) = 12
-;;@ edit
-(module app)
-(defstruct Point [(x i64) (y i64) (more (array i64 2))])
-;;@ expect (primitive/sizeof Point) = 32
-
 ;;@ scenario type.self: a struct that holds itself behind a pointer or a collection changes as any does
 ;;@ edit
 (module app) (import "live")
@@ -121,6 +116,8 @@
 ;;@ edit
 (module app)
 (defstruct Node [(value i64) (next (ptr Node)) (children (ArrayList Node)) (parent (ptr Node)) (depth i64)])
+(live/init Node parent (primitive/cast (ptr Node) 0))
+(live/init Node depth 0)
 (defn depth-of [(n (ptr Node))] (-> i64) (.depth n))
 ;;@ reports (changed Node)
 ;;@ expect (let [(mut n) (primitive/zeroed Node)] (set! (.depth n) 4) (+ (depth-of (mut n)) (value-of (mut n)))) = 4
@@ -129,8 +126,10 @@
 ;;@ module shapes
 (module shapes) (import "live")
 (import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
 (defstruct Point [(x i64) (y i64)])
-(defn origin [] (-> (ptr Point)) (primitive/alloc-static Point (Point :x 3 :y 4)))
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defn origin [] (-> (ptr Point)) (.cell kept))
 ;;@ edit
 (module app) (import "live")
 (import "shapes" :as shapes)
@@ -142,7 +141,8 @@
 ;;@ edit
 (module shapes)
 (defstruct Point [(x i64) (z i64)])
-(defn origin [] (-> (ptr Point)) (primitive/alloc-static Point (Point :x 3 :z 0)))
+(live/init Point z (.y old))
+(def kept (var-static Point (Point :x 0 :z 0)))
 ;;@ reports (changed Point)
 ;;@ reports (paused area
 ;;@ reports (paused height
@@ -152,105 +152,137 @@
 ;;@ edit
 (module app)
 (defn area [(p (ptr shapes/Point))] (-> i64) (* (.x p) (+ (.z p) 2)))
-;;@ expect (area (shapes/origin)) = 6
+;;@ expect (area (shapes/origin)) = 18
 
-;;@ scenario type.frozen: a struct C lays out, or that fixes its own layout, is the bytes it was written as, and an edit to it is refused
+;;@ scenario type.layout: a struct that says how it is laid out, or that C lays out, is as it is written and changes as any does
 ;;@ edit
 (module app) (import "live")
 (import "coil.primitive" :as primitive)
 (import "coil.layout" :as layout)
+(import "coil.var" :use [Var var-static])
 (defstruct DivT [(quot i32) (rem i32)])
 (extern div [i32 i32] (-> DivT))
 (defstruct Wire :layout (layout/Packed) [(tag u8) (length u32)])
-(defstruct Plain [(quot i32) (rem i32)])
+(def frame (var-static Wire (Wire :tag 7 :length 300)))
 (defn divide [] (-> i64) (let [d (div 17 5)] (+ (* 10 (cast i64 (.quot d))) (cast i64 (.rem d)))))
+(defn tagged [] (-> i64) (+ (cast i64 (.tag (.cell frame))) (cast i64 (.length (.cell frame)))))
 ;;@ expect (primitive/sizeof DivT) = 8
 ;;@ expect (primitive/sizeof Wire) = 5
-;;@ expect (primitive/sizeof Plain) = 24
 ;;@ expect (divide) = 32
-;;@ unsupported changing a struct
+;;@ expect (tagged) = 307
+;;@ edit
 (module app)
-(defstruct Wire :layout (layout/Packed) [(tag u8) (length u32) (crc u32)])
+(defstruct Wire :layout (layout/Packed) [(tag u8) (crc u32) (length u32)])
+(live/init Wire crc 5)
+(def frame (var-static Wire (Wire :tag 0 :crc 0 :length 0)))
+(defn tagged [] (-> i64) (+ (cast i64 (.tag (.cell frame))) (+ (cast i64 (.crc (.cell frame))) (cast i64 (.length (.cell frame))))))
+;;@ reports (changed Wire)
+;;@ expect (primitive/sizeof Wire) = 9
+;;@ expect (tagged) = 312
 
-;;@ scenario type.sum.variant.add: a sum gains a variant; the values the program holds are the values they were, a match that does not cover the new variant is paused, and one with a default is recompiled
+;;@ scenario type.sum: a sum gains a variant, loses one and has one changed; each value the program holds is the variant of that name still, or what the edit says it becomes; a match that does not cover the sum as it is now is paused, and one with a default is compiled again
 ;;@ edit
 (module app) (import "live")
 (import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use *)
+(import "coil.var" :use [Var])
 (defsum Shape (Dot) (Square [(side i64)]) (Box [(w i64) (h i64)]))
-(defn kept [] (-> (ptr Shape)) (primitive/alloc-static Shape (Box :w 3 :h 4)))
+(def kept (Var :cell (primitive/alloc-static (ArrayList Shape))))
+(defn shapes [] (-> (ptr (ArrayList Shape))) (.cell kept))
+(defn fill [] (-> i64)
+  (primitive/store! (shapes) (ArrayList::new [Shape] (malloc-allocator)))
+  (push! (shapes) (Box :w 3 :h 4))
+  (push! (shapes) (Square :side 5))
+  (push! (shapes) (Dot))
+  (len (load (shapes))))
 (defn area [(s (ptr Shape))] (-> i64)
   (match (load s) (Dot [] 0) (Square [side] (* side side)) (Box [w h] (* w h))))
 (defn boxy [(s (ptr Shape))] (-> i64) (match (load s) (Box [w h] 1) (_ 0)))
-;;@ expect (area (kept)) = 12
-;;@ expect (primitive/sizeof Shape) = 24
+(defn areas [] (-> i64) (+ (area (elem (shapes) 0)) (+ (area (elem (shapes) 1)) (area (elem (shapes) 2)))))
+;;@ expect (fill) = 3
+;;@ expect (areas) = 37
 ;;@ edit
 (module app)
-(defsum Shape (Dot) (Square [(side i64)]) (Box [(w i64) (h i64)]) (Circle [(r i64)]))
+(defsum Shape (Circle [(r i64)]) (Dot) (Square [(side i64)]) (Box [(w i64) (h i64)]))
 (defn round [(s (ptr Shape))] (-> i64) (match (load s) (Circle [r] r) (_ 0)))
 ;;@ reports (changed Shape)
 ;;@ reports (paused area
 ;;@ reports (recompiled boxy)
-;;@ expect (primitive/sizeof Shape) = 24
-;;@ expect (boxy (kept)) = 1
+;;@ expect (boxy (elem (shapes) 0)) = 1
+;;@ expect (boxy (elem (shapes) 1)) = 0
 ;;@ expect (let [(mut c) (Circle :r 7)] (+ (round (mut c)) (boxy (mut c)))) = 7
 ;;@ edit
 (module app)
 (defn area [(s (ptr Shape))] (-> i64)
   (match (load s) (Dot [] 0) (Square [side] (* side side)) (Box [w h] (* w h)) (Circle [r] (* 3 (* r r)))))
-;;@ expect (area (kept)) = 12
-;;@ expect (let [(mut c) (Circle :r 2)] (area (mut c))) = 12
-
-;;@ scenario type.sum.room: a variant that holds more than the sum has room for is rejected, and so is a change to a variant the sum has
+;;@ expect (areas) = 37
+;;@ reject live: say what each `Square` the program already holds becomes
+(module app)
+(defsum Shape (Circle [(r i64)]) (Dot) (Box [(w i64) (h i64) (d i64)]))
+(live/becomes Shape Box (Box :w w :h h :d 2))
 ;;@ edit
-(module app) (import "live")
-(defsum Shape (Dot) (Square [(side i64)]))
-(defn side-of [(s Shape)] (-> i64) (match s (Square [side] side) (_ 0)))
-;;@ reject would no longer be the
 (module app)
-(defsum Shape (Dot) (Square [(side i64)]) (Box [(w i64) (h i64)]))
-;;@ unsupported changing or removing a variant
-(module app)
-(defsum Shape (Dot) (Square [(side f64)]))
-;;@ expect (side-of (Square :side 5)) = 5
+(defsum Shape (Circle [(r i64)]) (Dot) (Box [(w i64) (h i64) (d i64)]))
+(live/becomes Shape Box (Box :w w :h h :d 2))
+(live/becomes Shape Square (Box :w side :h side :d 1))
+(defn area [(s (ptr Shape))] (-> i64)
+  (match (load s) (Dot [] 0) (Box [w h d] (* d (* w h))) (Circle [r] (* 3 (* r r)))))
+;;@ reports (changed Shape)
+;;@ expect (areas) = 49
 
-;;@ scenario type.migrate: a struct says how much spare room its objects have; an edit that adds a field gives the objects the program holds their values with code of its own, which runs as the edit lands; the edit that changes a field's type reads the field as it was, so the new field's value is computed from the old one's, and again when it changes a second time
+;;@ scenario type.reshape: an edit lays a struct out anew, at whatever size it is now, and every value of it the program holds is built again: a kept field from what it was, an added or retyped one from what the edit says, which may read the object as it was; a list of them is rebuilt with them
 ;;@ edit
 (module app) (import "live")
 (import "coil.primitive" :as primitive)
-(defstruct Dot :live/room 4 [(x i64) (on bool)])
-(import "coil.var" :use [var-static])
-(def kept (var-static Dot (Dot :x 7 :on true)))
-(defn spot [] (-> (ptr Dot)) (.cell kept))
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use *)
+(import "coil.var" :use [Var var-static])
+(defstruct Dot [(x i64) (on bool)])
+(def kept (Var :cell (primitive/alloc-static (ArrayList Dot))))
+(defn dots [] (-> (ptr (ArrayList Dot))) (.cell kept))
+(defn fill [] (-> i64)
+  (primitive/store! (dots) (ArrayList::new [Dot] (malloc-allocator)))
+  (push! (dots) (Dot :x 7 :on true))
+  (push! (dots) (Dot :x 9 :on false))
+  (len (load (dots))))
 (defn shade [(d (ptr Dot))] (-> i64) (if (.on d) (.x d) 0))
-(defn steadily [] (-> i64) (live/steady (live/steady (shade (spot)))))
-;;@ expect (shade (spot)) = 7
+(defn total [] (-> i64) (+ (shade (elem (dots) 0)) (shade (elem (dots) 1))))
+(defn steadily [] (-> i64) (live/steady (live/steady (total))))
+;;@ expect (fill) = 2
+;;@ expect (total) = 7
 ;;@ expect (steadily) = 7
+;;@ expect (primitive/sizeof Dot) = 16
 ;;@ edit
 (module app)
-(defstruct Dot :live/room 4 [(x i64) (on bool) (hue i64)])
-(defn shade [(d (ptr Dot))] (-> i64) (if (.on d) (+ (.x d) (.hue d)) 0))
-(live/migrate (set! (.hue (spot)) 20))
+(defstruct Dot [(x i64) (on bool) (hue i64) (a i64) (b i64) (c i64)])
+(live/init Dot hue 20)
+(live/init Dot a (* 2 (.x old)))
+(live/init Dot b 0)
+(live/init Dot c 0)
+(defn shade [(d (ptr Dot))] (-> i64) (if (.on d) (+ (.x d) (+ (.hue d) (.a d))) 0))
 ;;@ reports (changed Dot)
-;;@ reports (migrated)
-;;@ expect (shade (spot)) = 27
-;;@ expect (steadily) = 27
+;;@ expect (primitive/sizeof Dot) = 48
+;;@ expect (len (load (dots))) = 2
+;;@ expect (total) = 41
+;;@ expect (steadily) = 41
+;;@ expect (.x (get (load (dots)) 1)) = 9
+;;@ edit
+(module app)
+(defstruct Dot [(x i64) (hue i64)])
+;;@ reports (changed Dot)
+;;@ reports (paused shade
+;;@ expect (primitive/sizeof Dot) = 16
+;;@ expect (.hue (get (load (dots)) 1)) = 20
 ;;@ edit
 (module app)
 (defsum Seen (Hidden) (Shown))
-(defstruct Dot :live/room 4 [(x i64) (on Seen) (hue i64)])
-(live/migrate (set! (.on (spot)) (if (live/old Dot on (spot)) (Shown) (Hidden))))
-;;@ reports (changed Dot)
-;;@ reports (migrated)
-;;@ reports (paused shade
-;;@ edit
-(module app)
+(defstruct Dot [(x i64) (hue i64) (on Seen)])
+(live/init Dot on (if (> (.x old) 8) (Shown) (Hidden)))
 (defn shade [(d (ptr Dot))] (-> i64) (match (.on d) (Hidden [] 0) (Shown [] (+ (.x d) (.hue d)))))
-;;@ reports (redefined shade)
-;;@ expect (shade (spot)) = 27
-;;@ edit
-(module app)
-(defstruct Dot :live/room 4 [(x i64) (on u8) (hue i64)])
-(defn shade [(d (ptr Dot))] (-> i64) (* (cast i64 (.on d)) (+ (.x d) (.hue d))))
-(live/migrate (set! (.on (spot)) (match (live/old Dot on (spot)) (Hidden [] 0) (Shown [] 2))))
 ;;@ reports (changed Dot)
-;;@ expect (shade (spot)) = 54
+;;@ expect (total) = 29
+;;@ reject live: say what `why` is in each `Dot` the program already holds
+(module app)
+(defstruct Dot [(x i64) (hue i64) (on Seen) (why i64)])
+;;@ expect (total) = 29

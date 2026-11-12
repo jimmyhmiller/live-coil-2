@@ -1,17 +1,14 @@
 ; STEP 3: an edit that does not preserve types.
 ;
-; `visible` changes from a bool to a sum. The migration maps the bool each
-; running particle holds to a variant, as the edit lands: `live/old` reads the
-; field as it was. Code that still treats the field as a bool no longer
-; typechecks: `tint` is paused, and the animation freezes at its next call of
-; it. The last whole frame stays on screen, and everything else is still live.
+; `visible` changes from a bool to a sum. `live/init` says what the field is in
+; each running particle, from the bool it held (`old` is the particle as it
+; was). Code that still treats the field as a bool no longer typechecks: `tint`
+; and `seed` are paused, and the animation freezes at its next call of `tint`.
+; The last whole frame stays on screen, and everything else is still live.
 
 (defsum Visibility (Hidden) (Visible))
 
-(defstruct Particle :live/room 4
+(defstruct Particle
   [(x i64) (y i64) (vx i64) (vy i64) (hue i64) (visible Visibility)])
 
-(live/migrate
-  (for [i 0 (len (load (world)))]
-    (let [p (elem (world) i)]
-      (set! (.visible p) (if (live/old Particle visible p) (Visible) (Hidden))))))
+(live/init Particle visible (if (.visible old) (Visible) (Hidden)))

@@ -62,7 +62,8 @@
         needs-layouts
         steady
         migrate
-        old)
+        init
+        becomes)
 
 ;;; The transaction entry of an edit. The transform replaces it with the edit's
 ;;; cell updates.
@@ -91,24 +92,19 @@
 (defn migrate [& (body Code)] (-> Code)
   (primitive/error "live/migrate is a top-level form of an edit"))
 
-;;; The name of the function that reads FIELD as it was in the struct TYPE
-;;; before an edit took it away or gave it another type.
-(defn old-reader [(type Code) (field Code)] (-> Code)
-  (primitive/datum->syntax type
-                           (primitive/code-str "live--old-"
-                                               (primitive/code-source type)
-                                               "-"
-                                               (primitive/code-source field))))
+;;; `(live/init TYPE FIELD VALUE)`, a top-level form of an edit that changes
+;;; the struct TYPE: what FIELD, which the edit adds or gives another type, is
+;;; in the TYPEs the program already holds. VALUE may read the object as it
+;;; was, `old`: `(live/init Particle visible (if (.visible old) (Shown) (Hidden)))`.
+(defn init [(type Code) (member Code) (value Code)] (-> Code)
+  (primitive/error "live/init is a top-level form of an edit that changes the struct it names"))
 
-;;; `(live/old TYPE FIELD AT)`: what the field FIELD held in the object AT, a
-;;; pointer to a TYPE, before an edit removed FIELD from TYPE or gave it another
-;;; type. For the migration of the edit that does so: the new field's value is
-;;; computed from the old one's. An object keeps those bytes only until code
-;;; compiled after the edit builds it anew (a constructor fills what it does
-;;; not name with zero), so a later edit can count on them only for objects no
-;;; such code has rebuilt.
-(defn old [(type Code) (field Code) (at Code)] (-> Code)
-  `(~(old-reader type field) ~at))
+;;; `(live/becomes TYPE VARIANT VALUE)`, a top-level form of an edit that
+;;; changes the sum TYPE: what a VARIANT the program holds, which the edit
+;;; removes or gives other fields, is afterwards. VALUE may read the variant's
+;;; fields by their names.
+(defn becomes [(type Code) (member Code) (value Code)] (-> Code)
+  (primitive/error "live/becomes is a top-level form of an edit that changes the sum it names"))
 
 ;;; `(lowered)`, a top-level form the transform leaves in a module it lowered.
 ;;; It is nothing.
@@ -193,8 +189,13 @@
 (defn state-forms [(state Code)] (-> Code)
   (if (> (primitive/code-count state) 5) (primitive/code-nth state 5) `()))
 
+;;; The globals of the program, each `(MODULE NAME ACCESSOR SOURCE)`: ACCESSOR
+;;; is the function that answers where the global's cell is.
+(defn state-roots [(state Code)] (-> Code)
+  (if (> (primitive/code-count state) 6) (primitive/code-nth state 6) `()))
+
 (defn empty-state [] (-> Code)
-  `(() () () () () ()))
+  `(() () () () () () ()))
 
 (defn same-text? [(x Code) (y Code)] (-> bool)
   (= (primitive/code-source x) (primitive/code-source y)))
@@ -394,6 +395,12 @@
   (and (reload/rr-defn? f)
        (= (primitive/code-count f) 5)
        (commit-marker? (primitive/code-nth f 4))))
+
+;;; Whether F is `(HEAD TYPE MEMBER VALUE)`, HEAD one of live's forms.
+(defn member-form? [(f Code) (head Code)] (-> bool)
+  (and (primitive/code-list? f)
+       (= (primitive/code-count f) 4)
+       (primitive/code-eq (primitive/code-nth f 0) head)))
 
 (defn migrate-form? [(f Code)] (-> bool)
   (and (primitive/code-list? f)
@@ -757,6 +764,13 @@
    (updates CodeBuilder)
    ; the calls of this edit's migrations, which run after its cells are written
    (migrations CodeBuilder)
+   ; for each global this edit defines again: the call that gives it what
+   ; the one before it held
+   (relays CodeBuilder)
+   ; the program's globals (`state-roots`), by key
+   (roots (ptr Records))
+   ; the types this edit wrote a `Reshape` impl for, each `(MODULE NAME)`
+   (reshaped CodeBuilder)
    (recheck CodeBuilder)
    (report CodeBuilder)
    ; the keys this submission defines or deletes itself
@@ -830,6 +844,9 @@
     :out (primitive/code-list-new)
     :updates (primitive/code-list-new)
     :migrations (.migrations l)
+    :relays (.relays l)
+    :roots (.roots l)
+    :reshaped (.reshaped l)
     :recheck (.recheck l)
     :report (.report l)
     :submitted (.submitted l)
@@ -903,6 +920,25 @@
       (Some [_] true)
       (None [] (do (set! (.handled l) k 1) false)))))
 
+;;; No type: what `recheck-dependents!` is given by an edit that changes none.
+(defn no-types [] (-> (ptr (ArrayList (slice u8))))
+  (let [cell (primitive/alloc-static (ArrayList (slice u8)))]
+    (when (= (primitive/cast i64 (.data (load cell))) 0)
+      (primitive/store! cell (ArrayList::new [(slice u8)] (malloc-allocator)))
+      0)
+    cell))
+
+;;; Whether E, a function an edit of the types NAMES compiles again, is given
+;;; its stub again as well: its signature names one of them, so the stub the
+;;; program has takes or answers values laid out the old way. A method's stub
+;;; is its impl's, which is declared again with the type.
+(defn restub? [(e Code) (names (ptr (ArrayList (slice u8))))] (-> bool)
+  (and (> (len (load names)) 0)
+       (mentions-any? (entry-signature e) names)
+       (match (find (primitive/code-source (entry-name e)) " of ")
+         (Some [_] false)
+         (None [] true))))
+
 ;;; Add the dependents of TARGET, a definition this edit retires, to the
 ;;; submission again from their accepted source, each as a new implementation
 ;;; its cell is to hold; the checker then says which still typecheck. SELF is
@@ -910,7 +946,8 @@
 (defn recheck-dependents! [(l (ptr Lowering))
                            (entries (ptr Table))
                            (target Code)
-                           (self Code)] (-> i64)
+                           (self Code)
+                           (names (ptr (ArrayList (slice u8))))] (-> i64)
   (let [dependents (dependent-entries entries target)]
     (for [d 0 (primitive/code-count dependents)]
       (let [e (primitive/code-nth dependents d)
@@ -927,6 +964,10 @@
                   (primitive/code-list-push! (.out l)
                                              (implementation-of implementation
                                                                 source))
+                  (when (restub? e names)
+                    (primitive/code-list-push! (.out l) `(retire-defn ~key))
+                    (primitive/code-list-push! (.out l) (stub-of (entry-cell e) source))
+                    0)
                   (install! l (entry-cell e) implementation source))
                 ; A dependent of another module is compiled again there, where
                 ; its names mean what they meant.
@@ -936,8 +977,18 @@
                   (primitive/code-list-push! (.out there)
                                              (implementation-of implementation
                                                                 source))
+                  (when (restub? e names)
+                    (primitive/code-list-push! (.out there) `(retire-defn ~key))
+                    (primitive/code-list-push! (.out there)
+                                               (stub-of (entry-cell e) source))
+                    0)
                   (install! (mut there) (entry-cell e) implementation source)
                   (there-done! l (mut there) (primitive/code-nth source 1))))
+            ; what calls a function whose stub is compiled again passes it
+            ; values laid out the old way
+            (when (restub? e names)
+              (recheck-dependents! l entries (qualified (entry-module e) key) key names)
+              0)
             (primitive/code-list-push! (.recheck l)
                                        `(~(entry-module e) ~implementation ~key))
             (entries-put! entries
@@ -978,7 +1029,7 @@
           ; against the old ones keeps them, and what they hold.
           (when (entry? known)
             (primitive/code-list-push! (.out l) `(retire-defn ~name))
-            (recheck-dependents! l entries (qualified module name) name)
+            (recheck-dependents! l entries (qualified module name) name (no-types))
             0)
           (primitive/code-list-push! (.out l)
                                      (cell-of cell implementation f))
@@ -1028,7 +1079,8 @@
           (recheck-dependents! l
                                entries
                                (qualified (.module l) name)
-                               name)
+                               name
+                               (no-types))
           (primitive/code-list-push! (.report l) `(deleted ~name))
           (entries-put! entries (.module l) name `())
           0)))
@@ -1142,7 +1194,8 @@
                 (recheck-dependents! l
                                      entries
                                      (primitive/code-nth target 0)
-                                     (entry-name e))
+                                     (entry-name e)
+                                     (no-types))
                 0))
             (primitive/code-list-push! (.report l) `(deleted ~name))
             (entries-put! entries module (entry-name e) `())
@@ -1184,7 +1237,8 @@
                           (recheck-dependents! l
                                                entries
                                                (primitive/code-nth target 0)
-                                               key)
+                                               key
+                                               (no-types))
                           0))
                       0)
                     (primitive/code-list-push! (.out l)
@@ -1807,190 +1861,432 @@
           0))))
   0)
 
-;;; Lower F, an edit to the live struct that KNOWN, `(MODULE NAME SOURCE)`, is
-;;; the program's record of. The changed struct takes the name. Its objects are
-;;; the size the struct's objects were, and a field it keeps, with the type it
-;;; had, is where it was; any other field goes in the unused room, after
-;;; everything the struct has ever held, so a removed field's bytes are not
-;;; used again. The impls and derives that name the struct are declared for
-;;; it, and each live function and method that depends on it is checked again
-;;; from its accepted source: recompiled when it still typechecks and paused
-;;; when it does not.
-(defn change-struct! [(l (ptr Lowering)) (entries (ptr Table)) (f Code) (known Code)]
+; ---- changing a type ---------------------------------------------------------------
+; A struct or a sum of the program is defined as it is written, and an edit
+; defines it again as it is written then: its values take the room they need
+; now. Every type of the module that names the changed one is laid out anew
+; with it. For each such type T the edit carries
+;
+;   - T as it was, under another name (`was-name`), to read the values the
+;     program holds;
+;   - an impl of `live.rt/Reshape` for T, which builds a T from one as it was:
+;     a field the type keeps from the field it was, and a field the edit adds
+;     or gives another type from `(live/init T FIELD VALUE)`. A sum goes by its
+;     variants' names, and `(live/becomes T VARIANT VALUE)` says what a variant
+;     the edit removes or changes is afterwards.
+;
+; The edit's entry builds again what each global cell that reaches a changed
+; type holds, then writes the cells of the functions compiled against the new
+; types. A global that is a constant is defined again from its source.
+
+;;; Whether FORM names NAME anywhere.
+(defn mentions? [(form Code) (name (slice u8))] (-> bool)
+  (cond (primitive/code-sym? form) (= (primitive/code-source form) name)
+        (or (primitive/code-list? form) (primitive/code-vector? form))
+          (let [(mut found) false]
+            (for [i 0 (primitive/code-count form)]
+              (when (mentions? (primitive/code-nth form i) name) (set! found true) 0))
+            (load found))
+        :else false))
+
+(defn mentions-any? [(form Code) (names (ptr (ArrayList (slice u8))))] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (len (load names))]
+      (when (mentions? form (get (load names) i)) (set! found true) 0))
+    (load found)))
+
+(defn named? [(names (ptr (ArrayList (slice u8)))) (name (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (len (load names))]
+      (when (= (get (load names) i) name) (set! found true) 0))
+    (load found)))
+
+;;; The name the values of NAME are read under as they were before this edit.
+(defn was-name [(anchor Code) (name (slice u8))] (-> Code)
+  (primitive/datum->syntax anchor
+                           (primitive/code-str name
+                                               "--was-"
+                                               (primitive/int->str (primitive/code-session-submission)))))
+
+;;; FORM as if written where ANCHOR is, with each of NAMES as it was.
+(defn was-form [(form Code) (names (ptr (ArrayList (slice u8)))) (anchor Code)]
+  (-> Code)
+  (cond (primitive/code-sym? form)
+          (let [text (primitive/code-source form)]
+            (if (named? names text)
+                (was-name anchor text)
+                (primitive/datum->syntax anchor text)))
+        (or (primitive/code-list? form) (primitive/code-vector? form))
+          (let [out (primitive/code-list-new)]
+            (for [i 0 (primitive/code-count form)]
+              (primitive/code-list-push! out
+                                         (was-form (primitive/code-nth form i) names anchor)))
+            (if (primitive/code-vector? form)
+                (primitive/code-nth `([~@(primitive/code-list-done out)]) 0)
+                (primitive/code-list-done out)))
+        :else form))
+
+;;; What SOURCE, a struct or sum definition, says after its name.
+(defn type-body [(source Code)] (-> Code)
+  `(~@(reload/rr-body source 2 (primitive/code-count source))))
+
+;;; The types of L's module this edit lays out anew because NAME changes: NAME
+;;; first, then each struct or sum the program has that names one of them.
+(defn affected-types [(l (ptr Lowering)) (name Code)] (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] (malloc-allocator))
+        all (records-list (.types l))]
+    (push! (mut out) (primitive/code-source name))
+    (loop
+      (let [(mut grew) false]
+        (for [i 0 (primitive/code-count all)]
+          (let [record (primitive/code-nth all i)
+                other (primitive/code-source (primitive/code-nth record 1))]
+            (when (and (not (named? (mut out) other))
+                       (mentions-any? (type-body (primitive/code-nth record 2)) (mut out)))
+              (if (same-text? (primitive/code-nth record 0) (.module l))
+                  (do (push! (mut out) other) (set! grew true) 0)
+                  (do
+                    (primitive/report name
+                                      (primitive/code-str "live: not implemented: `"
+                                                          other
+                                                          "` of the module `"
+                                                          (primitive/code-source (primitive/code-nth record
+                                                                                                     0))
+                                                          "` holds a `"
+                                                          (primitive/code-source name)
+                                                          "`, and an edit lays out the types of one module"))
+                    0)))))
+        (unless (load grew) (break))))
+    (load out)))
+
+;;; The `(HEAD TYPE MEMBER VALUE)` form of L's edit for MEMBER of TYPE, or `()`.
+(defn member-value [(l (ptr Lowering)) (head Code) (type (slice u8)) (member Code)]
+  (-> Code)
+  (let [(mut found) `()]
+    (for [i 1 (primitive/code-count (.forms l))]
+      (let [f (primitive/code-nth (.forms l) i)]
+        (when (and (member-form? f head)
+                   (= (primitive/code-source (primitive/code-nth f 1)) type)
+                   (same-text? (primitive/code-nth f 2) member))
+          (set! found f)
+          0)))
+    (load found)))
+
+;;; The value that was HELD, a FIELD-TYPE as it was, as one is now: HELD itself
+;;; when no changed type is in it.
+(defn carried [(names (ptr (ArrayList (slice u8)))) (field-type Code) (held Code)]
+  (-> Code)
+  (if (not (mentions-any? field-type names))
+      held
+      (let [slot (primitive/gensym)]
+        `(let [(mut ~slot) ~held]
+           (rt/reshaped [~field-type] (primitive/cast (ptr u8) (mut ~slot)))))))
+
+;;; Lay the struct NAME out anew: OLD is its definition as the program has it
+;;; and NEW as it is to be.
+(defn reshape-struct! [(l (ptr Lowering))
+                       (name Code)
+                       (old Code)
+                       (new Code)
+                       (names (ptr (ArrayList (slice u8))))] (-> i64)
+  (let [text (primitive/code-source name)
+        mirror (was-name name text)
+        self (primitive/gensym)
+        was (primitive/gensym)
+        held (primitive/gensym)
+        before (struct-fields old)
+        fields (struct-fields new)
+        steps (primitive/code-list-new)
+        kept (primitive/code-list-new)]
+    (for [i 0 (primitive/code-count fields)]
+      (let [field (primitive/code-nth fields i)
+            field-name (primitive/code-nth field 0)]
+        (if (has-field? before field-name (primitive/code-nth field 1))
+            (primitive/code-list-push! steps
+                                       `(rt/reshape! (primitive/field ~self ~field-name)
+                                                     (primitive/cast (ptr u8)
+                                                                     (primitive/field ~held
+                                                                                      ~field-name))))
+            (let [given (member-value l `live/init text field-name)]
+              (if (entry? given)
+                  (primitive/code-list-push! steps
+                                             `(let [~(primitive/datum->syntax (primitive/code-nth given
+                                                                                                  0)
+                                                                              "old")
+                                                      ~held]
+                                                (primitive/store! (primitive/field ~self
+                                                                                   ~field-name)
+                                                                  ~(primitive/code-nth given 3))))
+                  (do
+                    (primitive/report field
+                                      (primitive/code-str "live: say what `"
+                                                          (primitive/code-source field-name)
+                                                          "` is in each `"
+                                                          text
+                                                          "` the program already holds: (live/init "
+                                                          text
+                                                          " "
+                                                          (primitive/code-source field-name)
+                                                          " VALUE), where VALUE may read the object as it was, `old`"))
+                    0))))))
+    (for [i 0 (primitive/code-count before)]
+      (primitive/code-list-push! kept (was-form (primitive/code-nth before i) names name)))
+    (primitive/code-list-push! (.out l) `(retire-struct ~name))
+    (primitive/code-list-push! (.out l) new)
+    (primitive/code-list-push! (.out l)
+                               `(~(primitive/datum->syntax name "defstruct") ~mirror
+                                   ~@(was-form `(~@(reload/rr-body old 2 (struct-options-end old)))
+                                               names
+                                               name)
+                                   [~@(primitive/code-list-done kept)]))
+    (primitive/code-list-push! (.out l)
+                               `(impl rt/Reshape ~name
+                                  (was-size [(~self (ptr ~name))] (-> i64)
+                                    (primitive/cast i64 (primitive/sizeof ~mirror)))
+                                  (was-align [(~self (ptr ~name))] (-> i64)
+                                    (primitive/cast i64 (primitive/alignof ~mirror)))
+                                  (reshape! [(~self (ptr ~name)) (~was (ptr u8))] (-> i64)
+                                    (let [~held (primitive/cast (ptr ~mirror) ~was)]
+                                      ~@(primitive/code-list-done steps)
+                                      0))))
+    0))
+
+;;; The fields of the variant V, `(NAME [FIELD…])` or `(NAME)` or `NAME`.
+(defn variant-fields [(v Code)] (-> Code)
+  (if (and (primitive/code-list? v) (> (primitive/code-count v) 1))
+      (primitive/code-nth v 1)
+      (primitive/code-nth `([]) 0)))
+
+;;; Lay the sum NAME out anew, as `reshape-struct!` does a struct.
+(defn reshape-sum! [(l (ptr Lowering))
+                    (name Code)
+                    (old Code)
+                    (new Code)
+                    (names (ptr (ArrayList (slice u8))))] (-> i64)
+  (let [text (primitive/code-source name)
+        mirror (was-name name text)
+        self (primitive/gensym)
+        was (primitive/gensym)
+        arms (primitive/code-list-new)
+        variants (primitive/code-list-new)]
+    (for [i (sum-variants-at old) (primitive/code-count old)]
+      (let [v (primitive/code-nth old i)
+            v-name (variant-name v)
+            v-was (was-name name (primitive/code-source v-name))
+            v-fields (variant-fields v)
+            given (member-value l `live/becomes text v-name)
+            ; a variant's fields are read under their own names
+            where (if (entry? given) (primitive/code-nth given 0) name)
+            binders (primitive/code-list-new)
+            (mut same) false]
+        (for [k 0 (primitive/code-count v-fields)]
+          (primitive/code-list-push! binders
+                                     (primitive/datum->syntax where
+                                                              (primitive/code-source (primitive/code-nth (primitive/code-nth v-fields
+                                                                                                                             k)
+                                                                                                         0)))))
+        (for [k (sum-variants-at new) (primitive/code-count new)]
+          (when (same-text? (primitive/code-nth new k) v) (set! same true) 0))
+        (primitive/code-list-push! variants
+                                   (if (> (primitive/code-count v-fields) 0)
+                                       `(~v-was ~(was-form v-fields names name))
+                                       `(~v-was)))
+        (let [bound (primitive/code-list-done binders)]
+          (cond (entry? given)
+                  (primitive/code-list-push! arms
+                                             `(~v-was [~@bound] ~(primitive/code-nth given 3)))
+                (load same)
+                  (let [built (primitive/code-list-new)]
+                    (for [k 0 (primitive/code-count v-fields)]
+                      (let [field (primitive/code-nth v-fields k)]
+                        ; a variant's fields in order
+                        (primitive/code-list-push! built
+                                                   (carried names
+                                                            (primitive/code-nth field 1)
+                                                            (primitive/code-nth bound k)))))
+                    (primitive/code-list-push! arms
+                                               `(~v-was [~@bound]
+                                                   (~v-name ~@(primitive/code-list-done built)))))
+                :else
+                  (do
+                    (primitive/report v-name
+                                      (primitive/code-str "live: say what each `"
+                                                          (primitive/code-source v-name)
+                                                          "` the program already holds becomes: (live/becomes "
+                                                          text
+                                                          " "
+                                                          (primitive/code-source v-name)
+                                                          " VALUE), where VALUE may read the variant's fields by name"))
+                    0)))))
+    (primitive/code-list-push! (.out l) `(retire-sum ~name))
+    (primitive/code-list-push! (.out l) new)
+    (primitive/code-list-push! (.out l)
+                               `(~(primitive/datum->syntax name "defsum") ~mirror
+                                   ~@(primitive/code-list-done variants)))
+    (primitive/code-list-push! (.out l)
+                               `(impl rt/Reshape ~name
+                                  (was-size [(~self (ptr ~name))] (-> i64)
+                                    (primitive/cast i64 (primitive/sizeof ~mirror)))
+                                  (was-align [(~self (ptr ~name))] (-> i64)
+                                    (primitive/cast i64 (primitive/alignof ~mirror)))
+                                  (reshape! [(~self (ptr ~name)) (~was (ptr u8))] (-> i64)
+                                    (primitive/store! ~self
+                                                      (match (primitive/load (primitive/cast (ptr ~mirror)
+                                                                                             ~was))
+                                                        ~@(primitive/code-list-done arms)))
+                                    0)))
+    0))
+
+;;; Whether F is `(def NAME VALUE)`.
+(defn global-form? [(f Code)] (-> bool)
+  (and (primitive/code-list? f)
+       (>= (primitive/code-count f) 3)
+       (primitive/code-eq (primitive/code-nth f 0) `def)
+       (primitive/code-sym? (primitive/code-nth f 1))))
+
+;;; F defines the global NAME of L's module: give it the function that answers
+;;; where its cell is, for the edit that defines it again.
+(defn define-root! [(l (ptr Lowering)) (name Code) (f Code)] (-> i64)
+  (let [accessor (numbered name "--root")]
+    (primitive/code-list-push! (.out l)
+                               `(defn* ~accessor [] (-> (ptr u8)) (rt/cell-address ~name)))
+    (records-put! (.roots l) (key-of (.module l) name) `(~(.module l) ~name ~accessor ~f))
+    0))
+
+;;; Define the global NAME of L's module again as F. What its cell held is
+;;; carried into the new one by the edit's entry, built as its type is now: a
+;;; global keeps its value across every edit. A constant is what F says. What
+;;; reads the global is compiled again.
+(defn redefine-global! [(l (ptr Lowering))
+                        (entries (ptr Table))
+                        (name Code)
+                        (f Code)
+                        (names (ptr (ArrayList (slice u8))))] (-> i64)
+  (let [known (records-get (.roots l) (key-of (.module l) name))
+        before (primitive/code-nth known 2)]
+    (primitive/code-list-push! (.out l) `(retire-def ~name))
+    (primitive/code-list-push! (.out l) f)
+    (define-root! l name f)
+    (primitive/code-list-push! (.relays l) `(rt/relay-from! ~name (~before)))
+    (recheck-dependents! l entries (qualified (.module l) name) name names)
+    0))
+
+;;; Lower F, a global.
+(defn lower-global! [(l (ptr Lowering)) (entries (ptr Table)) (f Code)] (-> i64)
+  (let [name (primitive/code-nth f 1)
+        known (records-get (.roots l) (key-of (.module l) name))
+        key (primitive/code-str "global " (key-of (.module l) name))]
+    (cond (entry? known)
+            (if (or (same-text? (primitive/code-nth known 3) f)
+                    (match (get (load (.handled l)) key) (Some [_] true) (None [] false)))
+                0
+                (do
+                  (set! (.handled l) key 1)
+                  (redefine-global! l entries name f (no-types))
+                  (primitive/code-list-push! (.report l) `(redefined ~name))
+                  0))
+          (> (len (unsupported-change (.module l) f)) 0)
+            (refuse-unsupported! f (unsupported-change (.module l) f))
+          :else
+            (do
+              (primitive/code-list-push! (.out l) f)
+              (define-root! l name f)))))
+
+;;; The globals of L's module that depend on the type NAME, which this edit
+;;; lays out anew, are defined again from their source.
+(defn reshape-globals! [(l (ptr Lowering))
+                        (entries (ptr Table))
+                        (name Code)
+                        (names (ptr (ArrayList (slice u8))))] (-> i64)
+  (let [owners
+          (match (meta/dependents (qualified (.module l) name))
+            (primitive/Answer [records] records)
+            (primitive/NotInProgram [] `())
+            (primitive/NoProgram [] `()))
+        prefix (primitive/code-str (primitive/code-source (.module l)) ".")]
+    (for [i 0 (primitive/code-count owners)]
+      (let [owner (primitive/code-nth (primitive/code-nth owners i) 0)
+            spelled (primitive/code-source owner)
+            global
+              (match (primitive/definition-kind owner)
+                (primitive/KindIs [kind] (match kind (primitive/Def [] true) (_ false)))
+                (primitive/KindNotInProgram [] false)
+                (primitive/KindNoProgram [] false))]
+        (when global
+          (if (not (starts-with spelled prefix))
+              (do
+                (primitive/report name
+                                  (primitive/code-str "live: not implemented: the global `"
+                                                      spelled
+                                                      "` of another module holds a `"
+                                                      (primitive/code-source name)
+                                                      "`"))
+                0)
+              (let [local
+                      (primitive/datum->syntax name
+                                               (subslice spelled (len prefix) (len spelled)))
+                    known (records-get (.roots l) (key-of (.module l) local))
+                    key (primitive/code-str "global " (key-of (.module l) local))]
+                (when (and (entry? known)
+                           (match (get (load (.handled l)) key)
+                             (Some [_] false)
+                             (None [] true)))
+                  (set! (.handled l) key 1)
+                  ; as the edit writes it, when it does
+                  (let [written (submitted-global l local)]
+                    (redefine-global! l
+                                      entries
+                                      local
+                                      (if (entry? written)
+                                          written
+                                          (written-at (primitive/code-nth known 3) name))
+                                      names))
+                  0))))))
+    0))
+
+;;; The form of L's edit that defines the global NAME, or `()`.
+(defn submitted-global [(l (ptr Lowering)) (name Code)] (-> Code)
+  (let [(mut found) `()]
+    (for [i 1 (primitive/code-count (.forms l))]
+      (let [f (primitive/code-nth (.forms l) i)]
+        (when (and (global-form? f) (same-text? (primitive/code-nth f 1) name))
+          (set! found f)
+          0)))
+    (load found)))
+
+;;; Lower F, an edit to the struct or sum KNOWN is the program's record of.
+(defn change-type! [(l (ptr Lowering)) (entries (ptr Table)) (f Code) (known Code)]
   (-> i64)
   (let [name (primitive/code-nth f 1)
         module (.module l)
-        record (records-get (.layouts l) (key-of module name))
-        recorded (entry? record)
-        before
-          (if recorded
-              (primitive/code-nth record 5)
-              (struct-fields (primitive/code-nth known 2)))
-        fields (struct-fields f)
-        (mut added) 0]
-    (for [i 0 (primitive/code-count fields)]
-      (let [field (primitive/code-nth fields i)]
-        (unless (has-field? before (primitive/code-nth field 0) (primitive/code-nth field 1))
-          (set! added (+ (load added) 1))
-          0)))
-    (if (and (= (primitive/code-count (.numbers l)) 0)
-             (or (not recorded) (> (load added) 0)))
-        ; ask: the accepted struct's layout when no edit has changed it yet, and
-        ; what each added field's type takes
-        (do
-          (unless recorded
-            (ask-size! l name)
-            (for [i 0 (primitive/code-count before)]
-              (ask! l
-                    (primitive/code-str "(live/offset-of "
-                                        (primitive/code-source name)
-                                        " "
-                                        (primitive/code-source (primitive/code-nth (primitive/code-nth before
-                                                                                                       i)
-                                                                                   0))
-                                        ")")))
-            0)
-          (for [i 0 (primitive/code-count fields)]
-            (let [field (primitive/code-nth fields i)]
-              (unless (has-field? before
-                                  (primitive/code-nth field 0)
-                                  (primitive/code-nth field 1))
-                (ask-size! l (primitive/code-nth field 1))
-                0)))
-          0)
-        (let [size
-                (if recorded
-                    (primitive/code-int (primitive/code-nth record 2))
-                    (number! l name))
-              align
-                (if recorded
-                    (primitive/code-int (primitive/code-nth record 3))
-                    (number! l name))
-              old (primitive/code-list-new)]
-          ; where the accepted struct's fields are
-          (if recorded
-              (for [i 0 (primitive/code-count before)]
-                (primitive/code-list-push! old (primitive/code-nth before i)))
-              (for [i 0 (primitive/code-count before)]
-                (let [b (primitive/code-nth before i)]
-                  (primitive/code-list-push! old
-                                             `(~(primitive/code-nth b 0) ~(primitive/code-nth b
-                                                                                                1)
-                                                 ~(number! l name))))))
-          (let [placed-before (primitive/code-list-done old)
-                ; Coil laid the struct out with its spare room last, so the
-                ; room begins no later than this
-                (mut used)
-                  (if recorded
-                      (primitive/code-int (primitive/code-nth record 4))
-                      (- size (* 8 (struct-room (primitive/code-nth known 2)))))
-                placed (primitive/code-list-new)
-                slots (primitive/code-list-new)
-                ; the fields an earlier edit took away, each `(NAME)`
-                gone
-                  (if (and recorded (> (primitive/code-count record) 6))
-                      (primitive/code-nth record 6)
-                      `())
-                after (primitive/code-list-new)
-                now-gone (primitive/code-list-new)]
-            (for [i 0 (primitive/code-count gone)]
-              (primitive/code-list-push! now-gone (primitive/code-nth gone i)))
-            (for [i 0 (primitive/code-count fields)]
-              (let [field (primitive/code-nth fields i)
-                    field-name (primitive/code-nth field 0)
-                    type (primitive/code-nth field 1)
-                    known-at (kept-at placed-before field-name type)
-                    offset
-                      (if (>= known-at 0)
-                          known-at
-                          (let [field-size (number! l name)
-                                field-align (number! l name)
-                                start (align-up (load used) (if (> field-align 0) field-align 1))]
-                            (when (> field-align align)
-                              (primitive/report field
-                                                (primitive/code-str "live: the field `"
-                                                                    (primitive/code-source field-name)
-                                                                    "` is aligned to "
-                                                                    (primitive/int->str field-align)
-                                                                    " bytes, and the objects of `"
-                                                                    (primitive/code-source name)
-                                                                    "` this program has built are aligned to "
-                                                                    (primitive/int->str align)
-                                                                    "; build the program again to add it"))
-                              0)
-                            (set! used (+ start field-size))
-                            start))]
-                (primitive/code-list-push! placed `(~@field :at ~offset))
-                (primitive/code-list-push! slots `(~field-name ~type ~offset))))
-            (when (> (load used) size)
-              (primitive/report name
-                                (primitive/code-str "live: `"
-                                                    (primitive/code-source name)
-                                                    "` has no room left for this edit: its objects are "
-                                                    (primitive/int->str size)
-                                                    " bytes, and its fields would now end at byte "
-                                                    (primitive/int->str (load used))
-                                                    " (a removed field's bytes are not used again); build the program again to make room"))
-              0)
-            (primitive/code-list-push! (.out l) `(retire-struct ~name))
-            ; A field that went away, or has another type now, can still be
-            ; read where it was (`live/old`). The reader of one that went away
-            ; before under the same name is replaced.
-            (for [i 0 (primitive/code-count placed-before)]
-              (let [b (primitive/code-nth placed-before i)]
-                (unless (has-field? fields (primitive/code-nth b 0) (primitive/code-nth b 1))
-                  (let [reader (old-reader name (primitive/code-nth b 0))]
-                    (when (old-field? gone (primitive/code-nth b 0))
-                      (primitive/code-list-push! after `(retire-defn ~reader))
-                      0)
-                    (primitive/code-list-push! after
-                                               `(defn* ~reader [(of (ptr ~name))]
-                                                  (-> ~(written-at (primitive/code-nth b 1) name))
-                                                  (primitive/load (primitive/cast (ptr ~(written-at (primitive/code-nth b
-                                                                                                                        1)
-                                                                                                    name))
-                                                                                  (primitive/index (primitive/cast (ptr u8)
-                                                                                                                   of)
-                                                                                                   ~(primitive/code-nth b
-                                                                                                                        2))))))
-                    (unless (old-field? gone (primitive/code-nth b 0))
-                      (primitive/code-list-push! now-gone `(~(primitive/code-nth b 0)))
-                      0)
-                    0))))
-            ; the layout is named as the module's own text names it
-            (primitive/code-list-push! (.out l)
-                                       (unwritten `(import "coil.layout" :as live--layout)))
-            (primitive/code-list-push! (.out l)
-                                       (unwritten `(~@(struct-head f)
-                                                      :layout
-                                                      (live--layout/Explicit)
-                                                      :size
-                                                      ~(if (> (load used) size)
-                                                           (align-up (load used) align)
-                                                           size)
-                                                      :align
-                                                      ~align
-                                                      [~@(primitive/code-list-done placed)])))
-            (let [readers (primitive/code-list-done after)]
-              (for [i 0 (primitive/code-count readers)]
-                (primitive/code-list-push! (.out l) (primitive/code-nth readers i))))
-            (records-put! (.layouts l)
-                          (key-of module name)
-                          `(~module ~name ~size ~align ~(load used)
-                              ~(primitive/code-list-done slots)
-                              ~(primitive/code-list-done now-gone)))
-            (records-put! (.types l) (key-of module name) `(~module ~name ~f))
-            (declare-again! l entries name)
-            (recheck-dependents! l entries (qualified module name) name)
-            (primitive/code-list-push! (.report l) `(changed ~name))
-            0)))))
-
-; ---- sums ---------------------------------------------------------------------
-; `(defsum NAME (VARIANT [FIELD…])…)`. A sum of the program can gain variants.
-; The variants it has stay as they are, in their order, so a value built
-; before the edit is the value it was; and the sum's values stay the size they
-; were, which the edit is rejected for when a new variant holds more than the
-; sum has room for. A generic sum is left as written.
+        (mut names) (affected-types l name)]
+    (for [i 0 (len names)]
+      (let [text (get names i)
+            own (= i 0)
+            this (if own name (primitive/datum->syntax name text))
+            key (primitive/code-str "type " (key-of module this))
+            ; a type this edit changes itself is laid out where it is written
+            elsewhere
+              (and (not own)
+                   (named? (.changed l) (primitive/code-source (qualified module this))))]
+        (unless (or elsewhere
+                    (match (get (load (.handled l)) key)
+                      (Some [_] true)
+                      (None [] false)))
+          (set! (.handled l) key 1)
+          (let [old (primitive/code-nth (records-get (.types l) (key-of module this)) 2)
+                new (if own f (written-at old name))]
+            (if (sum-form? old)
+                (reshape-sum! l this old new (mut names))
+                (reshape-struct! l this old new (mut names)))
+            (records-put! (.types l) (key-of module this) `(~module ~this ~new))
+            (primitive/code-list-push! (.reshaped l) `(~module ~this))
+            (declare-again! l entries this)
+            (recheck-dependents! l entries (qualified module this) this (mut names))
+            (reshape-globals! l entries this (mut names))
+            0))))
+    (primitive/code-list-push! (.report l) `(changed ~name))
+    0))
 
 (defn sum-form? [(f Code)] (-> bool)
   (and (primitive/code-list? f)
@@ -1998,7 +2294,7 @@
        (primitive/code-eq (primitive/code-nth f 0) `defsum)
        (primitive/code-sym? (primitive/code-nth f 1))))
 
-;;; Where the sum F's variants begin: after its options and type parameters.
+;;; Where F's variants begin: after its options and type parameters.
 (defn sum-variants-at [(f Code)] (-> i64)
   (let [(mut at) 2]
     (loop (if (and (< (load at) (primitive/code-count f))
@@ -2011,134 +2307,48 @@
               (break)))
     (load at)))
 
-;;; Whether the sum F is left as written: it has type parameters or options.
+;;; Whether the sum F is generic: it is left as written.
 (defn plain-sum? [(f Code)] (-> bool)
-  (!= (sum-variants-at f) 2))
+  (< 2 (sum-variants-at f)))
 
-;;; The name of a variant as written: `V`, or `(V [FIELD…])`.
 (defn variant-name [(v Code)] (-> Code)
   (if (primitive/code-list? v) (primitive/code-nth v 0) v))
 
-;;; Lower F, an edit to the live sum KNOWN is the program's record of.
-(defn change-sum! [(l (ptr Lowering)) (entries (ptr Table)) (f Code) (known Code)]
-  (-> i64)
-  (let [name (primitive/code-nth f 1)
-        module (.module l)
-        before (primitive/code-nth known 2)
-        (mut kept) (>= (primitive/code-count f) (primitive/code-count before))]
-    (when (load kept)
-      (for [i 2 (primitive/code-count before)]
-        (unless (same-text? (primitive/code-nth before i) (primitive/code-nth f i))
-          (set! kept false)
-          0))
-      0)
-    (cond (not (load kept))
-            (do
-              (primitive/code-session-condition! (not-implemented))
-              (primitive/report f
-                                (primitive/code-str "live does not support changing or removing a variant yet: `"
-                                                    (primitive/code-source name)
-                                                    "` can gain variants after the ones it has, which stay as they are"))
-              0)
-          ; ask how big the sum's values are, and how big they would be: the
-          ; probe defines the edited sum under names of its own
-          (= (primitive/code-count (.numbers l)) 0)
-            (let [trial (primitive/code-str "live--trial-" (primitive/code-source name))
-                  (mut text) (primitive/code-str "(defsum " trial)]
-              (for [i 2 (primitive/code-count f)]
-                (let [v (primitive/code-nth f i)]
-                  (if (primitive/code-list? v)
-                      (do
-                        (set! text
-                              (primitive/code-str (load text)
-                                                  " (live--trial-"
-                                                  (primitive/code-source (primitive/code-nth v
-                                                                                             0))))
-                        (for [k 1 (primitive/code-count v)]
-                          (set! text
-                                (primitive/code-str (load text)
-                                                    " "
-                                                    (primitive/code-source (primitive/code-nth v
-                                                                                               k)))))
-                        (set! text (primitive/code-str (load text) ")")))
-                      (set! text
-                            (primitive/code-str (load text)
-                                                " live--trial-"
-                                                (primitive/code-source v))))))
-              (ask-size! l name)
-              (push! (.trial l) (primitive/code-str (load text) ")"))
-              (ask-size! l (primitive/code-nth `(~(primitive/code-symbol trial)) 0)))
-          :else
-            (let [size (number! l name)
-                  align (number! l name)
-                  size-now (number! l name)
-                  align-now (number! l name)]
-              (unless (and (= size size-now) (= align align-now))
-                (primitive/report name
-                                  (primitive/code-str "live: `"
-                                                      (primitive/code-source name)
-                                                      "` would no longer be the "
-                                                      (primitive/int->str size)
-                                                      " bytes its values are ("
-                                                      (primitive/int->str size-now)
-                                                      " with this edit): a new variant holds more than the sum has room for; build the program again to add it"))
-                0)
-              (primitive/code-list-push! (.out l) `(retire-sum ~name))
-              (primitive/code-list-push! (.out l) f)
-              (records-put! (.types l) (key-of module name) `(~module ~name ~f))
-              (declare-again! l entries name)
-              (recheck-dependents! l entries (qualified module name) name)
-              ; what names a variant the sum had depends on the sum by it
-              (for [i 2 (primitive/code-count before)]
-                (recheck-dependents! l
-                                     entries
-                                     (qualified module
-                                                (variant-name (primitive/code-nth before i)))
-                                     name))
-              (primitive/code-list-push! (.report l) `(changed ~name))
-              0))))
-
-;;; Lower the sum F: a live type of the program from now on, or an edit to one.
 (defn lower-sum! [(l (ptr Lowering)) (entries (ptr Table)) (f Code)] (-> i64)
   (let [name (primitive/code-nth f 1)
         known (records-get (.types l) (key-of (.module l) name))]
     (cond (entry? known)
             (cond (same-text? (primitive/code-nth known 2) f) 0
                   (plain-sum? f) (refuse-unsupported! f "sum type")
-                  :else (change-sum! l entries f known))
+                  :else (change-type! l entries f known))
           (> (len (unsupported-change (.module l) f)) 0)
             (refuse-unsupported! f (unsupported-change (.module l) f))
-          (plain-sum? f)
-            (do (try-type! l f) (primitive/code-list-push! (.out l) f) 0)
+          (plain-sum? f) (do (primitive/code-list-push! (.out l) f) 0)
           :else
             (do
-              (try-type! l f)
               (primitive/code-list-push! (.out l) f)
               (records-put! (.types l)
                             (key-of (.module l) name)
                             `(~(.module l) ~name ~f))
               0))))
 
-;;; Whether the struct F is left as written: it is not a live type.
-(defn plain-struct? [(l (ptr Lowering)) (f Code)] (-> bool)
-  (or (frozen-struct? f)
-      (generic-struct? f)
-      (c-struct? l (primitive/code-nth f 1))))
-
-;;; Lower the struct F: a live type of the program from now on, or an edit to
-;;; one. An edit that writes the struct as the program has it changes nothing.
 (defn lower-struct! [(l (ptr Lowering)) (entries (ptr Table)) (f Code)] (-> i64)
   (let [name (primitive/code-nth f 1)
         known (records-get (.types l) (key-of (.module l) name))]
     (cond (entry? known)
             (cond (same-text? (primitive/code-nth known 2) f) 0
-                  (plain-struct? l f) (refuse-unsupported! f "struct")
-                  :else (change-struct! l entries f known))
+                  (generic-struct? f) (refuse-unsupported! f "struct")
+                  :else (change-type! l entries f known))
           (> (len (unsupported-change (.module l) f)) 0)
             (refuse-unsupported! f (unsupported-change (.module l) f))
-          (plain-struct? l f)
-            (do (try-type! l f) (primitive/code-list-push! (.out l) f) 0)
-          :else (do (try-type! l f) (define-struct! l f)))))
+          (generic-struct? f) (do (primitive/code-list-push! (.out l) f) 0)
+          :else
+            (do
+              (primitive/code-list-push! (.out l) f)
+              (records-put! (.types l)
+                            (key-of (.module l) name)
+                            `(~(.module l) ~name ~f))
+              0))))
 
 ;;; The text the transaction entry is lowered with where it reports what the
 ;;; edit did; the transform over the checked program puts the report there.
@@ -2155,6 +2365,8 @@
                     (types (ptr Records))
                     (kept (ptr Records))
                     (layouts (ptr Records))
+                    (reshaped CodeBuilder)
+                    (roots (ptr Records))
                     (cursor (ptr i64))
                     (probe (ptr (ArrayList (slice u8))))
                     (probed (ptr Code))
@@ -2169,6 +2381,9 @@
             :out (primitive/code-list-new)
             :updates (primitive/code-list-new)
             :migrations (primitive/code-list-new)
+            :relays (primitive/code-list-new)
+            :roots roots
+            :reshaped reshaped
             :recheck recheck
             :report report
             :submitted (submitted-keys m)
@@ -2210,6 +2425,8 @@
         (cond (commit-entry? f) 0
               (delete-form? f) (lower-deletion! (mut l) entries f)
               (migrate-form? f) (lower-migration! (mut l) f i)
+              (global-form? f) (lower-global! (mut l) entries f)
+              (or (member-form? f `live/init) (member-form? f `live/becomes)) 0
               (live-defn? f) (lower-definition! (mut l) entries f)
               (impl-form? f)
                 (do
@@ -2248,6 +2465,7 @@
                                          ~(primitive/code-nth f 3)
                                          (do
                                            (rt/publish-begin!)
+                                           ~@(primitive/code-list-done (.relays l))
                                            ~@(primitive/code-list-done (.updates l))
                                            ~@(primitive/code-list-done (.migrations l))
                                            (rt/publish-end! ~(report-placeholder))
@@ -2290,6 +2508,8 @@
               recheck (primitive/code-list-new)
               report (primitive/code-list-new)
               elsewhere (primitive/code-list-new)
+              reshaped (primitive/code-list-new)
+              (mut roots) (records-new)
               (mut layouts) (records-new)
               (mut cursor) 0
               (mut probe) (ArrayList::new [(slice u8)] (malloc-allocator))
@@ -2306,6 +2526,11 @@
               (records-put! (mut types)
                             (key-of (primitive/code-nth t 0) (primitive/code-nth t 1))
                             t)))
+          (for [i 0 (primitive/code-count (state-roots state))]
+            (let [r (primitive/code-nth (state-roots state) i)]
+              (records-put! (mut roots)
+                            (key-of (primitive/code-nth r 0) (primitive/code-nth r 1))
+                            r)))
           (for [i 0 (primitive/code-count (state-forms state))]
             (let [k (primitive/code-nth (state-forms state) i)]
               (records-put! (mut kept)
@@ -2349,6 +2574,8 @@
                                                            (mut types)
                                                            (mut kept)
                                                            (mut layouts)
+                                                           reshaped
+                                                           (mut roots)
                                                            (mut cursor)
                                                            (mut probe)
                                                            (mut probed)
@@ -2360,8 +2587,12 @@
           (primitive/code-session-stage! `(~(table-entries (mut table)) ~(primitive/code-list-done recheck)
                                              ~(primitive/code-list-done report)
                                              ~(records-list (mut types))
-                                             ~(records-list (mut layouts))
-                                             ~(records-list (mut kept))))
+                                             ~(let [now (primitive/code-list-done reshaped)]
+                                                (if (> (primitive/code-count now) 0)
+                                                    now
+                                                    (state-layouts state)))
+                                             ~(records-list (mut kept))
+                                             ~(records-list (mut roots))))
           ; An edit that has to ask before it can lay a struct out is refused,
           ; with what to ask.
           (when (> (len probe) 0)
@@ -2449,6 +2680,7 @@
             recheck (state-recheck state)
             report (primitive/code-list-new)
             pending (primitive/code-list-new)
+            (mut seen) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))
             out (primitive/code-list-new)]
         (for [i 0 (primitive/code-count (state-report state))]
           (primitive/code-list-push! report
@@ -2460,7 +2692,22 @@
             (primitive/code-list-push! forms module)
             (for [i 1 (primitive/code-count m)]
               (let [f (primitive/code-nth m i)
-                    r (rechecked recheck module f)]
+                    found (rechecked recheck module f)
+                    ; An implementation is spelled as its function is, and so
+                    ; is the stub an edit of a type compiles again after it:
+                    ; the first form of the name is the implementation.
+                    mark
+                      (if (= (primitive/code-count found) 0)
+                          ""
+                          (primitive/code-str (primitive/code-source module)
+                                              " "
+                                              (primitive/code-source (primitive/code-nth found
+                                                                                         1))))
+                    again
+                      (and (> (len mark) 0)
+                           (match (get seen mark) (Some [_] true) (None [] false)))
+                    r (if again `() found)]
+                (when (and (> (len mark) 0) (not again)) (set! (mut seen) mark 1) 0)
                 (primitive/code-list-push! forms
                                            (if (= (primitive/code-count r) 0)
                                                f

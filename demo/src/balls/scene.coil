@@ -41,9 +41,7 @@
                :vy (+ 2 (- i (* (/ i 7) 7)))))))
   0)
 
-; `:live/room` is how many 8-byte words of spare room each particle has for the
-; fields later edits add. The particles a program has built cannot grow.
-(defstruct Particle :live/room 4 [(x i64) (y i64) (vx i64) (vy i64)])
+(defstruct Particle [(x i64) (y i64) (vx i64) (vy i64)])
 
 ; The particles are made exactly once and survive every later edit. Everything
 ; else here is code, and all of it can be redefined while `run` is mid-flight.

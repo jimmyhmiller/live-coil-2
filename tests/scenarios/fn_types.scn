@@ -168,18 +168,26 @@
 (defn G [] (-> i64) (F 1 2 3))
 ;;@ expect (G) = 6
 
-;;@ scenario type.global.change: changing a global is not supported yet, is refused as that, and changes nothing (SPEC.md A3, not-implemented)
+;;@ scenario type.global.change: a global is defined again; a constant is what its source says now and what reads it is compiled again, and a cell keeps what it held
 ;;@ edit
 (module app) (import "live")
+(import "coil.var" :use [Var var-static])
 (defstruct Point [(x i64) (y i64)])
 (def limit i64 10)
+(def count (var-static i64 5))
 (defn area [(p (ptr Point))] (-> i64) (* (.x p) (.y p)))
 (defn measure [] (-> i64) (let [(mut p) (Point :x 3 :y 4)] (+ (area (mut p)) limit)))
+(defn bump [] (-> i64) (set count (+ (get count) 1)) (get count))
 ;;@ expect (measure) = 22
-;;@ unsupported live does not support changing a global yet: `limit`
+;;@ expect (bump) = 6
+;;@ edit
 (module app)
 (def limit i64 20)
-;;@ expect (measure) = 22
+(def count (var-static i64 100))
+;;@ reports (redefined limit)
+;;@ reports (recompiled measure)
+;;@ expect (measure) = 32
+;;@ expect (bump) = 7
 ;;@ edit
 (module app)
 (defstruct Size [(w i64) (h i64)])

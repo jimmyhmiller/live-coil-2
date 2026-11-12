@@ -1,13 +1,15 @@
 ; STEP 2: change a struct under live data.
 ;
 ; `Particle` gains two fields. The 18 particles on screen were built before the
-; edit and are still moving: they are the same objects, and `live/migrate` gives
-; each its values as the edit lands, between two frames. No reseeding, no
-; restart. Coil has no field defaults, so the code that builds a Particle says
-; what the new fields are.
+; edit and are still moving: each is built again, between two frames, with what
+; `live/init` says the new fields are. No reseeding, no restart. Coil has no
+; field defaults, so the code that builds a Particle names the new fields too.
 
-(defstruct Particle :live/room 4
+(defstruct Particle
   [(x i64) (y i64) (vx i64) (vy i64) (hue i64) (visible bool)])
+
+(live/init Particle hue 20)
+(live/init Particle visible true)
 
 (defn tint [(p Particle)] (-> i64)
   (if (.visible p) (+ (.hue p) (/ (.x p) 3)) 0))
@@ -23,8 +25,16 @@
     (when (> ny 386) (set! ny 386) (set! nvy (- 0 nvy)))
     (Particle :x nx :y ny :vx nvx :vy nvy :hue (.hue p) :visible (.visible p))))
 
-(live/migrate
-  (for [i 0 (len (load (world)))]
-    (let [p (elem (world) i)]
-      (set! (.hue p) 20)
-      (set! (.visible p) true))))
+(defn seed [] (-> i64)
+  (for [i 0 18]
+    (let [sx (* i 37)
+          sy (* i 53)]
+      (push! (world)
+             (Particle
+               :x (+ 20 (- sx (* (/ sx 600) 600)))
+               :y (+ 20 (- sy (* (/ sy 360) 360)))
+               :vx (+ 2 (- i (* (/ i 5) 5)))
+               :vy (+ 2 (- i (* (/ i 7) 7)))
+               :hue 20
+               :visible true))))
+  0)
