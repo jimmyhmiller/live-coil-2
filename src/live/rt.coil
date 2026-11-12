@@ -43,10 +43,7 @@
         steady-end!
         last-report
         held
-        answer
-        numbers-capacity
-        number!
-        numbers-address)
+        answer)
 
 ;;; Write VALUE to OUT as `{}` prints it: the value of an expression sent over
 ;;; nREPL.
@@ -225,22 +222,6 @@
         0
         (must "live: the publish lock could not be released"
               (unlock! (field g lock))))))
-
-;;; How many numbers a probe leaves at most, the count among them.
-(defn numbers-capacity [] (-> i64)
-  1024)
-
-;;; Where a probe (`live/numbers`) leaves what an edit asked: how many numbers,
-;;; then each.
-(defn numbers [] (-> (ptr (array i64 1024)))
-  (primitive/alloc-static (array i64 1024)))
-
-(defn number! [(at i64) (n i64)] (-> i64)
-  (set! (load (numbers)) at n)
-  0)
-
-(defn numbers-address [] (-> i64)
-  (primitive/cast i64 (numbers)))
 
 ; ---- values across a type edit ----------------------------------------------------
 ; An edit that changes a struct or a sum lays it out anew, so every value of it
