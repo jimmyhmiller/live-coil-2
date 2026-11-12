@@ -92,8 +92,12 @@ What an edit cannot reach, it does not build again:
 - a value the program reaches only through a raw pointer (`(ptr T)` fields are
   copied as pointers). `(live/migrate BODY…)`, code of the edit that runs once
   as the edit lands, is for those;
-- a value of a generic struct of the program's own that holds the changed type
-  by value (`ArrayList` and `Var` are known; others are copied as bytes);
+- a value of another generic that holds the changed type by value. A list
+  and a cell are built again; an `Option`, a `HashMap` or a generic struct of
+  the program's own is the bytes it was. The edit's reply names each such
+  instance the program has made, `(not-rebuilt "Pair" [app.Point i64])`: it
+  matters for one the program holds across the edit, and not for one that only
+  passes through a call;
 - a value in a local of a function that is mid-flight when the edit lands.
   `(live/steady BODY…)` marks what must see one version of the program, a
   frame or a request: no edit lands while BODY runs.
@@ -103,6 +107,13 @@ that depend on one, are refused as `not-implemented`.
 
 A migration that calls a paused function waits there, as any thread does; the
 edit that redefines the function has to come over another connection.
+
+An edit to a type compiles at most sixteen of the functions that use it
+itself (`(live/eager N)` in the edit says another number) and reports the rest
+as `(deferred f)`. Each of those is compiled when it is first called, or when
+the nREPL server's own thread gets to it, a module's together; one that no
+longer typechecks is paused then, which the program says on standard error. A
+program that does not serve edits compiles everything in the edit.
 
 ### The demo
 

@@ -286,3 +286,26 @@
 (module app)
 (defstruct Dot [(x i64) (hue i64) (on Seen) (why i64)])
 ;;@ expect (total) = 29
+
+;;@ scenario type.generic: an edit says which instances of other generics hold the changed type by value: a value of one that the program holds across the edit is not built again
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use *)
+(defstruct Point [(x i64) (y i64)])
+(defstruct Pair [A B] [(a A) (b B)])
+(defn made [] (-> i64)
+  (let [(mut l) (ArrayList::new [Point] (malloc-allocator))
+        p (Pair :a (Point :x 1 :y 2) :b 3)]
+    (push! (mut l) (Point :x 1 :y 2))
+    (+ (len l) (.b p))))
+;;@ expect (made) = 4
+;;@ edit
+(module app)
+(defstruct Point [(x i64) (y i64) (q i64)])
+(live/init Point q 0)
+;;@ reports (changed Point)
+;;@ reports (not-rebuilt "Pair" [app.Point i64])
+;;@ reports (paused made
+

@@ -2346,7 +2346,66 @@
             (recheck-dependents! l entries (qualified module this) this (mut names))
             (reshape-globals! l entries this (mut names))
             0))))
+    (unrebuilt-instances! l (mut names))
     (primitive/code-list-push! (.report l) `(changed ~name))
+    0))
+
+;;; Whether ARGUMENT, a type argument as the compiler writes it, holds one of
+;;; the types QUALIFIED by value: it is one, or an application of a generic to
+;;; one. What a pointer or a slice points at is not held.
+(defn holds-by-value? [(argument Code) (qualified (ptr (ArrayList (slice u8))))]
+  (-> bool)
+  (cond (primitive/code-sym? argument) (named? qualified (primitive/code-source argument))
+        (and (primitive/code-list? argument) (> (primitive/code-count argument) 0))
+          (let [head (primitive/code-source (primitive/code-nth argument 0))
+                (mut found) false]
+            (unless (or (= head "ptr") (= head "slice") (= head "ref") (= head "mut")
+                        (= head "fnptr"))
+              (for [i 1 (primitive/code-count argument)]
+                (when (holds-by-value? (primitive/code-nth argument i) qualified)
+                  (set! found true)
+                  0))
+              0)
+            (load found))
+        :else false))
+
+;;; Say in L's report which instances of generic structs and sums the program
+;;; has made hold one of the changed types NAMES by value and are not built
+;;; again: `(not-rebuilt GENERIC [ARGUMENT…])`. `live.rt/Reshape` has an impl
+;;; for a list and a cell; a value of another generic that the program still
+;;; holds across the edit is the bytes it was, which are no longer a value of
+;;; it. One that only passes through a call, as an `Option` a function
+;;; answers, is never held across an edit.
+(defn unrebuilt-instances! [(l (ptr Lowering)) (names (ptr (ArrayList (slice u8))))]
+  (-> i64)
+  (let [made (primitive/code-session-monomorphs)
+        (mut qualified) (ArrayList::new [(slice u8)] (malloc-allocator))
+        (mut said) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))]
+    (for [i 0 (len (load names))]
+      (push! (mut qualified)
+             (primitive/code-str (primitive/code-source (.module l)) "." (get (load names) i))))
+    (for [i 1 (primitive/code-count made)]
+      (let [item (primitive/code-nth made i)]
+        (when (and (primitive/code-list? item)
+                   (>= (primitive/code-count item) 4)
+                   (primitive/code-int? (primitive/code-nth item 1))
+                   (>= (primitive/code-int (primitive/code-nth item 1)) 2)
+                   (primitive/code-string? (primitive/code-nth item 2)))
+          (let [generic (primitive/code-str (primitive/code-nth item 2))
+                arguments (primitive/code-nth item 3)
+                key (primitive/code-source item)
+                (mut held) false]
+            (for [k 0 (primitive/code-count arguments)]
+              (when (holds-by-value? (primitive/code-nth arguments k) (mut qualified))
+                (set! held true)
+                0))
+            (when (and (load held)
+                       (not (or (= generic "ArrayList") (= generic "Var")))
+                       (match (get said key) (Some [_] false) (None [] true)))
+              (set! (mut said) key 1)
+              (primitive/code-list-push! (.report l)
+                                         `(not-rebuilt ~(primitive/code-nth item 2) ~arguments))
+              0)))))
     0))
 
 (defn sum-form? [(f Code)] (-> bool)
