@@ -735,6 +735,9 @@
    ; number, as the text of an expression of the module named in `probed`
    (probe (ptr (ArrayList (slice u8))))
    (probed (ptr Code))
+   ; definitions the probe makes to ask about, as text: a probe is refused, so
+   ; they are never the program's
+   (trial (ptr (ArrayList (slice u8))))
    ; the structs this submission changes, by qualified name
    (changed (ptr (ArrayList (slice u8))))
    ; "MODULE KEY" of each live function and method this submission has
@@ -793,6 +796,7 @@
     :cursor (.cursor l)
     :probe (.probe l)
     :probed (.probed l)
+    :trial (.trial l)
     :changed (.changed l)
     :handled (.handled l)
     :c-structs (.c-structs l)))
@@ -1566,9 +1570,15 @@
           -1))))
 
 ;;; The probe that answers what this submission asked, as `live.edit/submit!`
-;;; reads it: the module it is an expression of, and the expression.
-(defn probe-of [(module Code) (asked (ptr (ArrayList (slice u8))))] (-> (slice u8))
-  (let [(mut out) (primitive/code-str (primitive/code-source module) " (live/numbers")]
+;;; reads it: the module it is submitted to, the definitions it makes there,
+;;; and after `;;entry;;` the expression that is its transaction entry.
+(defn probe-of [(module Code)
+                (trial (ptr (ArrayList (slice u8))))
+                (asked (ptr (ArrayList (slice u8))))] (-> (slice u8))
+  (let [(mut out) (primitive/code-str (primitive/code-source module) " ")]
+    (for [i 0 (len (load trial))]
+      (set! out (primitive/code-str (load out) (get (load trial) i) " ")))
+    (set! out (primitive/code-str (load out) ";;entry;; (live/numbers"))
     (for [i 0 (len (load asked))]
       (set! out (primitive/code-str (load out) " " (get (load asked) i))))
     (primitive/code-str (load out) ")")))
@@ -1806,6 +1816,138 @@
             (primitive/code-list-push! (.report l) `(changed ~name))
             0)))))
 
+; ---- sums ---------------------------------------------------------------------
+; `(defsum NAME (VARIANT [FIELD…])…)`. A sum of the program can gain variants.
+; The variants it has stay as they are, in their order, so a value built
+; before the edit is the value it was; and the sum's values stay the size they
+; were, which the edit is rejected for when a new variant holds more than the
+; sum has room for. A generic sum is left as written.
+
+(defn sum-form? [(f Code)] (-> bool)
+  (and (primitive/code-list? f)
+       (>= (primitive/code-count f) 3)
+       (primitive/code-eq (primitive/code-nth f 0) `defsum)
+       (primitive/code-sym? (primitive/code-nth f 1))))
+
+;;; Where the sum F's variants begin: after its options and type parameters.
+(defn sum-variants-at [(f Code)] (-> i64)
+  (let [(mut at) 2]
+    (loop (if (and (< (load at) (primitive/code-count f))
+                   (not (primitive/code-list? (primitive/code-nth f (load at))))
+                   (not (primitive/code-sym? (primitive/code-nth f (load at)))))
+              (set! at
+                    (if (primitive/code-keyword? (primitive/code-nth f (load at)))
+                        (+ (load at) 2)
+                        (+ (load at) 1)))
+              (break)))
+    (load at)))
+
+;;; Whether the sum F is left as written: it has type parameters or options.
+(defn plain-sum? [(f Code)] (-> bool)
+  (!= (sum-variants-at f) 2))
+
+;;; The name of a variant as written: `V`, or `(V [FIELD…])`.
+(defn variant-name [(v Code)] (-> Code)
+  (if (primitive/code-list? v) (primitive/code-nth v 0) v))
+
+;;; Lower F, an edit to the live sum KNOWN is the program's record of.
+(defn change-sum! [(l (ptr Lowering)) (entries (ptr Table)) (f Code) (known Code)]
+  (-> i64)
+  (let [name (primitive/code-nth f 1)
+        module (.module l)
+        before (primitive/code-nth known 2)
+        (mut kept) (>= (primitive/code-count f) (primitive/code-count before))]
+    (when (load kept)
+      (for [i 2 (primitive/code-count before)]
+        (unless (same-text? (primitive/code-nth before i) (primitive/code-nth f i))
+          (set! kept false)
+          0))
+      0)
+    (cond (not (load kept))
+            (do
+              (primitive/code-session-condition! (not-implemented))
+              (primitive/report f
+                                (primitive/code-str "live does not support changing or removing a variant yet: `"
+                                                    (primitive/code-source name)
+                                                    "` can gain variants after the ones it has, which stay as they are"))
+              0)
+          ; ask how big the sum's values are, and how big they would be: the
+          ; probe defines the edited sum under names of its own
+          (= (primitive/code-count (.numbers l)) 0)
+            (let [trial (primitive/code-str "live--trial-" (primitive/code-source name))
+                  (mut text) (primitive/code-str "(defsum " trial)]
+              (for [i 2 (primitive/code-count f)]
+                (let [v (primitive/code-nth f i)]
+                  (if (primitive/code-list? v)
+                      (do
+                        (set! text
+                              (primitive/code-str (load text)
+                                                  " (live--trial-"
+                                                  (primitive/code-source (primitive/code-nth v
+                                                                                             0))))
+                        (for [k 1 (primitive/code-count v)]
+                          (set! text
+                                (primitive/code-str (load text)
+                                                    " "
+                                                    (primitive/code-source (primitive/code-nth v
+                                                                                               k)))))
+                        (set! text (primitive/code-str (load text) ")")))
+                      (set! text
+                            (primitive/code-str (load text)
+                                                " live--trial-"
+                                                (primitive/code-source v))))))
+              (ask-size! l name)
+              (push! (.trial l) (primitive/code-str (load text) ")"))
+              (ask-size! l (primitive/code-nth `(~(primitive/code-symbol trial)) 0)))
+          :else
+            (let [size (number! l name)
+                  align (number! l name)
+                  size-now (number! l name)
+                  align-now (number! l name)]
+              (unless (and (= size size-now) (= align align-now))
+                (primitive/report name
+                                  (primitive/code-str "live: `"
+                                                      (primitive/code-source name)
+                                                      "` would no longer be the "
+                                                      (primitive/int->str size)
+                                                      " bytes its values are ("
+                                                      (primitive/int->str size-now)
+                                                      " with this edit): a new variant holds more than the sum has room for; build the program again to add it"))
+                0)
+              (primitive/code-list-push! (.out l) `(retire-sum ~name))
+              (primitive/code-list-push! (.out l) f)
+              (records-put! (.types l) (key-of module name) `(~module ~name ~f))
+              (declare-again! l entries name)
+              (recheck-dependents! l entries (qualified module name) name)
+              ; what names a variant the sum had depends on the sum by it
+              (for [i 2 (primitive/code-count before)]
+                (recheck-dependents! l
+                                     entries
+                                     (qualified module
+                                                (variant-name (primitive/code-nth before i)))
+                                     name))
+              (primitive/code-list-push! (.report l) `(changed ~name))
+              0))))
+
+;;; Lower the sum F: a live type of the program from now on, or an edit to one.
+(defn lower-sum! [(l (ptr Lowering)) (entries (ptr Table)) (f Code)] (-> i64)
+  (let [name (primitive/code-nth f 1)
+        known (records-get (.types l) (key-of (.module l) name))]
+    (cond (entry? known)
+            (cond (same-text? (primitive/code-nth known 2) f) 0
+                  (plain-sum? f) (refuse-unsupported! f "sum type")
+                  :else (change-sum! l entries f known))
+          (> (len (unsupported-change (.module l) f)) 0)
+            (refuse-unsupported! f (unsupported-change (.module l) f))
+          (plain-sum? f) (do (primitive/code-list-push! (.out l) f) 0)
+          :else
+            (do
+              (primitive/code-list-push! (.out l) f)
+              (records-put! (.types l)
+                            (key-of (.module l) name)
+                            `(~(.module l) ~name ~f))
+              0))))
+
 ;;; Whether the struct F is left as written: it is not a live type.
 (defn plain-struct? [(l (ptr Lowering)) (f Code)] (-> bool)
   (or (frozen-struct? f)
@@ -1844,6 +1986,7 @@
                     (cursor (ptr i64))
                     (probe (ptr (ArrayList (slice u8))))
                     (probed (ptr Code))
+                    (trial (ptr (ArrayList (slice u8))))
                     (changed (ptr (ArrayList (slice u8))))
                     (handled (ptr (HashMap (slice u8) i64)))
                     (c-structs (ptr (ArrayList (slice u8))))] (-> Code)
@@ -1866,6 +2009,7 @@
             :cursor cursor
             :probe probe
             :probed probed
+            :trial trial
             :changed changed
             :handled handled
             :c-structs c-structs)]
@@ -1895,6 +2039,7 @@
                   (keep-form! (mut l) f)
                   (lower-impl! (mut l) entries f (names-changed? (mut l) f)))
               (struct-form? f) (lower-struct! (mut l) entries f)
+              (sum-form? f) (lower-sum! (mut l) entries f)
               (> (len (unsupported-change (.module l) f)) 0)
                 (refuse-unsupported! f (unsupported-change (.module l) f))
               (derive-form? f)
@@ -1967,6 +2112,7 @@
               (mut cursor) 0
               (mut probe) (ArrayList::new [(slice u8)] (malloc-allocator))
               (mut probed) `()
+              (mut trial) (ArrayList::new [(slice u8)] (malloc-allocator))
               (mut types) (records-new)
               (mut kept) (records-new)
               (mut changed) (ArrayList::new [(slice u8)] (malloc-allocator))
@@ -1995,7 +2141,7 @@
               (when (lowers? m)
                 (for [k 1 (primitive/code-count m)]
                   (let [f (primitive/code-nth m k)]
-                    (when (struct-form? f)
+                    (when (or (struct-form? f) (sum-form? f))
                       (let [known
                               (records-get (mut types)
                                            (key-of (primitive/code-nth m 0)
@@ -2024,6 +2170,7 @@
                                                            (mut cursor)
                                                            (mut probe)
                                                            (mut probed)
+                                                           (mut trial)
                                                            (mut changed)
                                                            (mut handled)
                                                            (mut by-c))
@@ -2041,6 +2188,7 @@
                               (primitive/code-str "live: probe "
                                                   (probe-of (primitive/code-nth (load probed)
                                                                                 0)
+                                                            (mut trial)
                                                             (mut probe))))
             0)
           `(do

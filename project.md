@@ -47,13 +47,14 @@ the server):
 - An expression runs on a thread of its own and replies with its value as `{}`
   prints it.
 - A refused edit replies `eval-error` with `ex` its category: `does-not-compile`
-  with Coil's diagnostic, or `not-implemented` for a change to a sum type,
-  trait, alias, global or constant the program already defines. When the
+  with Coil's diagnostic, or `not-implemented` for a change to a trait, alias,
+  global or constant the program already defines. When the
   program's state file is missing or is another build's, every `eval` replies
   `state-unavailable` and says where it looked.
 
 What is live: every `defn` of the program (generic or not, with pattern or
-constant type parameters), every method of its impls, and every struct. A
+constant type parameters), every method of its impls, every struct and every
+sum. A
 `defn*`, a function that takes or returns `Code`, and a function with a calling
 convention of its own (`:cc`) are compiled as written.
 
@@ -90,7 +91,20 @@ not. A paused function waits for a definition that does.
 - A struct that is written to a file or a socket as its bytes is bigger in a
   live build than in a plain one.
 
-An edit that changes a struct is three submissions, which `live.edit/submit!`
+### Changing a sum
+
+Send the sum again with more variants after the ones it has. The variants it
+has stay as they are, in their order, so the values the program holds are the
+values they were. A match that does not cover a new variant is paused; one with
+a default arm is recompiled.
+
+- The sum's values stay the size they were. A new variant that holds more than
+  the sum has room for is rejected: a sum has no spare room of its own, only
+  what its largest variant takes.
+- Changing or removing a variant the sum has is `not-implemented`, and so is
+  any edit to a generic sum.
+
+An edit that changes a struct or a sum is three submissions, which `live.edit/submit!`
 makes (the nREPL server uses it): the edit, refused with what `live` has to
 know; a probe that answers with the sizes and offsets the program has; and the
 edit again with those numbers.

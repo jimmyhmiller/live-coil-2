@@ -65,8 +65,23 @@
           (match (find asked " ")
             (None [] status)
             (Some [space]
-                  (let [module (joined a "(module " (subslice asked 0 space) ")")
-                        entry (joined a (subslice asked (+ space 1) (len asked)) "" "")
+                  (let [rest (subslice asked (+ space 1) (len asked))
+                        ; the definitions the probe makes, then its entry
+                        mark ";;entry;; "
+                        split
+                          (match (find rest mark) (Some [at] at) (None [] 0))
+                        module
+                          (joined a
+                                  (joined a "(module " (subslice asked 0 space) ") (import \"live\") ")
+                                  (subslice rest 0 split)
+                                  "")
+                        entry
+                          (joined a
+                                  (match (find rest mark)
+                                    (Some [at] (subslice rest (+ at (len mark)) (len rest)))
+                                    (None [] rest))
+                                  ""
+                                  "")
                         ; refused by the entry: what it answers is where the
                         ; numbers are
                         address (jit/jit-compile-with-entry! session module entry)
