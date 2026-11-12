@@ -309,3 +309,44 @@
 ;;@ reports (not-rebuilt "Pair" [app.Point i64])
 ;;@ reports (paused made
 
+;;@ scenario type.twice: an edit builds values again as that edit changes them, and not as an earlier one did: a type one edit changed is, in a later edit that changes a type beside it, what it is now
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(defstruct Tag [(id i64)])
+(defstruct World [(origin Point) (tag Tag) (n i64)])
+(def state (var-static World (World :origin (Point :x 3 :y 4) :tag (Tag :id 5) :n 9)))
+(defn world [] (-> (ptr World)) (.cell state))
+(defn total [] (-> i64) (+ (.x (field (world) origin)) (+ (.y (field (world) origin)) (+ (.id (field (world) tag)) (.n (world))))))
+;;@ expect (total) = 21
+;;@ edit
+(module app)
+(defstruct Point [(x i64) (y i64) (z i64)])
+(live/init Point z 100)
+(def state (var-static World (World :origin (Point :x 0 :y 0 :z 0) :tag (Tag :id 0) :n 0)))
+;;@ reports (changed Point)
+;;@ expect (total) = 21
+;;@ expect (.z (field (world) origin)) = 100
+;;@ expect (do (set! (.z (field (world) origin)) 55) (.z (field (world) origin))) = 55
+;;@ edit
+(module app)
+(defstruct Tag [(id i64) (kind i64)])
+(live/init Tag kind 7)
+(def state (var-static World (World :origin (Point :x 0 :y 0 :z 0) :tag (Tag :id 0 :kind 0) :n 0)))
+;;@ reports (changed Tag)
+;;@ expect (total) = 21
+;;@ expect (.z (field (world) origin)) = 55
+;;@ expect (.kind (field (world) tag)) = 7
+;;@ edit
+(module app)
+(defn total [] (-> i64) (+ 1000 (.n (world))))
+;;@ expect (total) = 1009
+;;@ expect (do (set! (.kind (field (world) tag)) 8) (.kind (field (world) tag))) = 8
+;;@ edit
+(module app)
+(def state (var-static World (World :origin (Point :x 1 :y 1 :z 1) :tag (Tag :id 1 :kind 1) :n 1)))
+;;@ reports (redefined state)
+;;@ expect (.kind (field (world) tag)) = 8
+;;@ expect (.z (field (world) origin)) = 55

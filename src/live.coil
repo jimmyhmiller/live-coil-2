@@ -2052,6 +2052,7 @@
                        (names (ptr (ArrayList (slice u8))))] (-> i64)
   (let [text (primitive/code-source name)
         mirror (was-name name text)
+        edit (primitive/code-session-submission)
         self (primitive/gensym)
         was (primitive/gensym)
         held (primitive/gensym)
@@ -2103,13 +2104,21 @@
     (primitive/code-list-push! (.out l)
                                `(impl rt/Reshape ~name
                                   (was-size [(~self (ptr ~name))] (-> i64)
-                                    (primitive/cast i64 (primitive/sizeof ~mirror)))
+                                    (primitive/cast i64
+                                                    (if (= (rt/epoch) ~edit)
+                                                        (primitive/sizeof ~mirror)
+                                                        (primitive/sizeof ~name))))
                                   (was-align [(~self (ptr ~name))] (-> i64)
-                                    (primitive/cast i64 (primitive/alignof ~mirror)))
+                                    (primitive/cast i64
+                                                    (if (= (rt/epoch) ~edit)
+                                                        (primitive/alignof ~mirror)
+                                                        (primitive/alignof ~name))))
                                   (reshape! [(~self (ptr ~name)) (~was (ptr u8))] (-> i64)
-                                    (let [~held (primitive/cast (ptr ~mirror) ~was)]
-                                      ~@(primitive/code-list-done steps)
-                                      0))))
+                                    (if (= (rt/epoch) ~edit)
+                                        (let [~held (primitive/cast (ptr ~mirror) ~was)]
+                                          ~@(primitive/code-list-done steps)
+                                          0)
+                                        (rt/same! ~self ~was)))))
     0))
 
 ;;; The fields of the variant V, `(NAME [FIELD…])` or `(NAME)` or `NAME`.
@@ -2126,6 +2135,7 @@
                     (names (ptr (ArrayList (slice u8))))] (-> i64)
   (let [text (primitive/code-source name)
         mirror (was-name name text)
+        edit (primitive/code-session-submission)
         self (primitive/gensym)
         was (primitive/gensym)
         arms (primitive/code-list-new)
@@ -2187,15 +2197,24 @@
     (primitive/code-list-push! (.out l)
                                `(impl rt/Reshape ~name
                                   (was-size [(~self (ptr ~name))] (-> i64)
-                                    (primitive/cast i64 (primitive/sizeof ~mirror)))
+                                    (primitive/cast i64
+                                                    (if (= (rt/epoch) ~edit)
+                                                        (primitive/sizeof ~mirror)
+                                                        (primitive/sizeof ~name))))
                                   (was-align [(~self (ptr ~name))] (-> i64)
-                                    (primitive/cast i64 (primitive/alignof ~mirror)))
+                                    (primitive/cast i64
+                                                    (if (= (rt/epoch) ~edit)
+                                                        (primitive/alignof ~mirror)
+                                                        (primitive/alignof ~name))))
                                   (reshape! [(~self (ptr ~name)) (~was (ptr u8))] (-> i64)
-                                    (primitive/store! ~self
-                                                      (match (primitive/load (primitive/cast (ptr ~mirror)
-                                                                                             ~was))
-                                                        ~@(primitive/code-list-done arms)))
-                                    0)))
+                                    (if (= (rt/epoch) ~edit)
+                                        (do
+                                          (primitive/store! ~self
+                                                            (match (primitive/load (primitive/cast (ptr ~mirror)
+                                                                                                   ~was))
+                                                              ~@(primitive/code-list-done arms)))
+                                          0)
+                                        (rt/same! ~self ~was)))))
     0))
 
 ;;; Whether F is `(def NAME VALUE)`.
@@ -2586,6 +2605,7 @@
                                          ~(primitive/code-nth f 3)
                                          (do
                                            (rt/publish-begin!)
+                                           (rt/epoch! ~(primitive/code-session-submission))
                                            ~@(primitive/code-list-done (.relays l))
                                            ~@(primitive/code-list-done (.updates l))
                                            ~@(primitive/code-list-done (.migrations l))
@@ -2708,10 +2728,29 @@
           (primitive/code-session-stage! `(~(table-entries (mut table)) ~(primitive/code-list-done recheck)
                                              ~(primitive/code-list-done report)
                                              ~(records-list (mut types))
-                                             ~(let [now (primitive/code-list-done reshaped)]
-                                                (if (> (primitive/code-count now) 0)
-                                                    now
-                                                    (state-layouts state)))
+                                             ~(let [now (primitive/code-list-done reshaped)
+                                                    all (primitive/code-list-new)]
+                                                ; this edit's, and those of the
+                                                ; modules it did not edit
+                                                (for [i 0 (primitive/code-count now)]
+                                                  (primitive/code-list-push! all
+                                                                             (primitive/code-nth now
+                                                                                                 i)))
+                                                (for [i 0 (primitive/code-count (state-layouts state))]
+                                                  (let [r (primitive/code-nth (state-layouts state) i)
+                                                        (mut edited) false]
+                                                    (for [k 0 (primitive/code-count modules)]
+                                                      (let [m (primitive/code-nth modules k)]
+                                                        (when (and (lowers? m)
+                                                                   (commits? m)
+                                                                   (same-text? (primitive/code-nth m 0)
+                                                                               (primitive/code-nth r 0)))
+                                                          (set! edited true)
+                                                          0)))
+                                                    (unless (load edited)
+                                                      (primitive/code-list-push! all r)
+                                                      0)))
+                                                (primitive/code-list-done all))
                                              ~(records-list (mut kept))
                                              ~(records-list (mut roots))))
           ; An edit that has to ask before it can lay a struct out is refused,
