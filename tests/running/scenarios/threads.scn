@@ -178,6 +178,7 @@
 (def kept (var-static Point (Point :pad 0 :y 0 :x 0)))
 ;;@ reports (changed Point)
 ;;@ waited a thread has been in (live/blocking) at app.coil:
+;;@ waited inside app.step:
 ;;@ expect (.sums (st)) = 7
 ;;@ expect (.pad (.cell kept)) = 100
 ;;@ expect (.x (.cell kept)) = 3
@@ -205,3 +206,200 @@
 ;;@ expect (start) = 0
 ;;@ wait
 ;;@ stderr live: step ran outside a region
+;;@ scenario threads.meanwhile: while an edit waits for a thread that is in a blocking call, the program still answers expressions, and one of them can be what lets the thread go
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.time" :as time)
+(import "coil.thread" :as thread)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defstruct State [(held i64) (sums i64)])
+(def state (var-static State (State :held 0 :sums 0)))
+(defn st [] (-> (ptr State)) (.cell state))
+(defn* nap [(ms i64)] (-> i64)
+  (match (time/Duration::millis ms)
+    (Ok [d] (match (time/sleep d) (Ok [_] 0) (Err [_] 0)))
+    (Err [_] 0)))
+;;; Wait until the i64 at FLAG is 0. It reads memory, and calls nothing of the
+;;; program's.
+(defn* until-clear [(flag (ptr i64))] (-> i64)
+  (loop (if (= (primitive/load flag) 0) (break) (nap 5)))
+  0)
+(defn step [] (-> i64)
+  (when (= (.held (st)) 1)
+    (let [p (primitive/load (.cell kept))]
+      (live/blocking (until-clear (primitive/field (st) held)))
+      (set! (.sums (st)) (+ (.x p) (.y p)))
+      0))
+  0)
+(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (loop
+    (live/steady (step))
+    (nap 1))
+  argument)
+(defn start [] (-> i64)
+  (let [(mut t) (primitive/zeroed thread/Thread)]
+    (thread/Thread::spawn (mut t) (primitive/fnptr-of work) (primitive/cast (ptr i8) 0)))
+  0)
+(defn hold [] (-> i64) (set! (.held (st)) 1) 0)
+(defn release [] (-> i64) (set! (.held (st)) 0) 7)
+;;@ expect (start) = 0
+;;@ expect (hold) = 0
+;;@ wait
+;;@ meanwhile (release) = 7
+;;@ edit
+(module app)
+(defstruct Point [(pad i64) (y i64) (x i64)])
+(live/init Point pad 100)
+(def kept (var-static Point (Point :pad 0 :y 0 :x 0)))
+;;@ reports (changed Point)
+;;@ expect (.sums (st)) = 7
+;;@ expect (.pad (.cell kept)) = 100
+;;@ expect (.x (.cell kept)) = 3
+;;@ scenario threads.unrelated: an edit that lays out anew a type the thread in a blocking call does not hold lands while it is blocked, whether the function it is in is the program's as built or one an edit compiled; an edit to a type it does hold waits
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.time" :as time)
+(import "coil.thread" :as thread)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(defstruct Other [(a i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(def spare (var-static Other (Other :a 5)))
+(defstruct State [(held i64) (sums i64)])
+(def state (var-static State (State :held 0 :sums 0)))
+(defn st [] (-> (ptr State)) (.cell state))
+(defn* nap [(ms i64)] (-> i64)
+  (match (time/Duration::millis ms)
+    (Ok [d] (match (time/sleep d) (Ok [_] 0) (Err [_] 0)))
+    (Err [_] 0)))
+(defn* until-clear [(flag (ptr i64))] (-> i64)
+  (loop (if (= (primitive/load flag) 0) (break) (nap 5)))
+  0)
+(defn step [] (-> i64)
+  (when (= (.held (st)) 1)
+    (let [p (primitive/load (.cell kept))]
+      (live/blocking (until-clear (primitive/field (st) held)))
+      (set! (.sums (st)) (+ (.sums (st)) (+ (.x p) (.y p))))
+      0))
+  0)
+(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (loop
+    (live/steady (step))
+    (nap 1))
+  argument)
+(defn start [] (-> i64)
+  (let [(mut t) (primitive/zeroed thread/Thread)]
+    (thread/Thread::spawn (mut t) (primitive/fnptr-of work) (primitive/cast (ptr i8) 0)))
+  0)
+(defn hold [] (-> i64) (set! (.held (st)) 1) 0)
+(defn release [] (-> i64) (set! (.held (st)) 0) 7)
+;;@ expect (start) = 0
+;;@ expect (hold) = 0
+;;@ wait
+;;@ edit
+(module app)
+(defstruct Other [(pad i64) (a i64)])
+(live/init Other pad 9)
+(def spare (var-static Other (Other :pad 0 :a 0)))
+;;@ reports (changed Other)
+;;@ prompt
+;;@ expect (.a (.cell spare)) = 5
+;;@ expect (.sums (st)) = 0
+;;@ expect (release) = 7
+;;@ wait
+;;@ expect (.sums (st)) = 7
+;;@ edit
+(module app)
+(defn step [] (-> i64)
+  (when (= (.held (st)) 1)
+    (let [p (primitive/load (.cell kept))]
+      (live/blocking (until-clear (primitive/field (st) held)))
+      (set! (.sums (st)) (+ (.sums (st)) (+ (.x p) (.y p))))
+      0))
+  0)
+;;@ expect (hold) = 0
+;;@ wait
+;;@ edit
+(module app)
+(defstruct Other [(pad i64) (a i64) (more i64)])
+(live/init Other more 2)
+(def spare (var-static Other (Other :pad 0 :a 0 :more 0)))
+;;@ reports (changed Other)
+;;@ prompt
+;;@ expect (.more (.cell spare)) = 2
+;;@ expect (.sums (st)) = 7
+;;@ meanwhile (release) = 7
+;;@ edit
+(module app)
+(defstruct Point [(pad i64) (y i64) (x i64)])
+(live/init Point pad 100)
+(def kept (var-static Point (Point :pad 0 :y 0 :x 0)))
+;;@ reports (changed Point)
+;;@ expect (.sums (st)) = 14
+;;@ expect (.pad (.cell kept)) = 100
+;;@ scenario threads.fixed: the function that holds the value across a blocking call may be a defn*, which no cell holds: an edit to the type still waits for it
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.time" :as time)
+(import "coil.thread" :as thread)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defstruct State [(held i64) (sums i64)])
+(def state (var-static State (State :held 0 :sums 0)))
+(defn st [] (-> (ptr State)) (.cell state))
+(defn* nap [(ms i64)] (-> i64)
+  (match (time/Duration::millis ms)
+    (Ok [d] (match (time/sleep d) (Ok [_] 0) (Err [_] 0)))
+    (Err [_] 0)))
+(defn* until-clear [(flag (ptr i64))] (-> i64)
+  (loop (if (= (primitive/load flag) 0) (break) (nap 5)))
+  0)
+(defn* across [] (-> i64)
+  (let [p (primitive/load (.cell kept))]
+    (live/blocking (until-clear (primitive/field (.cell state) held)))
+    (+ (.x p) (.y p))))
+(defn step [] (-> i64)
+  (when (= (.held (st)) 1)
+    (set! (.sums (st)) (across))
+    0)
+  0)
+(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (loop
+    (live/steady (step))
+    (nap 1))
+  argument)
+(defn start [] (-> i64)
+  (let [(mut t) (primitive/zeroed thread/Thread)]
+    (thread/Thread::spawn (mut t) (primitive/fnptr-of work) (primitive/cast (ptr i8) 0)))
+  0)
+(defn hold [] (-> i64) (set! (.held (st)) 1) 0)
+(defn release [] (-> i64) (set! (.held (st)) 0) 7)
+;;@ expect (start) = 0
+;;@ expect (hold) = 0
+;;@ wait
+;;@ meanwhile (release) = 7
+;;@ edit
+(module app)
+(defstruct Point [(pad i64) (y i64) (x i64)])
+(live/init Point pad 100)
+(def kept (var-static Point (Point :pad 0 :y 0 :x 0)))
+;;@ reports (changed Point)
+;;@ reports (recompiled step)
+;;@ expect (.sums (st)) = 7
+;;@ expect (.x (.cell kept)) = 3
+;;@ expect (across) = 7
+;;@ expect (set! (.sums (st)) 0) = 0
+;;@ expect (hold) = 0
+;;@ wait
+;;@ expect (release) = 7
+;;@ wait
+;;@ expect (.sums (st)) = 7

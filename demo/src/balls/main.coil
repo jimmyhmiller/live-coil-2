@@ -22,7 +22,7 @@
 
 ;;; What the application does once it has launched: the window, the server
 ;;; edits arrive by, and the scene's thread.
-(defn launch [] (-> i64)
+(defn build [] (-> i64)
   (let [(mut worker) (primitive/zeroed thread/Thread)
         port (live/start-nrepl! "127.0.0.1" 0)]
     (when (< port 0) (panic "balls: nREPL could not be served"))
@@ -36,8 +36,8 @@
       (panic "balls: the scene's thread could not be started"))
     0))
 
-(defn* build [] (-> i64)
-  (live/steady (launch)))
-
+;;; Every callback the window makes into the program is a region, then the
+;;; application runs.
 (defn* main [] (-> i64)
+  (live/around-callbacks around-callbacks!)
   (app build))

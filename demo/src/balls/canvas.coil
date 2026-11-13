@@ -89,12 +89,9 @@
         m (if (< low 1.0) low 1.0)]
     (- 0.62 (* a (if (> m -1.0) m -1.0)))))
 
-;;; What the window calls to be painted. A callback enters the program by a
-;;; `defn*` that does nothing but run it inside a region.
-(defn* paint [(view (ptr i8)) (x f64) (y f64) (w f64) (h f64)] (-> i64)
-  (live/steady (paint-shapes x y w h)))
-
-(defn paint-shapes [(x f64) (y f64) (w f64) (h f64)] (-> i64)
+;;; What the window calls to be painted: a callback, which the window's
+;;; framework runs inside a region (`balls.main/main`).
+(defn paint [(view (ptr i8)) (x f64) (y f64) (w f64) (h f64)] (-> i64)
   (let [c (the-canvas)]
     (set-fill-rgba! 0.031 0.043 0.059 1.0)
     (fill-rect! x y w h)
@@ -130,12 +127,9 @@
       (Err [_] (panic "balls: the canvas lock could not be released")))
     0))
 
-(defn refresh [] (-> i64)
-  (redraw! (.view (the-canvas))))
-
 ;;; What the window's timer calls, sixty times a second.
-(defn* repaint [(timer (ptr i8))] (-> i64)
-  (live/steady (refresh)))
+(defn repaint [(timer (ptr i8))] (-> i64)
+  (redraw! (.view (the-canvas))))
 
 ;;; Open the window. Called once, on the main thread, before the scene starts.
 (defn open! [] (-> i64)

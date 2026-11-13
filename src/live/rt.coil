@@ -17,6 +17,7 @@
 (import "coil.fmt" :use [Display])
 (import "coil.os" :as os)
 (import "coil.time" :as time)
+(import "coil.slice" :use [subslice])
 
 (export publish-begin!
         publish-end!
@@ -48,8 +49,18 @@
         Root
         cell-address
         relay-from!
+        stood-aside?
+        edit-begin!
+        affects!
+        replaces-named!
+        survey!
+        put!
+        reserve!
+        release-reserved!
         steady-begin!
         steady-end!
+        callback-begin
+        callback-end
         alone-begin!
         alone-end!
         blocking-begin!
@@ -95,6 +106,22 @@
   ; it is an expression sent to the program, and has the program to itself
   (Alone))
 
+;;; What is known of the code a thread in a blocking call will return to.
+(defsum Site
+  ; nothing yet: only its address
+  (Unresolved)
+  ; a function of the program, of which `start` and `name` say which
+  (Program)
+  ; code that is not the program's: the system's, which holds none of the
+  ; program's values
+  (Elsewhere)
+  ; no function could be found for it: it may hold anything
+  (Lost))
+
+;;; One function a thread in a blocking call is inside: where it returns to,
+;;; and the function that is in.
+(defstruct Frame [(address i64) (site Site) (start i64) (name (slice u8))])
+
 ;;; A thread that has entered a region, as the gate knows it.
 (defstruct Member
   [(id i64)
@@ -106,7 +133,9 @@
    ; counted in the gate's `blocked`: it left its region for a blocking call
    (blocked bool)
    (call (slice u8))
-   (left i64)])
+   (left i64)
+   ; the functions it was inside when it left, innermost first
+   (frames (ArrayList Frame))])
 
 ;;; `lock` guards every other field. `changed` is notified when an edit's cells
 ;;; are written and whenever the gate is let go, so a thread waiting on a
@@ -134,7 +163,10 @@
    ; the functions said to have run outside a region, each once
    (strays (ArrayList (slice u8)))
    ; what tells a client that its edit waits, or null
-   (notice (ptr i8))])
+   (notice (ptr i8))
+   ; where the program's own code is loaded: what tells its functions from
+   ; the system's
+   (image i64)])
 
 (defn gate [] (-> (ptr Gate))
   (primitive/alloc-static Gate))
@@ -252,7 +284,9 @@
                               :entered 0
                               :blocked false
                               :call ""
-                              :left 0))]
+                              :left 0
+                              :frames
+                                (ArrayList::new [Frame] (alloc/malloc-allocator))))]
           (when (!= (key-set! (.key g) (primitive/cast (ptr i8) m)) (: 0 i32))
             (panic "live: a thread's place at the gate could not be kept"))
           (lock-gate! g)
@@ -322,6 +356,276 @@
   (set! (.expression g) false)
   (cover! -1))
 
+; ---- what a thread in a blocking call holds ---------------------------------------
+; A thread that left its region for a blocking call is still inside the
+; functions that led to the call, and each holds what it held. An edit that
+; lays values out anew can land under such a thread only when none of those
+; functions is one the edit compiles again: the edit says which those are, the
+; thread's stack says which functions it is inside, and the two are compared.
+
+(defstruct DlInfo
+  [(file (ptr i8)) (base (ptr i8)) (name (ptr i8)) (start (ptr i8))])
+
+(extern dladdr :as "dladdr" :cc (cc/C) [(ptr i8) (ptr DlInfo)] (-> i32))
+
+(extern backtrace :as "backtrace" :cc (cc/C) [(ptr (ptr i8)) i32] (-> i32))
+
+;;; How many functions deep a thread's stack is read.
+(const FRAMES-READ 64)
+
+;;; What the edit whose entry ran last compiles again: the code its cells
+;;; held, by address; functions that are no cell's, by name; and the types it
+;;; lays out anew, by name. `surveying` is set while the entry runs its cell
+;;; writes only to say what they replace (`put!`).
+(defstruct Edit
+  [(ready bool)
+   (surveying bool)
+   (replaced (ArrayList i64))
+   (named (ArrayList (slice u8)))
+   (types (ArrayList (slice u8)))])
+
+(defn edit [] (-> (ptr Edit))
+  (let [e (primitive/alloc-static Edit)]
+    (unless (.ready e)
+      (set! (.replaced e) (ArrayList::new [i64] (alloc/malloc-allocator)))
+      (set! (.named e) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
+      (set! (.types e) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
+      (set! (.ready e) true)
+      0)
+    e))
+
+;;; TEXT, copied: what an edit's entry passes is its own, and an entry that
+;;; stood aside is gone with its submission.
+(defn kept-text [(text (slice u8))] (-> (slice u8))
+  (let [a (alloc/malloc-allocator)
+        (mut out) (StrBuf::new a)]
+    (push-str! (mut out) text)
+    (finish! (mut out))))
+
+(defn drop-texts! [(texts (ptr (ArrayList (slice u8))))] (-> i64)
+  (for [i 0 (len (load texts))]
+    (when (> (len (get (load texts) i)) 0)
+      (alloc/free (alloc/malloc-allocator) (get (load texts) i))
+      0))
+  (clear! texts)
+  0)
+
+;;; An edit's entry begins: nothing is known yet of what it compiles again.
+;;; Its thread has the session, so no other edit's entry runs.
+(defn edit-begin! [] (-> i64)
+  (let [g (ready-gate)
+        e (edit)]
+    (lock-gate! g)
+    (set! (.surveying e) false)
+    (clear! (field e replaced))
+    (drop-texts! (field e named))
+    (drop-texts! (field e types))
+    (unlock-gate! g)))
+
+;;; The edit lays the type NAME out anew.
+(defn affects! [(name (slice u8))] (-> i64)
+  (let [g (gate)]
+    (lock-gate! g)
+    (push! (field (edit) types) (kept-text name))
+    (unlock-gate! g)))
+
+;;; The edit compiles the function NAME again, one that is no cell's.
+(defn replaces-named! [(name (slice u8))] (-> i64)
+  (let [g (gate)]
+    (lock-gate! g)
+    (push! (field (edit) named) (kept-text name))
+    (unlock-gate! g)))
+
+;;; From now until `(survey! false)`, the entry's cell writes say what they
+;;; replace and write nothing.
+(defn survey! [(on bool)] (-> i64)
+  (set! (.surveying (edit)) on)
+  0)
+
+;;; Write VALUE, an implementation's address, to CELL; or, while the entry
+;;; surveys, say that the code CELL holds is what the edit replaces.
+(defn put! [(cell (ptr (ptr i8))) (value (ptr i8))] (-> i64)
+  (let [e (edit)]
+    (if (.surveying e)
+        (let [g (gate)]
+          (lock-gate! g)
+          (push! (field e replaced) (primitive/cast i64 (primitive/load cell)))
+          (unlock-gate! g))
+        (do (primitive/store! cell value) 0))))
+
+(defn drop-frames! [(m (ptr Member))] (-> i64)
+  (for [i 0 (len (.frames m))]
+    (let [name (.name (get (.frames m) i))]
+      (when (> (len name) 0) (alloc/free (alloc/malloc-allocator) name) 0)))
+  (clear! (field m frames))
+  0)
+
+;;; Whether FRAME is a function the edit compiles again, or one whose code is
+;;; made for a type the edit lays out anew: an instance of a generic, or a
+;;; method of the type, which its symbol names.
+(defn touched? [(e (ptr Edit)) (frame (ptr Frame))] (-> bool)
+  (let [(mut found) false
+        name (.name frame)]
+    (for [i 0 (len (.replaced e))]
+      (when (= (get (.replaced e) i) (.start frame)) (set! found true) 0))
+    (for [i 0 (len (.named e))]
+      (let [fixed (get (.named e) i)]
+        (when (or (= name fixed)
+                  (and (> (len name) (+ (len fixed) 2))
+                       (= (subslice name 0 (len fixed)) fixed)
+                       (= (subslice name (len fixed) (+ (len fixed) 2)) "__")))
+          (set! found true)
+          0)))
+    (for [i 0 (len (.types e))]
+      (match (find name (get (.types e) i))
+        (Some [_] (do (set! found true) 0))
+        (None [] 0)))
+    found))
+
+;;; NAME, a function's symbol, as its function is written: an implementation
+;;; of a live function is an identifier of its own, which its symbol marks
+;;; between the module and the name (`MODULE.$scopeN@$NAME`).
+(defn written-name [(a (dyn alloc/Allocator)) (name (slice u8))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (match (find name "$scope")
+      (None [] (push-str! (mut out) name))
+      (Some [from]
+            (match (find (subslice name from (len name)) "@$")
+              (None [] (push-str! (mut out) name))
+              (Some [upto]
+                    (do
+                      (push-str! (mut out) (subslice name 0 from))
+                      (push-str! (mut out)
+                                 (subslice name (+ from (+ upto 2)) (len name))))))))
+    (finish! (mut out))))
+
+;;; The function M, a thread in a blocking call, is inside that holds what the
+;;; edit changes, as a name to say; "" when it is inside none. One that could
+;;; not be read may hold anything.
+(defn holding [(m (ptr Member))] (-> (slice u8))
+  (let [e (edit)
+        (mut found) ""]
+    (for [i 0 (len (.frames m))]
+      (let [frame (elem (field m frames) i)]
+        (when (= (len found) 0)
+          (match (.site frame)
+            (Unresolved [] (do (set! found "a function not read yet") 0))
+            (Lost [] (do (set! found "a function that could not be read") 0))
+            (Elsewhere [] 0)
+            (Program [] (if (touched? e frame) (do (set! found (.name frame)) 0) 0))))))
+    found))
+
+;;; Whether a thread in a blocking call holds what the edit changes.
+(defn any-holding? [(g (ptr Gate))] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (len (.members g))]
+      (let [m (get (.members g) i)]
+        (when (and (.blocked m) (> (len (holding m)) 0)) (set! found true) 0)))
+    found))
+
+;;; Where the program's own code is loaded.
+(defn program-image [(g (ptr Gate))] (-> i64)
+  (when (= (.image g) 0)
+    (let [(mut info) (primitive/zeroed DlInfo)]
+      (when (!= (dladdr (primitive/cast (ptr i8) (primitive/fnptr-of gate)) (mut info))
+                (: 0 i32))
+        (set! (.image g) (primitive/cast i64 (.base info)))
+        0)))
+  (.image g))
+
+;;; Find the function each frame not read yet is in. The operating system names
+;;; the code the program was built with, and LOCATE, the session's host, the
+;;; code edits have added since; null when there is no host to ask. LOCATE is
+;;; given an address, and answers 1 with where its function begins and a copy
+;;; of its name. Called without the gate's lock: LOCATE takes the session.
+(defn resolve-frames! [(g (ptr Gate)) (locate (ptr i8))] (-> i64)
+  (let [a (alloc/malloc-allocator)
+        (mut todo) (ArrayList::new [i64] a)
+        image (program-image g)]
+    (lock-gate! g)
+    (for [i 0 (len (.members g))]
+      (let [m (get (.members g) i)]
+        (when (.blocked m)
+          (for [k 0 (len (.frames m))]
+            (match (.site (get (.frames m) k))
+              (Unresolved [] (do (push! (mut todo) (.address (get (.frames m) k))) 0))
+              (_ 0))))))
+    (unlock-gate! g)
+    (for [t 0 (len todo)]
+      (let [address (get todo t)
+            ; a return address is the instruction after the call
+            inside (primitive/cast (ptr i8) (- address 1))
+            (mut info) (primitive/zeroed DlInfo)
+            (mut site) (Lost)
+            (mut start) 0
+            (mut name) ""
+            ; whether NAME is a copy LOCATE made, which is freed here
+            (mut owned) false]
+        (if (and (!= (dladdr inside (mut info)) (: 0 i32))
+                 (!= (primitive/cast i64 (.base info)) 0))
+            (if (!= (primitive/cast i64 (.base info)) image)
+                (set! site (Elsewhere))
+                (unless (= (primitive/cast i64 (.start info)) 0)
+                  (set! site (Program))
+                  (set! start (primitive/cast i64 (.start info)))
+                  (let [text (from-cstr (.name info))]
+                    ; the object format's leading underscore is not the name's
+                    (set! name
+                          (if (and (> (len text) 0) (= (get text 0) 95))
+                              (subslice text 1 (len text))
+                              text)))
+                  0))
+            (unless (= (primitive/cast i64 locate) 0)
+              (let [(mut at) 0
+                    (mut text) (primitive/cast (ptr u8) 0)
+                    (mut length) 0]
+                (when (!= (primitive/call-ptr (primitive/cast (fnptr (cc/C)
+                                                                     [(ptr i8)
+                                                                      (ptr i64)
+                                                                      (ptr (ptr u8))
+                                                                      (ptr i64)]
+                                                                     i64)
+                                                              locate)
+                                              inside
+                                              (mut at)
+                                              (mut text)
+                                              (mut length))
+                          0)
+                  (set! site (Program))
+                  (set! start at)
+                  (set! name (slice::new text length))
+                  (set! owned true)
+                  0))
+              0))
+        (lock-gate! g)
+        (for [i 0 (len (.members g))]
+          (let [m (get (.members g) i)]
+            (for [k 0 (len (.frames m))]
+              (let [frame (elem (field m frames) k)]
+                (when (and (= (.address frame) address)
+                           (match (.site frame) (Unresolved [] true) (_ false)))
+                  (set! (.site frame) site)
+                  (set! (.start frame) start)
+                  (set! (.name frame) (if (> (len name) 0) (kept-text name) ""))
+                  0)))))
+        (unlock-gate! g)
+        (when (and owned (> (len name) 0)) (alloc/free a name) 0)
+        0))
+    (free! (mut todo))
+    0))
+
+;;; Whether a thread in a blocking call has a frame not read yet.
+(defn unread? [(g (ptr Gate))] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (len (.members g))]
+      (let [m (get (.members g) i)]
+        (when (.blocked m)
+          (for [k 0 (len (.frames m))]
+            (match (.site (get (.frames m) k))
+              (Unresolved [] (do (set! found true) 0))
+              (_ 0))))))
+    found))
+
 ;;; How long an edit waits before it says so, and between saying so again.
 (const NOTICE-AFTER-MS 1000)
 
@@ -350,13 +654,17 @@
           (push-i64! (mut out) (- now (.entered m)))
           (push-str! (mut out) " ms")
           0)
-        (when (and reshapes (.blocked m))
+        (when (and reshapes (.blocked m) (> (len (holding m)) 0))
           (push-str! (mut out) "\n  a thread has been in (live/blocking) at ")
           (push-str! (mut out) (.call m))
           (push-str! (mut out) " for ")
           (push-i64! (mut out) (- now (.left m)))
+          (push-str! (mut out) " ms, inside ")
+          (let [inside (written-name a (holding m))]
+            (push-str! (mut out) inside)
+            (alloc/free a inside))
           (push-str! (mut out)
-                     " ms: the edit lays values out anew, and waits for the thread to come back and leave its region")
+                     ": the edit lays out anew what that holds, and waits for the thread to come back and leave its region")
           0)))
     (push-str! (mut out) "\n")
     (let [text (finish! (mut out))
@@ -373,34 +681,77 @@
       (alloc/free a text)
       0)))
 
-;;; Wait until the calling thread can have the program to itself, and take it:
-;;; no thread is inside a region and, for an edit that RESHAPES, lays values
-;;; out anew, none is in a blocking call either, since such a thread holds what
-;;; it held when it left. Called with the lock held.
-(defn alone! [(g (ptr Gate))
-              (self i64)
-              (expression bool)
-              (reshapes bool)] (-> i64)
+;;; Whether the program can be had now: no thread is inside a region, no edit
+;;; or expression has it and, for an edit that RESHAPES, lays values out anew,
+;;; no thread in a blocking call holds what the edit changes. Called with the
+;;; lock held.
+(defn quiet? [(g (ptr Gate)) (reshapes bool)] (-> bool)
+  (and (= (.owner g) 0)
+       (= (.inside g) 0)
+       (or (not reshapes) (= (.blocked g) 0) (not (any-holding? g)))))
+
+;;; Wait until the calling thread can have the program to itself (`quiet?`),
+;;; and take it. With a LIMIT-MS above 0 it waits no longer than that, and
+;;; answers false when the program could not be had in time. Called with the
+;;; lock held.
+(defn alone-within! [(g (ptr Gate))
+                     (self i64)
+                     (expression bool)
+                     (reshapes bool)
+                     (limit-ms i64)
+                     (locate (ptr i8))] (-> bool)
   (let [tick
           (must "live: a wait could not be timed"
-                (time/Duration::new 0 50000000))
-        (mut next) (+ (now-ms) NOTICE-AFTER-MS)]
+                (time/Duration::new 0 20000000))
+        began (now-ms)
+        (mut next) (+ began NOTICE-AFTER-MS)
+        (mut had) true]
     (set! (.wanting g) (+ (.wanting g) 1))
-    (loop (if (and (= (.owner g) 0)
-                   (= (.inside g) 0)
-                   (or (not reshapes) (= (.blocked g) 0)))
+    (loop (if (quiet? g reshapes)
               (break)
               (do
-                (must "live: waiting for the program failed"
-                      (wait-for! (field g changed) (field g lock) tick))
+                ; what a thread in a blocking call is inside is read when an
+                ; edit needs to know, by whoever can ask the session
+                (cond (and reshapes
+                           (!= (primitive/cast i64 locate) 0)
+                           (unread? g))
+                        (do
+                          (unlock-gate! g)
+                          (resolve-frames! g locate)
+                          (lock-gate! g)
+                          0)
+                      ; nobody here can read what a blocked thread is inside:
+                      ; waiting out the limit would learn nothing
+                      (and reshapes (> limit-ms 0) (unread? g))
+                        (do (set! had false) (break))
+                      :else
+                        (do
+                          (must "live: waiting for the program failed"
+                                (wait-for! (field g changed) (field g lock) tick))
+                          0))
                 (let [now (now-ms)]
+                  (when (and (> limit-ms 0)
+                             (>= (- now began) limit-ms)
+                             (not (quiet? g reshapes)))
+                    (set! had false)
+                    (break))
                   (when (>= now next)
                     (tell! g expression reshapes now)
                     (set! next (+ now NOTICE-EVERY-MS))
                     0))
                 0)))
     (set! (.wanting g) (- (.wanting g) 1))
-    (own! g self expression)))
+    (if had
+        (do (own! g self expression) true)
+        ; threads that waited behind this look again
+        (do (wake! g) false))))
+
+(defn alone! [(g (ptr Gate))
+              (self i64)
+              (expression bool)
+              (reshapes bool)] (-> i64)
+  (alone-within! g self expression reshapes 0 (primitive/cast (ptr i8) 0))
+  0)
 
 ;;; Let go of what H says the thread has, so an edit can land. Called with the
 ;;; lock held.
@@ -429,17 +780,77 @@
     (Edit [] (alone! g self false false))
     (Alone [] (alone! g self true false))))
 
+;;; How long an edit waits for the program while its session is held. A frame
+;;; ends well within it. An edit that cannot have the program by then stands
+;;; aside (`publish-begin!`), so the session can serve what else is sent.
+(const STAND-ASIDE-MS 250)
+
+;;; Whether the last edit stood aside, and whether it lays values out anew.
+(defstruct Aside [(stood bool) (reshapes bool)])
+
+(defn aside [] (-> (ptr Aside))
+  (primitive/alloc-static Aside))
+
 ;;; Begin publishing an edit's cells, when the program can be had: edits are
 ;;; published one at a time, and never while a thread is inside a region.
 ;;; RESHAPES says the edit lays values out anew.
-(defn publish-begin! [(reshapes bool)] (-> i64)
+;;;
+;;; True when the edit has the program, and writes its cells. False when the
+;;; program could not be had soon: the edit writes nothing, its submission is
+;;; rejected by its entry, and whoever serves edits waits for the program with
+;;; the session free (`reserve!`) and submits the edit again. A program that
+;;; serves no edits has nobody to do that, and waits here.
+(defn publish-begin! [(reshapes bool)] (-> bool)
+  (let [g (ready-gate)
+        self (thread/current-id)
+        a (aside)]
+    (set! (.stood a) false)
+    (lock-gate! g)
+    (let [had
+            (cond ; the program was reserved for this edit
+                  (= (.owner g) self) true
+                  (.armed g)
+                    (alone-within! g
+                                   self
+                                   false
+                                   reshapes
+                                   STAND-ASIDE-MS
+                                   (primitive/cast (ptr i8) 0))
+                  :else
+                    (alone-within! g
+                                   self
+                                   false
+                                   reshapes
+                                   0
+                                   (primitive/cast (ptr i8) 0)))]
+      (unless had
+        (set! (.stood a) true)
+        (set! (.reshapes a) reshapes)
+        0)
+      (unlock-gate! g)
+      had)))
+
+;;; Whether the edit just submitted stood aside (`publish-begin!`).
+(defn stood-aside? [] (-> bool)
+  (.stood (aside)))
+
+;;; Wait, for as long as it takes, for the program the edit that stood aside
+;;; could not have, and keep it: the edit is submitted again by this thread
+;;; and lands at once. While this waits it says what it waits for. LOCATE
+;;; names the function an address is in (`resolve-frames!`), so an edit that
+;;; lays values out anew waits only for a thread in a blocking call that is
+;;; inside a function the edit compiles again.
+(defn reserve! [(locate (ptr i8))] (-> i64)
   (let [g (ready-gate)
         self (thread/current-id)]
     (lock-gate! g)
-    (when (= (.owner g) self)
-      (panic "live: an edit began while its thread was publishing another"))
-    (alone! g self false reshapes)
+    (alone-within! g self false (.reshapes (aside)) 0 locate)
     (unlock-gate! g)))
+
+;;; The edit the program was reserved for did not compile after all: let go.
+(defn release-reserved! [] (-> i64)
+  (let [g (gate)]
+    (if (= (.owner g) (thread/current-id)) (release-gate! g) 0)))
 
 ;;; What the last published edit did, as the text of a list of records such as
 ;;; `(redefined f)`, `(recompiled g)` and `(paused h "why")`.
@@ -542,6 +953,15 @@
         (unlock-gate! g))
       0))
 
+;;; A region for a callback, as a framework that brackets its callbacks calls
+;;; it (`live/around-callbacks`): `callback-begin` as the callback begins,
+;;; `callback-end`, with what that answered, as it ends.
+(defn callback-begin :cc (cc/C) [] (-> i64)
+  (if (steady-begin! "a callback the program's framework made") 1 0))
+
+(defn callback-end :cc (cc/C) [(took i64)] (-> i64)
+  (steady-end! (= took 1)))
+
 ;;; Begin an expression sent to the program: it runs with the program to
 ;;; itself, as an edit lands, so it and a thread's region never run at once.
 ;;; True when this call took the program, which `alone-end!` is then given.
@@ -570,7 +990,13 @@
 (defn blocking-begin! [(where (slice u8))] (-> Hold)
   (let [g (ready-gate)
         self (thread/current-id)
-        m (member g)]
+        m (member g)
+        ; where each function this thread is inside returns to: its own first
+        (mut returns) (primitive/zeroed (array (ptr i8) 64))
+        depth
+          (primitive/cast i64
+                          (backtrace (primitive/cast (ptr (ptr i8)) (mut returns))
+                                     (primitive/cast i32 FRAMES-READ)))]
     (lock-gate! g)
     (let [h (hold g m self)
           let-go
@@ -581,6 +1007,20 @@
               (Alone [] true))]
       (when let-go
         (step-out! g m h)
+        (drop-frames! m)
+        ; this function's own frame is the first, and holds nothing
+        (for [i 1 depth]
+          (push! (field m frames)
+                 (Frame
+                   :address (primitive/cast i64 (get returns i))
+                   :site (Unresolved)
+                   :start 0
+                   :name "")))
+        ; a stack deeper than was read, or an expression's, whose function is
+        ; compiled against the program as it was: what is there is not known
+        (when (or (>= depth FRAMES-READ) (match h (Alone [] true) (_ false)))
+          (push! (field m frames) (Frame :address 0 :site (Lost) :start 0 :name ""))
+          0)
         (set! (.blocked m) true)
         (set! (.call m) where)
         (set! (.left m) (now-ms))
@@ -610,6 +1050,7 @@
                             0)))
                 (enter! g m)
                 (set! (.blocked m) false)
+                (drop-frames! m)
                 (set! (.blocked g) (- (.blocked g) 1))
                 (wake! g)
                 (unlock-gate! g)))
@@ -618,6 +1059,7 @@
                (lock-gate! g)
                (alone! g self true false)
                (set! (.blocked m) false)
+               (drop-frames! m)
                (set! (.blocked g) (- (.blocked g) 1))
                (wake! g)
                (unlock-gate! g))))))

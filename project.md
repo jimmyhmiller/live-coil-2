@@ -161,26 +161,57 @@ A thread runs the program inside a region, the body of `(live/steady BODY…)`.
 Regions of different threads run at once. An edit lands only when no thread is
 inside one, and has the program to itself while it does (`live.rt`, "the
 gate"). An edit that arrives while a thread is inside a region is not refused:
-it waits. After a second it tells its client what it is waiting for, as an
-nREPL `err` message, and again every five seconds; it lands the moment the
-last region ends.
+it waits, and lands the moment the last region ends.
+
+How an edit waits. Its submission is compiled with the program running, and
+its entry asks for the program. A frame ends within the quarter of a second
+the entry waits, and the edit lands. When it does not, the entry writes
+nothing and rejects its own submission, and the server waits for the program
+with the session free (`live.nrepl/compile-edit!`): expressions sent meanwhile
+are answered, and one of them can be what lets a stuck thread go. After a
+second of waiting the client is told what the edit waits for, as an nREPL
+`err` message, and again every five seconds. When the program can be had the
+server keeps it and submits the edit again, so the program's threads are
+stopped for that second compile. Edits land in the order they were sent.
 
 What the program has to do for that to be sound:
 
 - Everything a thread runs of the program, it runs inside a region. The
-  function that holds a thread's loop, and the function a callback enters by,
-  is a `defn*` whose body is little more than the region: a function that never
-  returns cannot be edited anyway. `game/src/game/play.coil` (`run`) and
-  `game/src/game/canvas.coil` (`paint`, `repaint`, `rest`) are the pattern.
+  function that holds a thread's loop is a `defn*` whose body is little more
+  than the region: a function that never returns cannot be edited anyway
+  (`game/src/game/play.coil`, `run`). What it calls between two regions is a
+  `defn*` too (`game/src/game/canvas.coil`, `rest`).
 - Nothing an edit can change is carried from one region to the next. What the
   program holds is in its globals, which an edit builds again; a local of the
   loop's function is not.
+- A callback is a region. `(live/around-callbacks SETTER)` makes every
+  callback of a framework that brackets its callbacks one: Veneer's
+  `around-callbacks!` takes what to run as a callback begins and ends, and the
+  game's handlers are plain live functions (`game/src/game/main.coil`). A
+  callback that reaches the program any other way enters by a `defn*` that
+  holds a `live/steady`.
 - A thread does not block for long inside a region. `(live/blocking BODY…)`
-  leaves the region for BODY, a call that calls nothing of the program's. An
-  edit that only redefines functions lands meanwhile. One that lays values out
-  anew (it changes a type, or defines a global again) waits for the thread to
-  come back and end its region, because the functions it is in hold what they
-  held. Blocking between two regions costs nothing and holds nothing up.
+  leaves the region for BODY, a call that calls nothing of the program's.
+  Blocking between two regions costs nothing and holds nothing up.
+
+What an edit does about a thread in `live/blocking`. One that only redefines
+functions lands. One that lays values out anew (it changes a type, or defines
+a global again) lands too, unless the thread is inside a function the edit
+compiles again, which holds values as they were laid out; then it waits for
+the thread to come back and end its region, and says which function. The
+thread records where each function it is inside returns to as it leaves
+(`backtrace`); the edit's entry says what the edit replaces (the code each
+cell it writes held, the `defn*`s that depend on a changed type, and the
+changed types, which the symbol of a generic's instance or a type's method
+names); and the server names the function each address is in, by the
+operating system for code the program was built with and by the session for
+code edits added (`coil.jit/jit-symbol-at`). A function that cannot be named
+counts as one the edit replaces, so on a system whose `dladdr` does not name a
+program's own functions every such edit waits.
+
+A live function that calls a `defn*` is bound to the one it was compiled with.
+So when a type changes, each live function that reaches the type only through
+`defn*`s is compiled again too (`recheck-through-fixed!`).
 
 A module that imports `live` has each of its functions said, once, on standard
 error, when it runs with no thread inside a region: `live: NAME ran outside a
@@ -194,12 +225,9 @@ An expression sent over nREPL runs with the program to itself, as an edit
 lands: it and a thread's region never run at once, so it may change what a
 frame reads. One that blocks wraps the wait in `live/blocking`.
 
-Not done: an edit that lays values out anew waits for every thread in
-`live/blocking`, whatever its functions hold. Waiting only for threads whose
-functions use the changed type needs the compiler to say which function a
-return address is in. While an edit waits, the session is busy: an expression
-sent meanwhile is answered after it. A thread parked on a paused function is
-not waited for, as before.
+Not done: a thread parked on a paused function is not waited for, as before.
+A library's functions that run outside its callbacks (Veneer's event loop
+itself) run outside every region.
 
 An edit may write several modules. One entry, `(live/commit)`, lands all of it.
 

@@ -92,10 +92,10 @@
         m (if (< low 1.0) low 1.0)]
     (- 0.62 (* a (if (> m -1.0) m -1.0)))))
 
-;;; What the window calls to be painted. A callback enters the program by a
-;;; `defn*` that does nothing but run it inside a region.
-(defn* paint [(view (ptr i8)) (x f64) (y f64) (w f64) (h f64)] (-> i64)
-  (live/steady (paint-shapes x y w h)))
+;;; What the window calls to be painted: a callback, which the window's
+;;; framework runs inside a region (`game.main/main`).
+(defn paint [(view (ptr i8)) (x f64) (y f64) (w f64) (h f64)] (-> i64)
+  (paint-shapes x y w h))
 
 (defn paint-shapes [(x f64) (y f64) (w f64) (h f64)] (-> i64)
   (let [c (the-canvas)]
@@ -133,12 +133,9 @@
       (Err [_] (panic "game: the canvas lock could not be released")))
     0))
 
-(defn refresh [] (-> i64)
-  (redraw! (.view (the-canvas))))
-
 ;;; What the window's timer calls, sixty times a second.
-(defn* repaint [(timer (ptr i8))] (-> i64)
-  (live/steady (refresh)))
+(defn repaint [(timer (ptr i8))] (-> i64)
+  (redraw! (.view (the-canvas))))
 
 ;;; Open the window, and answer the view that takes its keys. Called once, on
 ;;; the main thread, before the game starts.

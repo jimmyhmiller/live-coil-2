@@ -33,6 +33,11 @@
   [(listener socket/TcpListener)
    ; held while the session compiles: one submission at a time
    (lock sync/Mutex)
+   ; held by an edit from when it is sent until it has landed or been refused,
+   ; so edits land in the order they were sent. An edit that waits for the
+   ; program keeps this and lets go of `lock`: expressions are served
+   ; meanwhile. Taken before `lock`.
+   (turn sync/Mutex)
    (session jit/JitSession)
    ; whether the session exists and has the program's state
    (adopted bool)
@@ -383,8 +388,59 @@
               (do (pop! (mut (.finished s))) 0)))
     (finish! (mut forms))))
 
+;;; Which function the session loaded ADDRESS is in: 1, with where the
+;;; function begins at START and a copy of its name, the caller's to free, at
+;;; NAME and LENGTH; 0 when the session loaded no code there. The program asks
+;;; this of each function a thread in a blocking call is inside
+;;; (`live.rt/resolve-frames!`). Called without the server's lock.
+(defn locate :cc (cc/C) [(address (ptr i8))
+                         (start (ptr i64))
+                         (name (ptr (ptr u8)))
+                         (length (ptr i64))] (-> i64)
+  (let [s (server)
+        (mut found) 0]
+    (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+    (when (.adopted s)
+      (let [(mut at) (primitive/cast (ptr i8) 0)
+            text (jit/jit-symbol-at (field s session) address (mut at))]
+        (when (> (len text) 0)
+          (let [kept (copy text)]
+            (primitive/store! start (primitive/cast i64 at))
+            (primitive/store! name (data kept))
+            (primitive/store! length (len kept))
+            (set! found 1)
+            0))
+        0))
+    (must "live.nrepl: the session's lock could not be released"
+          (unlock! (field s lock)))
+    found))
+
+;;; Compile SOURCE, an edit, and write its cells. An edit that cannot have the
+;;; program soon, because a thread stays inside a region, stands aside
+;;; (`live.rt/publish-begin!`): this then waits for the program with the
+;;; session free, so expressions are answered meanwhile, and submits the edit
+;;; again once it has it. The program's threads are stopped for that second
+;;; compile. Called with the server's lock and the edits' turn held, and
+;;; answers with them held.
+(defn compile-edit! [(s (ptr Server)) (a (dyn Allocator)) (source (slice u8))]
+  (-> i64)
+  (let [status (edit/compile! (field s session) a source)]
+    (if (and (!= status 0) (rt/stood-aside?))
+        (do
+          (must "live.nrepl: the session's lock could not be released"
+                (unlock! (field s lock)))
+          (rt/reserve! (primitive/cast (ptr i8) (primitive/fnptr-of locate)))
+          (must "live.nrepl: the session's lock could not be taken"
+                (lock! (field s lock)))
+          (let [again (edit/compile! (field s session) a source)]
+            ; what was sent meanwhile may have left the edit not compiling
+            (when (!= again 0) (rt/release-reserved!) 0)
+            again))
+        status)))
+
 ;;; An edit: CODE, a definition, submitted to the module NS. Called with the
-;;; server's lock held.
+;;; server's lock and the edits' turn held; answers with the lock held and the
+;;; turn let go.
 (defn edit! [(c (ptr Connection))
              (id (slice u8))
              (session (slice u8))
@@ -402,17 +458,19 @@
             (set! (.editing s) c)
             (set! (.editing-id s) id)
             (set! (.editing-session s) session)
-            (let [status (edit/compile! (field s session) a source)]
+            (let [status (compile-edit! s a source)]
               (set! (.editing s) (primitive/cast (ptr Connection) 0))
               status))
         report (if (= status 0) (copy (rt/last-report)) (copy ""))
         kind (jit/jit-condition-kind (field s session))
         why (if (= status 0) (copy "") (copy (jit/jit-diagnostic (field s session))))]
-    ; The edit's migrations run with the session free for the next client: one
-    ; that waits on a paused function waits for an edit only another client
-    ; can send.
+    ; The edit's migrations run with the session free for the next client, and
+    ; the next edit's turn come: one that waits on a paused function waits for
+    ; an edit only another client can send.
     (must "live.nrepl: the session's lock could not be released"
           (unlock! (field s lock)))
+    (must "live.nrepl: the edits' turn could not be released"
+          (unlock! (field s turn)))
     ; this program's own `live.rt` is the one the edit was compiled against
     (rt/land! (= status 0))
     (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
@@ -502,14 +560,24 @@
   (let [s (server)
         id (.id request)
         session (.session request)
-        ns (if (> (len (.ns request)) 0) (.ns request) (.module s))]
+        ns (if (> (len (.ns request)) 0) (.ns request) (.module s))
+        edits (definition? (.code request))]
+    (when edits
+      (must "live.nrepl: the edits' turn could not be taken" (lock! (field s turn)))
+      0)
     (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
     ; Without the program's compiler state nothing can be compiled. That is
     ; not one of the semantic's rejections (SPEC.md A3), and has a category of
     ; its own.
     (cond (not (ready? s))
-            (refuse! c id session "state-unavailable" (.unavailable s))
-          (definition? (.code request)) (edit! c id session ns (.code request))
+            (do
+              (when edits
+                (must "live.nrepl: the edits' turn could not be released"
+                      (unlock! (field s turn)))
+                0)
+              (refuse! c id session "state-unavailable" (.unavailable s)))
+          ; `edit!` lets go of the turn
+          edits (edit! c id session ns (.code request))
           :else (evaluate! c id session ns (.code request)))
     (must "live.nrepl: the session's lock could not be released"
           (unlock! (field s lock)))))
@@ -530,6 +598,7 @@
         a (alloc/malloc-allocator)
         ns (slice::new module module-length)
         code (slice::new source source-length)]
+    (must "live.nrepl: the edits' turn could not be taken" (lock! (field s turn)))
     (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
     (let [status
             (if (not (ready? s))
@@ -540,7 +609,7 @@
                                "(module "
                                ns
                                (text3 a ")\n(import \"live\")\n" retired (text3 a code "\n" "")))
-                      status (edit/compile! (field s session) a text)]
+                      status (compile-edit! s a text)]
                   (alloc/free a text)
                   (alloc/free a retired)
                   (if (= status 0)
@@ -554,6 +623,8 @@
                   status))]
       (must "live.nrepl: the session's lock could not be released"
             (unlock! (field s lock)))
+      (must "live.nrepl: the edits' turn could not be released"
+            (unlock! (field s turn)))
       (rt/land! (= status 0))
       status)))
 
@@ -726,6 +797,8 @@
     (set! (.finished s) (ArrayList::new [(slice u8)] a))
     (must "live.nrepl: the session's lock could not be made"
           (sync/Mutex::init (field s lock)))
+    (must "live.nrepl: the lock edits take turns by could not be made"
+          (sync/Mutex::init (field s turn)))
     (match (socket/TcpListener::listen a (field s listener) host port true 16)
       (Err [e] (do (eprintln "live: nREPL cannot listen: {}" e) -1))
       (Ok [_]

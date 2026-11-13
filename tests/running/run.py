@@ -23,6 +23,9 @@ reaches it over nREPL while it runs.
     ;;@ waited TEXT        the last edit had to wait for the program's threads,
                            and what it said meanwhile contains TEXT
     ;;@ prompt             the last edit landed without saying it had to wait
+    ;;@ meanwhile EXPR = N the next edit has to wait, and while it does EXPR,
+                           sent by another client, prints N: it is answered
+                           before the edit is
     ;;@ stderr TEXT        what the program has written to standard error
                            contains TEXT
 
@@ -128,6 +131,7 @@ def run_scenario(path: Path, name: str, steps) -> list[str]:
                 return failures
             client = nrepl.Client(int(port_line))
             last_reply = None  # of the last edit sent; None for the build
+            meanwhile = None   # (line, expression, wanted) for the next edit
             for index, (line, directive, lines) in enumerate(steps):
                 kind, _, rest = directive.partition(" ")
                 source = "\n".join(lines)
@@ -138,10 +142,34 @@ def run_scenario(path: Path, name: str, steps) -> list[str]:
                         if index == built_from:
                             last_reply = None
                             continue
+                        beside = None
+                        if meanwhile is not None:
+                            beside = {}
+
+                            def ask(asked=meanwhile, got=beside):
+                                time.sleep(0.6)
+                                other = nrepl.Client(int(port_line))
+                                got["reply"] = other.eval(asked[1], ns="app")
+                                got["at"] = time.monotonic()
+                                other.close()
+                            asker = threading.Thread(target=ask, daemon=True)
+                            asker.start()
                         reply = send_edit(client, source)
+                        landed = time.monotonic()
                         last_reply = reply
                         if "eval-error" in reply.get("status", []):
                             fail(line, "the edit was refused", reply.get("err", ""))
+                        if beside is not None:
+                            asker.join(timeout=30)
+                            at, expression, wanted = meanwhile
+                            meanwhile = None
+                            answer = beside.get("reply")
+                            if answer is None:
+                                fail(at, f"{expression} was not answered")
+                            elif answer.get("value") != wanted:
+                                fail(at, expression, f"got {answer.get('value')!r}, wanted {wanted!r}")
+                            elif beside["at"] > landed:
+                                fail(at, f"{expression} was answered after the edit landed")
                     elif kind == "reject":
                         reply = send_edit(client, source)
                         if "eval-error" not in reply.get("status", []):
@@ -179,6 +207,9 @@ def run_scenario(path: Path, name: str, steps) -> list[str]:
                             fail(line, f"the reason does not contain {wanted!r}", reply.get("err", ""))
                     elif kind == "wait":
                         time.sleep(0.2)
+                    elif kind == "meanwhile":
+                        expression, _, wanted = rest.rpartition(" = ")
+                        meanwhile = (line, expression, wanted.strip())
                     elif kind == "waited":
                         notes = (last_reply or {}).get("notes", "")
                         if rest not in notes:
