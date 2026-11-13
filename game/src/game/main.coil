@@ -11,18 +11,28 @@
 (import "game.canvas" :as canvas)
 (import "game.play" :as play)
 
-(defn play-thread :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+;;; The entry of the thread that plays. A thread's entry is a `defn*`: a live
+;;; function that C calls is a region for as long as it runs, and this one
+;;; never returns.
+(defn* play-thread :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
   (play/run)
   argument)
 
-(defn key-down [(view (ptr i8)) (code i64)] (-> i64)
-  (play/on-key code 1))
+;;; What the window calls with a key. A callback enters the program by a
+;;; `defn*` that does nothing but run it inside a region.
+(defn* key-down [(view (ptr i8)) (code i64)] (-> i64)
+  (live/steady (play/on-key code 1)))
 
-(defn key-up [(view (ptr i8)) (code i64)] (-> i64)
-  (play/on-key code 0))
+(defn* key-up [(view (ptr i8)) (code i64)] (-> i64)
+  (live/steady (play/on-key code 0)))
 
-(defn build [] (-> i64)
-  (let [(mut worker) (primitive/zeroed thread/Thread)]
+;;; What the application does once it has launched: the window, the server
+;;; edits arrive by, and the thread that plays.
+(defn launch [] (-> i64)
+  (let [(mut worker) (primitive/zeroed thread/Thread)
+        port (live/start-nrepl! "127.0.0.1" 0)]
+    (when (< port 0) (panic "game: nREPL could not be served"))
+    (println "{}" port)
     (let [view (canvas/open!)]
       (wire-key-down! view (primitive/cast (ptr i8) (primitive/fnptr-of key-down)))
       (wire-key-up! view (primitive/cast (ptr i8) (primitive/fnptr-of key-up))))
@@ -33,10 +43,8 @@
       (panic "game: the thread that plays could not be started"))
     0))
 
-(defn main [] (-> i64)
-  (let [port (live/start-nrepl! "127.0.0.1" 0)]
-    (if (< port 0)
-        1
-        (do
-          (println "{}" port)
-          (app build)))))
+(defn* build [] (-> i64)
+  (live/steady (launch)))
+
+(defn* main [] (-> i64)
+  (app build))

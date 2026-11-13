@@ -2,9 +2,11 @@
 ;;;
 ;;; The game runs on a thread of its own and draws a frame as a list of
 ;;; shapes; `show` hands the finished list to the window, which paints the
-;;; last one it was handed. The window paints on the main thread, inside
-;;; `live/steady` as the game's frame is: no edit lands while either runs. A game that stops mid-frame, on a function an edit
-;;; broke, therefore leaves its last whole frame on screen.
+;;; last one it was handed. The window paints on the main thread, inside a
+;;; region as the game's frame is: the two run at once, with the canvas's lock
+;;; between them, and no edit lands while either runs. A game that stops
+;;; mid-frame, on a function an edit broke, therefore leaves its last whole
+;;; frame on screen.
 (module game.canvas)
 (import "live")
 (import "coil.primitive" :as primitive)
@@ -72,8 +74,10 @@
       (Err [_] (panic "game: the canvas lock could not be released")))
     0))
 
-;;; Wait for the next frame's time.
-(defn rest [] (-> i64)
+;;; Wait for the next frame's time. The game's thread calls this between two
+;;; frames, outside every region, so it is a `defn*`: an edit lands while the
+;;; thread sleeps here.
+(defn* rest [] (-> i64)
   (match (time/Duration::millis 16)
     (Ok [d] (do (time/sleep d) 0))
     (Err [_] 0)))
@@ -88,7 +92,9 @@
         m (if (< low 1.0) low 1.0)]
     (- 0.62 (* a (if (> m -1.0) m -1.0)))))
 
-(defn paint [(view (ptr i8)) (x f64) (y f64) (w f64) (h f64)] (-> i64)
+;;; What the window calls to be painted. A callback enters the program by a
+;;; `defn*` that does nothing but run it inside a region.
+(defn* paint [(view (ptr i8)) (x f64) (y f64) (w f64) (h f64)] (-> i64)
   (live/steady (paint-shapes x y w h)))
 
 (defn paint-shapes [(x f64) (y f64) (w f64) (h f64)] (-> i64)
@@ -127,8 +133,12 @@
       (Err [_] (panic "game: the canvas lock could not be released")))
     0))
 
-(defn repaint [(timer (ptr i8))] (-> i64)
+(defn refresh [] (-> i64)
   (redraw! (.view (the-canvas))))
+
+;;; What the window's timer calls, sixty times a second.
+(defn* repaint [(timer (ptr i8))] (-> i64)
+  (live/steady (refresh)))
 
 ;;; Open the window, and answer the view that takes its keys. Called once, on
 ;;; the main thread, before the game starts.

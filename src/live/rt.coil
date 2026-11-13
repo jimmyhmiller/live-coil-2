@@ -1,5 +1,6 @@
-;;; What a live program calls at run time: the gate edits are published under,
-;;; and the wait of a thread that calls a paused function (SPEC.md A1).
+;;; What a live program calls at run time: the gate its threads' regions and
+;;; its edits take turns at, and the wait of a thread that calls a paused
+;;; function (SPEC.md A1).
 (module live.rt)
 (import "coil.primitive" :as primitive)
 (import "coil.sync" :as sync)
@@ -14,6 +15,8 @@
 (import "coil.str" :use *)
 (import "coil.io" :use *)
 (import "coil.fmt" :use [Display])
+(import "coil.os" :as os)
+(import "coil.time" :as time)
 
 (export publish-begin!
         publish-end!
@@ -47,6 +50,15 @@
         relay-from!
         steady-begin!
         steady-end!
+        alone-begin!
+        alone-end!
+        blocking-begin!
+        blocking-end!
+        Hold
+        cover
+        uncovered!
+        arm!
+        set-notice!
         last-report
         held
         answer)
@@ -65,12 +77,64 @@
 (defn held :inline (Always) [F] [(like F) (cell (ptr (ptr i8)))] (-> F)
   (primitive/load (primitive/cast (ptr F) cell)))
 
-;;; Every edit publishes its var cells while holding `lock` and then notifies
-;;; `published`, so a thread waiting on a paused function sees a cell change it
-;;; is waiting for and never misses one. `owner` is the thread that holds the
-;;; lock as an edit being published or as a `steady` body, or 0.
+; ---- the gate ---------------------------------------------------------------------
+; A thread runs the program's live functions inside a region, the body of a
+; `live/steady`. Regions of different threads run at once. An edit lands when
+; no thread is inside one, and has the program to itself while it does; a
+; thread that reaches a region meanwhile waits there. An edit is never refused
+; for when it arrived: it waits, and says what it is waiting for.
+
+;;; What a thread has of the gate.
+(defsum Hold
+  ; nothing: it is outside every region
+  (Free)
+  ; it is inside a region
+  (Region)
+  ; it is an edit being published, and has the program to itself
+  (Edit)
+  ; it is an expression sent to the program, and has the program to itself
+  (Alone))
+
+;;; A thread that has entered a region, as the gate knows it.
+(defstruct Member
+  [(id i64)
+   ; counted in the gate's `inside`
+   (inside bool)
+   ; where its region is, and when it entered
+   (region (slice u8))
+   (entered i64)
+   ; counted in the gate's `blocked`: it left its region for a blocking call
+   (blocked bool)
+   (call (slice u8))
+   (left i64)])
+
+;;; `lock` guards every other field. `changed` is notified when an edit's cells
+;;; are written and whenever the gate is let go, so a thread waiting on a
+;;; paused function sees the cell change it waits for, and a thread or an edit
+;;; waiting for its turn sees it come.
 (defstruct Gate
-  [(lock sync/Mutex) (published sync/Condition) (ready bool) (owner i64)])
+  [(lock sync/Mutex)
+   (changed sync/Condition)
+   (ready bool)
+   ; the thread that has the program to itself, or 0, and whether it has it
+   ; as an expression
+   (owner i64)
+   (expression bool)
+   ; how many threads are inside a region
+   (inside i64)
+   ; how many left their region for a blocking call and have not come back
+   (blocked i64)
+   ; how many edits and expressions wait for the program: a thread that
+   ; reaches a region waits behind them
+   (wanting i64)
+   ; whether the program serves edits: only then can one land under a thread
+   (armed bool)
+   (key i64)
+   (members (ArrayList (ptr Member)))
+   ; the functions said to have run outside a region, each once
+   (strays (ArrayList (slice u8)))
+   ; what tells a client that its edit waits, or null
+   (notice (ptr i8))])
 
 (defn gate [] (-> (ptr Gate))
   (primitive/alloc-static Gate))
@@ -82,6 +146,60 @@
      (Ok [value] value)
      (Err [_] (panic ~what))))
 
+;;; A thread's own `Member`, by a key of the operating system's.
+(defn key-forms [(key Code)] (-> Code)
+  `(do
+     (extern pthread_key_create
+             :as
+             "pthread_key_create"
+             :cc
+             (cc/C)
+             [(ptr ~key) (ptr i8)]
+             (-> i32))
+     (extern pthread_getspecific
+             :as
+             "pthread_getspecific"
+             :cc
+             (cc/C)
+             [~key]
+             (-> (ptr i8)))
+     (extern pthread_setspecific
+             :as
+             "pthread_setspecific"
+             :cc
+             (cc/C)
+             [~key (ptr i8)]
+             (-> i32))
+     (defn ~(primitive/syntax->datum `key-make!) [] (-> i64)
+       (let [(mut made) (primitive/zeroed ~key)]
+         (when (!= (pthread_key_create (mut made) (primitive/cast (ptr i8) 0))
+                   (: 0 i32))
+           (panic "live: a thread's place at the gate could not be made"))
+         (primitive/cast i64 (load made))))
+     (defn ~(primitive/syntax->datum `key-get) [(key i64)] (-> (ptr i8))
+       (pthread_getspecific (primitive/cast ~key key)))
+     (defn ~(primitive/syntax->datum `key-set!) [(key i64) (value (ptr i8))]
+       (-> i32)
+       (pthread_setspecific (primitive/cast ~key key) value))))
+
+(defn key-abi [] (-> Code)
+  (os/os-pick (key-forms `u32)
+              (key-forms `u64)
+              (primitive/error "live.rt is the runtime of a native program")))
+
+(key-abi)
+
+;;; How many things cover a call of a live function now: 1 until the program
+;;; serves edits, 1 for each thread inside a region, 1 for an edit or an
+;;; expression that has the program to itself. A function called while it is 0
+;;; runs where an edit can land under it (`uncovered!`).
+(defn cover [] (-> (ptr i64))
+  (primitive/alloc-static i64 1))
+
+(defn cover! [(by i64)] (-> i64)
+  (primitive/store! (cover) (+ (primitive/load (cover)) by))
+  0)
+
 ;;; The gate, made. The first caller makes it, and is alone: a program that
 ;;; serves edits makes it as it starts to (`live/start-nrepl!`), before any
 ;;; edit can arrive, and a session's host publishes from one thread.
@@ -90,22 +208,238 @@
     (unless (.ready g)
       (match (sync/Mutex::init (field g lock))
         (Ok [_] 0)
-        (Err [_] (panic "live: the publish lock could not be made")))
-      (match (sync/Condition::init (field g published))
+        (Err [_] (panic "live: the gate's lock could not be made")))
+      (match (sync/Condition::init (field g changed))
         (Ok [_] 0)
-        (Err [_] (panic "live: the publish condition could not be made")))
+        (Err [_] (panic "live: the gate's condition could not be made")))
       (set! (.owner g) 0)
+      (set! (.key g) (key-make!))
+      (set! (.members g)
+            (ArrayList::new [(ptr Member)] (alloc/malloc-allocator)))
+      (set! (.strays g) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
       (set! (.ready g) true)
       0)
     g))
 
-;;; Begin publishing an edit's cells. Edits are published one at a time, and
-;;; never while a thread is inside a `steady` body.
-(defn publish-begin! [] (-> i64)
+(defn lock-gate! [(g (ptr Gate))] (-> i64)
+  (must "live: the gate's lock could not be taken" (lock! (field g lock))))
+
+(defn unlock-gate! [(g (ptr Gate))] (-> i64)
+  (must "live: the gate's lock could not be released" (unlock! (field g lock))))
+
+(defn wake! [(g (ptr Gate))] (-> i64)
+  (must "live: waiting threads could not be notified"
+        (notify-all! (field g changed))))
+
+(defn now-ms [] (-> i64)
+  (match (time/monotonic-now-ms)
+    (Ok [ms] ms)
+    (Err [_] 0)))
+
+;;; The calling thread's `Member`, made and listed the first time. Called
+;;; without the gate's lock.
+(defn member [(g (ptr Gate))] (-> (ptr Member))
+  (let [found (key-get (.key g))]
+    (if (!= (primitive/cast i64 found) 0)
+        (primitive/cast (ptr Member) found)
+        (let [m
+                (alloc/box! (alloc/malloc-allocator)
+                            Member
+                            (Member
+                              :id (thread/current-id)
+                              :inside false
+                              :region ""
+                              :entered 0
+                              :blocked false
+                              :call ""
+                              :left 0))]
+          (when (!= (key-set! (.key g) (primitive/cast (ptr i8) m)) (: 0 i32))
+            (panic "live: a thread's place at the gate could not be kept"))
+          (lock-gate! g)
+          (push! (field g members) m)
+          (unlock-gate! g)
+          m))))
+
+;;; The program serves edits from now on: a live function that runs outside a
+;;; region is said (`uncovered!`).
+(defn arm! [] (-> i64)
   (let [g (ready-gate)]
-    (must "live: the publish lock could not be taken" (lock! (field g lock)))
-    (set! (.owner g) (thread/current-id))
+    (lock-gate! g)
+    (unless (.armed g)
+      (set! (.armed g) true)
+      (cover! -1)
+      0)
+    (unlock-gate! g)))
+
+;;; NAME, a live function, was called with nothing covering the call: no
+;;; thread is inside a region, so an edit can land while NAME runs. Said once
+;;; for each function, on standard error.
+(defn uncovered! [(name (slice u8))] (-> i64)
+  (let [g (ready-gate)
+        (mut said) false]
+    (lock-gate! g)
+    (for [i 0 (len (.strays g))]
+      (when (= (get (.strays g) i) name)
+        (set! said true)
+        0))
+    (unless said (push! (field g strays) name) 0)
+    (unlock-gate! g)
+    (unless said
+      (eprintln "live: {} ran outside a region, where an edit can land while it runs. A thread calls the program inside (live/steady …); the function that holds a thread's loop, or that a callback enters by, is a defn* that does."
+                name)
+      0)
     0))
+
+;;; F tells a client that its edit waits: it is given the text and its length,
+;;; and answers 1 when it told one.
+(defn set-notice! [(f (fnptr (cc/C) [(ptr u8) i64] i64))] (-> i64)
+  (set! (.notice (ready-gate)) (primitive/cast (ptr i8) f))
+  0)
+
+;;; What M has of G. Called with the lock held.
+(defn hold [(g (ptr Gate)) (m (ptr Member)) (self i64)] (-> Hold)
+  (cond (= (.owner g) self) (if (.expression g) (Alone) (Edit))
+        (.inside m) (Region)
+        :else (Free)))
+
+(defn enter! [(g (ptr Gate)) (m (ptr Member))] (-> i64)
+  (set! (.inside m) true)
+  (set! (.inside g) (+ (.inside g) 1))
+  (cover! 1))
+
+(defn leave! [(g (ptr Gate)) (m (ptr Member))] (-> i64)
+  (set! (.inside m) false)
+  (set! (.inside g) (- (.inside g) 1))
+  (cover! -1))
+
+(defn own! [(g (ptr Gate)) (self i64) (expression bool)] (-> i64)
+  (set! (.owner g) self)
+  (set! (.expression g) expression)
+  (cover! 1))
+
+(defn disown! [(g (ptr Gate))] (-> i64)
+  (set! (.owner g) 0)
+  (set! (.expression g) false)
+  (cover! -1))
+
+;;; How long an edit waits before it says so, and between saying so again.
+(const NOTICE-AFTER-MS 1000)
+
+(const NOTICE-EVERY-MS 5000)
+
+;;; Say what an edit, or an EXPRESSION, waits for: the threads inside a
+;;; region and, when it RESHAPES, those in a blocking call. To the client when
+;;; it is a client's edit, else on standard error. Called with the lock held.
+(defn tell! [(g (ptr Gate)) (expression bool) (reshapes bool) (now i64)]
+  (-> i64)
+  (let [a (alloc/malloc-allocator)
+        (mut out) (StrBuf::new a)]
+    (push-str! (mut out) "live: ")
+    (push-str! (mut out) (if expression "the expression" "the edit"))
+    (push-str! (mut out) " is waiting; it lands as soon as it can.")
+    (when (!= (.owner g) 0)
+      (push-str! (mut out)
+                 "\n  another edit, or an expression, has the program to itself")
+      0)
+    (for [i 0 (len (.members g))]
+      (let [m (get (.members g) i)]
+        (when (.inside m)
+          (push-str! (mut out) "\n  a thread has been inside (live/steady) at ")
+          (push-str! (mut out) (.region m))
+          (push-str! (mut out) " for ")
+          (push-i64! (mut out) (- now (.entered m)))
+          (push-str! (mut out) " ms")
+          0)
+        (when (and reshapes (.blocked m))
+          (push-str! (mut out) "\n  a thread has been in (live/blocking) at ")
+          (push-str! (mut out) (.call m))
+          (push-str! (mut out) " for ")
+          (push-i64! (mut out) (- now (.left m)))
+          (push-str! (mut out)
+                     " ms: the edit lays values out anew, and waits for the thread to come back and leave its region")
+          0)))
+    (push-str! (mut out) "\n")
+    (let [text (finish! (mut out))
+          told
+            (if (and (not expression) (!= (primitive/cast i64 (.notice g)) 0))
+                (primitive/call-ptr (primitive/cast (fnptr (cc/C)
+                                                           [(ptr u8) i64]
+                                                           i64)
+                                                    (.notice g))
+                                    (data text)
+                                    (len text))
+                0)]
+      (when (= told 0) (eprint "{}" text) 0)
+      (alloc/free a text)
+      0)))
+
+;;; Wait until the calling thread can have the program to itself, and take it:
+;;; no thread is inside a region and, for an edit that RESHAPES, lays values
+;;; out anew, none is in a blocking call either, since such a thread holds what
+;;; it held when it left. Called with the lock held.
+(defn alone! [(g (ptr Gate))
+              (self i64)
+              (expression bool)
+              (reshapes bool)] (-> i64)
+  (let [tick
+          (must "live: a wait could not be timed"
+                (time/Duration::new 0 50000000))
+        (mut next) (+ (now-ms) NOTICE-AFTER-MS)]
+    (set! (.wanting g) (+ (.wanting g) 1))
+    (loop (if (and (= (.owner g) 0)
+                   (= (.inside g) 0)
+                   (or (not reshapes) (= (.blocked g) 0)))
+              (break)
+              (do
+                (must "live: waiting for the program failed"
+                      (wait-for! (field g changed) (field g lock) tick))
+                (let [now (now-ms)]
+                  (when (>= now next)
+                    (tell! g expression reshapes now)
+                    (set! next (+ now NOTICE-EVERY-MS))
+                    0))
+                0)))
+    (set! (.wanting g) (- (.wanting g) 1))
+    (own! g self expression)))
+
+;;; Let go of what H says the thread has, so an edit can land. Called with the
+;;; lock held.
+(defn step-out! [(g (ptr Gate)) (m (ptr Member)) (h Hold)] (-> i64)
+  (match h
+    (Free [] 0)
+    (Region [] (leave! g m))
+    (Edit [] (disown! g))
+    (Alone [] (disown! g)))
+  (wake! g))
+
+;;; Take again what H says the thread had, waiting for it. Called with the
+;;; lock held.
+(defn step-in! [(g (ptr Gate)) (m (ptr Member)) (self i64) (h Hold)] (-> i64)
+  (match h
+    (Free [] 0)
+    (Region []
+            (do
+              (loop (if (and (= (.owner g) 0) (= (.wanting g) 0))
+                        (break)
+                        (do
+                          (must "live: waiting for a region failed"
+                                (wait! (field g changed) (field g lock)))
+                          0)))
+              (enter! g m)))
+    (Edit [] (alone! g self false false))
+    (Alone [] (alone! g self true false))))
+
+;;; Begin publishing an edit's cells, when the program can be had: edits are
+;;; published one at a time, and never while a thread is inside a region.
+;;; RESHAPES says the edit lays values out anew.
+(defn publish-begin! [(reshapes bool)] (-> i64)
+  (let [g (ready-gate)
+        self (thread/current-id)]
+    (lock-gate! g)
+    (when (= (.owner g) self)
+      (panic "live: an edit began while its thread was publishing another"))
+    (alone! g self false reshapes)
+    (unlock-gate! g)))
 
 ;;; What the last published edit did, as the text of a list of records such as
 ;;; `(redefined f)`, `(recompiled g)` and `(paused h "why")`.
@@ -136,25 +470,25 @@
     (set! (.count m) (+ (.count m) 1))
     0))
 
-;;; Let go of the gate and wake every thread waiting on a paused function.
+;;; The calling thread no longer has the program to itself: every thread
+;;; waiting for a region, for the program, or on a paused function looks again.
 (defn release-gate! [(g (ptr Gate))] (-> i64)
-  (must "live: waiting threads could not be notified"
-        (notify-all! (field g published)))
-  (set! (.owner g) 0)
-  (must "live: the publish lock could not be released"
-        (unlock! (field g lock))))
+  (lock-gate! g)
+  (disown! g)
+  (wake! g)
+  (unlock-gate! g))
 
 ;;; The edit's cells are written and REPORT says what it did. An edit with
-;;; migrations keeps the gate until `land!` has run them.
+;;; migrations keeps the program until `land!` has run them.
 (defn publish-end! [(report (slice u8))] (-> i64)
   (let [g (gate)]
     (primitive/store! (report-cell) report)
     (if (= (.count (migrations)) 0) (release-gate! g) 0)))
 
 ;;; The submission of an edit has returned, ACCEPTED or not: run the migrations
-;;; it left, when it was accepted, and let go of the gate it kept for them. A
-;;; migration that calls a paused function waits there as any thread does, with
-;;; the gate let go, so the edit that redefines the function can land.
+;;; it left, when it was accepted, and let go of the program it kept for them.
+;;; A migration that calls a paused function waits there as any thread does,
+;;; with the program let go, so the edit that redefines the function can land.
 ;;; `land!` as the host of a session calls it, by its address in the program
 ;;; the session compiles: a host's own `live.rt` is another program's.
 (defn land-of-program! :cc (cc/C) [(accepted i64)] (-> i64)
@@ -173,61 +507,146 @@
               (primitive/call-ptr (get (.each m) i))))
           (release-gate! g)))))
 
-;;; The edit being published goes no further: let go of the gate, with nothing
-;;; written and no thread woken.
+;;; The edit being published goes no further: let go of the program, with
+;;; nothing written.
 (defn publish-abandon! [] (-> i64)
-  (let [g (gate)]
-    (set! (.count (migrations)) 0)
-    (set! (.owner g) 0)
-    (must "live: the publish lock could not be released"
-          (unlock! (field g lock)))))
+  (set! (.count (migrations)) 0)
+  (release-gate! (gate)))
 
-;;; Begin a `steady` body: no edit is published until it ends. True when this
-;;; call took the gate, which `steady-end!` is then given; false inside another
-;;; `steady` body of the same thread, or in an edit's own code.
-(defn steady-begin! [] (-> bool)
+;;; Begin a region at WHERE: no edit lands until it ends. True when this call
+;;; entered one, which `steady-end!` is then given; false inside another region
+;;; of the same thread, or in code that has the program to itself.
+(defn steady-begin! [(where (slice u8))] (-> bool)
   (let [g (ready-gate)
         self (thread/current-id)]
     (if (= (.owner g) self)
         false
-        (do
-          (must "live: the publish lock could not be taken" (lock! (field g lock)))
-          (set! (.owner g) self)
-          true))))
+        (let [m (member g)]
+          (if (.inside m)
+              false
+              (do
+                (lock-gate! g)
+                (step-in! g m self (Region))
+                (set! (.region m) where)
+                (set! (.entered m) (now-ms))
+                (unlock-gate! g)
+                true))))))
 
 (defn steady-end! [(took bool)] (-> i64)
   (if took
-      (let [g (gate)]
-        (set! (.owner g) 0)
-        (must "live: the publish lock could not be released"
-              (unlock! (field g lock))))
+      (let [g (gate)
+            m (member g)]
+        (lock-gate! g)
+        (leave! g m)
+        (when (> (.wanting g) 0) (wake! g) 0)
+        (unlock-gate! g))
       0))
+
+;;; Begin an expression sent to the program: it runs with the program to
+;;; itself, as an edit lands, so it and a thread's region never run at once.
+;;; True when this call took the program, which `alone-end!` is then given.
+(defn alone-begin! [] (-> bool)
+  (let [g (ready-gate)
+        self (thread/current-id)]
+    (if (= (.owner g) self)
+        false
+        (let [m (member g)]
+          (if (.inside m)
+              false
+              (do
+                (lock-gate! g)
+                (alone! g self true false)
+                (unlock-gate! g)
+                true))))))
+
+(defn alone-end! [(took bool)] (-> i64)
+  (if took (release-gate! (gate)) 0))
+
+;;; Begin a call at WHERE that may block for long: the thread leaves its
+;;; region, or lets go of the program an expression has, so edits land while it
+;;; is blocked. An edit that lays values out anew still waits for it, since the
+;;; thread holds what it held. Answers what it let go of, which
+;;; `blocking-end!` is given. An edit's own code keeps the program.
+(defn blocking-begin! [(where (slice u8))] (-> Hold)
+  (let [g (ready-gate)
+        self (thread/current-id)
+        m (member g)]
+    (lock-gate! g)
+    (let [h (hold g m self)
+          let-go
+            (match h
+              (Free [] false)
+              (Edit [] false)
+              (Region [] true)
+              (Alone [] true))]
+      (when let-go
+        (step-out! g m h)
+        (set! (.blocked m) true)
+        (set! (.call m) where)
+        (set! (.left m) (now-ms))
+        (set! (.blocked g) (+ (.blocked g) 1))
+        0)
+      (unlock-gate! g)
+      (if let-go h (Free)))))
+
+;;; The blocking call returned: take again what it let go of. A thread goes
+;;; back into its region ahead of an edit that waits, since an edit that lays
+;;; values out anew waits for exactly that.
+(defn blocking-end! [(h Hold)] (-> i64)
+  (let [g (gate)
+        self (thread/current-id)
+        m (member g)]
+    (match h
+      (Free [] 0)
+      (Edit [] 0)
+      (Region []
+              (do
+                (lock-gate! g)
+                (loop (if (= (.owner g) 0)
+                          (break)
+                          (do
+                            (must "live: waiting for a region failed"
+                                  (wait! (field g changed) (field g lock)))
+                            0)))
+                (enter! g m)
+                (set! (.blocked m) false)
+                (set! (.blocked g) (- (.blocked g) 1))
+                (wake! g)
+                (unlock-gate! g)))
+      (Alone []
+             (do
+               (lock-gate! g)
+               (alone! g self true false)
+               (set! (.blocked m) false)
+               (set! (.blocked g) (- (.blocked g) 1))
+               (wake! g)
+               (unlock-gate! g))))))
 
 ;;; Park the calling thread until CELL, a function's var cell, holds something
 ;;; other than PAUSE, the address of the pause it holds now: until the function
-;;; is redefined. Only the calling thread waits. A thread that parks inside a
-;;; `steady` body, or as an edit's own code, lets go of the gate while it is
-;;; parked: the edit that redefines the function has to be published.
+;;; is redefined. Only the calling thread waits. While it is parked it has let
+;;; go of its region, or of the program: the edit that redefines the function
+;;; has to be published.
 (defn await-redefinition [(cell (ptr (ptr i8))) (pause (ptr i8))] (-> i64)
   (let [g (ready-gate)
         self (thread/current-id)
-        held (= (.owner g) self)]
-    (unless held
-      (must "live: the publish lock could not be taken" (lock! (field g lock)))
-      0)
-    (loop (if (!= (primitive/cast i64 (primitive/load cell))
-                  (primitive/cast i64 pause))
-              (break)
-              (do
-                (when held (set! (.owner g) 0) 0)
-                (must "live: waiting for a redefinition failed"
-                      (wait! (field g published) (field g lock)))
-                (when held (set! (.owner g) self) 0)
-                0)))
-    (if held
-        0
-        (must "live: the publish lock could not be released"
-              (unlock! (field g lock))))))
+        m (member g)]
+    (lock-gate! g)
+    (let [h (hold g m self)
+          (mut out) false]
+      (loop (if (!= (primitive/cast i64 (primitive/load cell))
+                    (primitive/cast i64 pause))
+                (break)
+                (do
+                  (unless out
+                    (step-out! g m h)
+                    (set! out true)
+                    0)
+                  (must "live: waiting for a redefinition failed"
+                        (wait! (field g changed) (field g lock)))
+                  0)))
+      (when out (step-in! g m self h) 0))
+    (unlock-gate! g)))
 
 ; ---- values across a type edit ----------------------------------------------------
 ; An edit that changes a struct or a sum lays it out anew, so every value of it
@@ -267,14 +686,19 @@
   (was-align [(self (ptr T))] (-> i64)
     (primitive/cast i64 (primitive/alignof T)))
   (reshape! [(self (ptr T)) (was (ptr u8))] (-> i64)
-    (mem/copy (primitive/cast (ptr u8) self) was (primitive/cast i64 (primitive/sizeof T)))
+    (mem/copy (primitive/cast (ptr u8) self)
+              was
+              (primitive/cast i64 (primitive/sizeof T)))
     0)
-  (reshapes? [(self (ptr T))] (-> bool) false))
+  (reshapes? [(self (ptr T))] (-> bool)
+    false))
 
 ;;; SELF is the T at WAS: what an impl `live` wrote does when the edit it was
 ;;; written for is not the one landing.
 (defn same! [T] [(self (ptr T)) (was (ptr u8))] (-> i64)
-  (mem/copy (primitive/cast (ptr u8) self) was (primitive/cast i64 (primitive/sizeof T)))
+  (mem/copy (primitive/cast (ptr u8) self)
+            was
+            (primitive/cast i64 (primitive/sizeof T)))
   0)
 
 ;;; A list keeps its header; its elements are built again in storage of the
@@ -318,11 +742,17 @@
   (let [data (primitive/load (primitive/cast (ptr (ptr u8)) was))
         table
           (primitive/load (primitive/cast (ptr (ptr u8))
-                                          (primitive/cast i64 (+ (primitive/cast i64 was) 8))))]
+                                          (primitive/cast i64
+                                                          (+ (primitive/cast i64
+                                                                             was)
+                                                             8))))]
     (if (= (primitive/cast i64 table) 0)
         (do (mem/copy self was 16) 0)
         (let [again
-                (primitive/load (primitive/cast (ptr (fnptr (cc/C) [(ptr u8) (ptr u8)] i64)) table))]
+                (primitive/load (primitive/cast (ptr (fnptr (cc/C)
+                                                            [(ptr u8) (ptr u8)]
+                                                            i64))
+                                                table))]
           (again data self)))))
 
 ;;; Where the objects the landing edit has built again are now: the address
@@ -363,7 +793,8 @@
                 (Some [memory]
                       (let [fresh (data memory)]
                         (reshape! fresh (primitive/cast (ptr u8) old))
-                        (forward! (primitive/cast (ptr u8) old) (primitive/cast (ptr u8) fresh))
+                        (forward! (primitive/cast (ptr u8) old)
+                                  (primitive/cast (ptr u8) fresh))
                         fresh)))))))
 
 ;;; HELD, a value as the program held it before the edit, as a T is now. T is
@@ -379,7 +810,8 @@
 ;;; built again in storage of the size they take now, each where it was, and
 ;;; the storage they had is given back. The keys are what they were, so an
 ;;; entry is found as before.
-(defn rebuild-map! [K (V Reshape) V0] [(self (ptr (HashMap K V))) (was (ptr (HashMap K V0)))]
+(defn rebuild-map! [K (V Reshape) V0] [(self (ptr (HashMap K V)))
+                                       (was (ptr (HashMap K V0)))]
   (-> i64)
   (let [held (primitive/load was)
         cap (.cap held)
@@ -398,12 +830,16 @@
                 (for [i 0 cap]
                   (let [e (primitive/index (.slots held) i)
                         n (primitive/index (data slots) i)]
-                    (primitive/store! (primitive/field n state) (primitive/load (primitive/field e state)))
-                    (primitive/store! (primitive/field n hash) (primitive/load (primitive/field e hash)))
+                    (primitive/store! (primitive/field n state)
+                                      (primitive/load (primitive/field e state)))
+                    (primitive/store! (primitive/field n hash)
+                                      (primitive/load (primitive/field e hash)))
                     (when (= (primitive/load (primitive/field e state)) 1)
-                      (primitive/store! (primitive/field n key) (primitive/load (primitive/field e key)))
+                      (primitive/store! (primitive/field n key)
+                                        (primitive/load (primitive/field e key)))
                       (reshape! (primitive/field n val)
-                                (primitive/cast (ptr u8) (primitive/field e val)))
+                                (primitive/cast (ptr u8)
+                                                (primitive/field e val)))
                       0)))
                 (alloc/free [(Entry K V0)] a (slice::new (.slots held) cap))
                 (set! (.slots out) (data slots))
@@ -421,11 +857,14 @@
 
 ;;; A global that is not a cell is a constant: it holds what its source says.
 (impl [T] Root T
-  (cell-address [(self T)] (-> (ptr u8)) (primitive/cast (ptr u8) 0))
-  (relay-from! [(self T) (was (ptr u8))] (-> i64) 0))
+  (cell-address [(self T)] (-> (ptr u8))
+    (primitive/cast (ptr u8) 0))
+  (relay-from! [(self T) (was (ptr u8))] (-> i64)
+    0))
 
 (impl [(T Reshape)] Root (Var T)
-  (cell-address [(self (Var T))] (-> (ptr u8)) (primitive/cast (ptr u8) (.cell self)))
+  (cell-address [(self (Var T))] (-> (ptr u8))
+    (primitive/cast (ptr u8) (.cell self)))
   (relay-from! [(self (Var T)) (was (ptr u8))] (-> i64)
     (cond (= (primitive/cast i64 was) 0) 0
           (!= (primitive/cast i64 was) (primitive/cast i64 (.cell self)))
@@ -438,7 +877,8 @@
             (let [size (was-size (.cell self))
                   a (alloc/malloc-allocator)]
               (match (alloc/alloc-bytes a (if (> size 0) size 1) 16)
-                (None [] (panic "live: no memory to build a global's value again"))
+                (None []
+                      (panic "live: no memory to build a global's value again"))
                 (Some [held]
                       (do
                         (mem/copy (data held) was size)
@@ -476,15 +916,18 @@
 
 ;;; F compiles what is left for later. Called once, as the program begins to
 ;;; serve edits, before any can arrive.
-(defn set-realizer! [(f (fnptr (cc/C) [(ptr u8) i64 (ptr u8) i64] i64))] (-> i64)
+(defn set-realizer! [(f (fnptr (cc/C) [(ptr u8) i64 (ptr u8) i64] i64))]
+  (-> i64)
   (let [l (later)]
     (unless (.set l)
       (match (sync/Mutex::init (field l lock))
         (Ok [_] 0)
-        (Err [_] (panic "live: the lock of what is compiled later could not be made")))
+        (Err [_]
+             (panic "live: the lock of what is compiled later could not be made")))
       (match (sync/Condition::init (field l some))
         (Ok [_] 0)
-        (Err [_] (panic "live: the condition of what is compiled later could not be made")))
+        (Err [_]
+             (panic "live: the condition of what is compiled later could not be made")))
       (set! (.queue l) (ArrayList::new [Deferred] (alloc/malloc-allocator)))
       (set! (.realizer l) f)
       (set! (.set l) true)
@@ -496,20 +939,24 @@
   (let [l (later)]
     (unless (.set l)
       (panic "live: a function was left to be compiled later, and this program has no compiler: it does not serve edits"))
-    (must "live: the lock of what is compiled later could not be taken" (lock! (field l lock)))
+    (must "live: the lock of what is compiled later could not be taken"
+          (lock! (field l lock)))
     (push! (field l queue) (Deferred :module module :source source))
-    (must "live: the compiler could not be told there is work" (notify-all! (field l some)))
+    (must "live: the compiler could not be told there is work"
+          (notify-all! (field l some)))
     (must "live: the lock of what is compiled later could not be released"
           (unlock! (field l lock)))))
 
 ;;; Wait for a function left for later and take it.
 (defn take-deferred! [(out (ptr Deferred))] (-> i64)
   (let [l (later)]
-    (must "live: the lock of what is compiled later could not be taken" (lock! (field l lock)))
+    (must "live: the lock of what is compiled later could not be taken"
+          (lock! (field l lock)))
     (loop (if (> (len (.queue l)) 0)
               (break)
               (do
-                (must "live: waiting for work failed" (wait! (field l some) (field l lock)))
+                (must "live: waiting for work failed"
+                      (wait! (field l some) (field l lock)))
                 0)))
     (primitive/store! out (get (.queue l) 0))
     (drop-at! (field l queue) 0)
@@ -520,7 +967,8 @@
 (defn take-deferred-of! [(module (slice u8)) (out (ptr Deferred))] (-> bool)
   (let [l (later)
         (mut found) false]
-    (must "live: the lock of what is compiled later could not be taken" (lock! (field l lock)))
+    (must "live: the lock of what is compiled later could not be taken"
+          (lock! (field l lock)))
     (for [i 0 (len (.queue l))]
       (when (and (not found) (= (.module (get (.queue l) i)) module))
         (primitive/store! out (get (.queue l) i))
@@ -532,16 +980,17 @@
 
 ;;; Compile SOURCE, a function of MODULE whose thunk was called, now. The
 ;;; calling thread waits for the compiler as it would wait on a paused
-;;; function: a `steady` body it is in lets edits land meanwhile.
+;;; function: it lets go of its region, or of the program, meanwhile.
 (defn realize! [(module (slice u8)) (source (slice u8))] (-> i64)
   (let [l (later)
         g (ready-gate)
         self (thread/current-id)
-        held (= (.owner g) self)]
+        m (member g)]
     (unless (.set l)
       (panic "live: a function was left to be compiled when it is called, and this program has no compiler: it does not serve edits"))
     ; it is being compiled now: not again later
-    (must "live: the lock of what is compiled later could not be taken" (lock! (field l lock)))
+    (must "live: the lock of what is compiled later could not be taken"
+          (lock! (field l lock)))
     (let [(mut i) 0]
       (loop (if (>= i (len (.queue l)))
                 (break)
@@ -551,13 +1000,16 @@
                     (set! i (+ i 1))))))
     (must "live: the lock of what is compiled later could not be released"
           (unlock! (field l lock)))
-    (when held
-      (set! (.owner g) 0)
-      (must "live: the publish lock could not be released" (unlock! (field g lock)))
-      0)
-    (primitive/call-ptr (.realizer l) (data module) (len module) (data source) (len source))
-    (when held
-      (must "live: the publish lock could not be taken" (lock! (field g lock)))
-      (set! (.owner g) self)
-      0)
+    (lock-gate! g)
+    (let [h (hold g m self)]
+      (step-out! g m h)
+      (unlock-gate! g)
+      (primitive/call-ptr (.realizer l)
+                          (data module)
+                          (len module)
+                          (data source)
+                          (len source))
+      (lock-gate! g)
+      (step-in! g m self h)
+      (unlock-gate! g))
     0))

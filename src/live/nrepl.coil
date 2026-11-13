@@ -1,6 +1,7 @@
 ;;; The nREPL transport of a live program (SPEC.md A3): bencode over loopback
 ;;; TCP. A definition sent to it is one edit of the running program. An
-;;; expression runs on a thread of its own, against the program as it is.
+;;; expression runs on a thread of its own, with the program to itself as an
+;;; edit has it while it lands.
 ;;;
 ;;; The program was built with `coil build --emit-state`, which wrote the
 ;;; compiler state the build's session served. The first request makes a
@@ -41,6 +42,11 @@
    (module (slice u8))
    ; how many expressions have been compiled: each has a name of its own
    (expressions i64)
+   ; the client whose edit is being compiled and published, and its request:
+   ; who is told when the edit has to wait
+   (editing (ptr Connection))
+   (editing-id (slice u8))
+   (editing-session (slice u8))
    ; the expressions that have run and whose functions are still defined, as
    ; their module and name alternately: the next submission to a module
    ; retires its own
@@ -237,6 +243,25 @@
       (alloc/free a bytes)
       0)))
 
+;;; The edit being compiled has to wait for the program's threads
+;;; (`live.rt/alone!`): tell its client TEXT, as what the request wrote to
+;;; standard error, and answer 1. Answers 0 when the edit is no client's.
+(defn notice :cc (cc/C) [(text (ptr u8)) (length i64)] (-> i64)
+  (let [s (server)]
+    (if (= (primitive/cast i64 (.editing s)) 0)
+        0
+        (let [a (alloc/malloc-allocator)
+              (mut reply) (reply-new a)]
+          (reply-string! (mut reply) "err" (slice::new text length))
+          (when (> (len (.editing-id s)) 0)
+            (reply-string! (mut reply) "id" (.editing-id s))
+            0)
+          (reply-session! (mut reply) (.editing-session s))
+          (let [bytes (reply-finish! (mut reply))]
+            (send! (.editing s) bytes)
+            (alloc/free a bytes)
+            1)))))
+
 ; ---- eval ----------------------------------------------------------------------------
 
 ;;; The head of FORM, the text of one form: what follows its `(` up to the
@@ -372,7 +397,14 @@
         ; the entry names `live`, which a module of a live program may not
         ; have imported itself
         source (text3 a "(module " ns (text3 a ")\n(import \"live\")\n" body ""))
-        status (edit/compile! (field s session) a source)
+        status
+          (do
+            (set! (.editing s) c)
+            (set! (.editing-id s) id)
+            (set! (.editing-session s) session)
+            (let [status (edit/compile! (field s session) a source)]
+              (set! (.editing s) (primitive/cast (ptr Connection) 0))
+              status))
         report (if (= status 0) (copy (rt/last-report)) (copy ""))
         kind (jit/jit-condition-kind (field s session))
         why (if (= status 0) (copy "") (copy (jit/jit-diagnostic (field s session))))]
@@ -681,6 +713,9 @@
     ; before any edit can arrive, or any thread of the program can race one
     (rt/ready-gate)
     (rt/set-realizer! (primitive/fnptr-of realize))
+    (rt/set-notice! (primitive/fnptr-of notice))
+    ; from here an edit can land: the program's threads run it inside regions
+    (rt/arm!)
     (let [(mut worker) (primitive/zeroed thread/Thread)]
       (if (= (thread/Thread::spawn (mut worker)
                                    (primitive/fnptr-of compile-later)

@@ -20,6 +20,11 @@ reaches it over nREPL while it runs.
     ;;@ expect EXPR = N    EXPR, in module app, prints N
     ;;@ fails EXPR ~ TEXT  EXPR does not compile; the reason contains TEXT
     ;;@ wait               let the program's threads run for a moment
+    ;;@ waited TEXT        the last edit had to wait for the program's threads,
+                           and what it said meanwhile contains TEXT
+    ;;@ prompt             the last edit landed without saying it had to wait
+    ;;@ stderr TEXT        what the program has written to standard error
+                           contains TEXT
 
 The build of a program replies nothing, so a report step that follows a
 scenario's first edit has nothing to check and is passed over.
@@ -34,6 +39,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -109,10 +115,16 @@ def run_scenario(path: Path, name: str, steps) -> list[str]:
             return failures
         process = subprocess.Popen([str(work / "program")], cwd=work, stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        said: list[str] = []
+        reader = threading.Thread(target=lambda: said.extend(iter(process.stderr.readline, "")),
+                                  daemon=True)
+        reader.start()
         try:
             port_line = process.stdout.readline().strip()
             if not port_line.isdigit():
-                fail(0, "the program did not serve nREPL", port_line + process.stderr.read()[-2000:])
+                process.wait(timeout=5)
+                reader.join(timeout=5)
+                fail(0, "the program did not serve nREPL", port_line + "".join(said)[-2000:])
                 return failures
             client = nrepl.Client(int(port_line))
             last_reply = None  # of the last edit sent; None for the build
@@ -167,6 +179,19 @@ def run_scenario(path: Path, name: str, steps) -> list[str]:
                             fail(line, f"the reason does not contain {wanted!r}", reply.get("err", ""))
                     elif kind == "wait":
                         time.sleep(0.2)
+                    elif kind == "waited":
+                        notes = (last_reply or {}).get("notes", "")
+                        if rest not in notes:
+                            fail(line, f"what the edit said while it waited is {notes!r}",
+                                 f"wanted {rest!r}")
+                    elif kind == "prompt":
+                        notes = (last_reply or {}).get("notes", "")
+                        if notes:
+                            fail(line, "the edit had to wait", notes)
+                    elif kind == "stderr":
+                        if rest not in "".join(said):
+                            fail(line, f"standard error is {''.join(said)[-600:]!r}",
+                                 f"wanted {rest!r}")
                     else:
                         fail(line, f"unknown step {directive!r}")
                 except (OSError, ConnectionError) as error:

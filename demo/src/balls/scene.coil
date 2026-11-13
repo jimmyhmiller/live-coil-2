@@ -5,7 +5,7 @@
 (import "coil.arraylist" :use *)
 (import "coil.primitive" :as primitive)
 (import "coil.var" :use [Var])
-(import "balls.canvas" :use [clear circle ring bar frame])
+(import "balls.canvas" :use [clear circle ring bar frame rest])
 
 (defn radius [(p Particle)] (-> i64)
   14)
@@ -63,11 +63,13 @@
       (draw p)))
   0)
 
-; The animation is one long-running computation. `live/steady` marks what must
-; see one version of the program: an edit lands between two frames, or where a
-; frame stopped on a function an edit broke. The loop itself is never restarted.
-(defn run [] (-> i64)
+; The animation is one long-running computation. `live/steady` marks a region,
+; what must see one version of the program: an edit lands between two frames,
+; or where a frame stopped on a function an edit broke. The loop itself is
+; never restarted, and cannot be edited: it is a `defn*` that holds nothing
+; but the region.
+(defn* run [] (-> i64)
   (loop
-    (live/steady (on-frame))
-    (frame))
+    (live/steady (on-frame) (frame))
+    (rest))
   0)

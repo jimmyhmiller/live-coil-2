@@ -11,7 +11,10 @@
   (clear)
   0)
 
-(defn run [] (-> i64)
+;;; The thread that plays: a frame is a region, and an edit lands between two.
+;;; This is a `defn*`: a function that never returns cannot be edited, so it
+;;; holds nothing but the loop.
+(defn* run [] (-> i64)
   (loop
     (live/steady (on-frame) (show))
     (rest))

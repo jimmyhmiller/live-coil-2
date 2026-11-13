@@ -157,10 +157,49 @@ Deleting a trait (`(live/delete Trait)`) is refused as `not-implemented`.
 
 ### Threads
 
-An edit lands under one lock, which `(live/steady BODY…)` holds while BODY
-runs. Every thread that reads what an edit may build again does so inside
-one: the game's frame, and the window's painting on the main thread
-(`game/src/game/canvas.coil`). Two threads' bodies do not run at once.
+A thread runs the program inside a region, the body of `(live/steady BODY…)`.
+Regions of different threads run at once. An edit lands only when no thread is
+inside one, and has the program to itself while it does (`live.rt`, "the
+gate"). An edit that arrives while a thread is inside a region is not refused:
+it waits. After a second it tells its client what it is waiting for, as an
+nREPL `err` message, and again every five seconds; it lands the moment the
+last region ends.
+
+What the program has to do for that to be sound:
+
+- Everything a thread runs of the program, it runs inside a region. The
+  function that holds a thread's loop, and the function a callback enters by,
+  is a `defn*` whose body is little more than the region: a function that never
+  returns cannot be edited anyway. `game/src/game/play.coil` (`run`) and
+  `game/src/game/canvas.coil` (`paint`, `repaint`, `rest`) are the pattern.
+- Nothing an edit can change is carried from one region to the next. What the
+  program holds is in its globals, which an edit builds again; a local of the
+  loop's function is not.
+- A thread does not block for long inside a region. `(live/blocking BODY…)`
+  leaves the region for BODY, a call that calls nothing of the program's. An
+  edit that only redefines functions lands meanwhile. One that lays values out
+  anew (it changes a type, or defines a global again) waits for the thread to
+  come back and end its region, because the functions it is in hold what they
+  held. Blocking between two regions costs nothing and holds nothing up.
+
+A module that imports `live` has each of its functions said, once, on standard
+error, when it runs with no thread inside a region: `live: NAME ran outside a
+region`. The check is one load in the function's stub (a billion calls measured
+the same with and without it) and sees a stray call only when no other thread
+is inside a region at that moment, which a program whose threads rest between
+frames reaches within a few frames. A library the program uses, which does not
+import `live`, is live and edited like any other module, and is not checked.
+
+An expression sent over nREPL runs with the program to itself, as an edit
+lands: it and a thread's region never run at once, so it may change what a
+frame reads. One that blocks wraps the wait in `live/blocking`.
+
+Not done: an edit that lays values out anew waits for every thread in
+`live/blocking`, whatever its functions hold. Waiting only for threads whose
+functions use the changed type needs the compiler to say which function a
+return address is in. While an edit waits, the session is busy: an expression
+sent meanwhile is answered after it. A thread parked on a paused function is
+not waited for, as before.
 
 An edit may write several modules. One entry, `(live/commit)`, lands all of it.
 

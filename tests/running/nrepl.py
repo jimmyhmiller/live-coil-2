@@ -75,12 +75,19 @@ class Client:
                 self.buffer += more
 
     def request(self, **message) -> dict:
-        """Send MESSAGE and answer its reply."""
+        """Send MESSAGE and answer its reply: the one that says the request is
+        done. What the program said meanwhile, an edit that had to wait, is the
+        reply's "notes"."""
         wanted = self.send(**message)
+        notes = ""
         while True:
             reply = self.receive()
-            if reply.get("id") == wanted:
+            if reply.get("id") != wanted:
+                continue
+            if "status" in reply:
+                reply["notes"] = notes
                 return reply
+            notes += reply.get("err", "")
 
     def eval(self, code: str, **more) -> dict:
         return self.request(op="eval", code=code, **more)

@@ -5,6 +5,7 @@
 ;;; last one it was handed. A scene that stops mid-frame, on a function an edit
 ;;; broke, therefore leaves its last whole frame on screen.
 (module balls.canvas)
+(import "live")
 (import "coil.primitive" :as primitive)
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.arraylist" :use *)
@@ -13,7 +14,7 @@
 (import "veneer.objc" :use *)
 (import "veneer.ui" :use *)
 
-(export open! clear circle ring bar frame width height)
+(export open! clear circle ring bar frame rest width height)
 
 (defn width [] (-> i64)
   640)
@@ -56,7 +57,7 @@
 (defn bar [(x i64) (y i64) (w i64) (h i64) (hue i64)] (-> i64)
   (shape! 2 x y w h hue))
 
-;;; The frame is whole: show it, and wait for the next one's time.
+;;; The frame is whole: show it.
 (defn frame [] (-> i64)
   (let [c (the-canvas)]
     (match (lock! (field c lock))
@@ -68,9 +69,15 @@
     (match (unlock! (field c lock))
       (Ok [_] 0)
       (Err [_] (panic "balls: the canvas lock could not be released")))
-    (match (time/Duration::millis 16)
-      (Ok [d] (do (time/sleep d) 0))
-      (Err [_] 0))))
+    0))
+
+;;; Wait for the next frame's time. The scene's thread calls this between two
+;;; frames, outside every region, so it is a `defn*`: an edit lands while the
+;;; thread sleeps here.
+(defn* rest [] (-> i64)
+  (match (time/Duration::millis 16)
+    (Ok [d] (do (time/sleep d) 0))
+    (Err [_] 0)))
 
 ;;; One channel of the colour `hsl(HUE 72% 62%)`: N is 0 for red, 8 for green
 ;;; and 4 for blue.
@@ -82,7 +89,12 @@
         m (if (< low 1.0) low 1.0)]
     (- 0.62 (* a (if (> m -1.0) m -1.0)))))
 
-(defn paint [(view (ptr i8)) (x f64) (y f64) (w f64) (h f64)] (-> i64)
+;;; What the window calls to be painted. A callback enters the program by a
+;;; `defn*` that does nothing but run it inside a region.
+(defn* paint [(view (ptr i8)) (x f64) (y f64) (w f64) (h f64)] (-> i64)
+  (live/steady (paint-shapes x y w h)))
+
+(defn paint-shapes [(x f64) (y f64) (w f64) (h f64)] (-> i64)
   (let [c (the-canvas)]
     (set-fill-rgba! 0.031 0.043 0.059 1.0)
     (fill-rect! x y w h)
@@ -118,8 +130,12 @@
       (Err [_] (panic "balls: the canvas lock could not be released")))
     0))
 
-(defn repaint [(timer (ptr i8))] (-> i64)
+(defn refresh [] (-> i64)
   (redraw! (.view (the-canvas))))
+
+;;; What the window's timer calls, sixty times a second.
+(defn* repaint [(timer (ptr i8))] (-> i64)
+  (live/steady (refresh)))
 
 ;;; Open the window. Called once, on the main thread, before the scene starts.
 (defn open! [] (-> i64)

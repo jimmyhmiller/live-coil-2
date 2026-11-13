@@ -1,0 +1,207 @@
+;;@ scenario threads.regions: two threads run their regions at once; an edit lands between regions, never inside one, and a struct both threads use is laid out anew under them; an expression has the program to itself, so it never sees a region half done
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.time" :as time)
+(import "coil.thread" :as thread)
+(import "coil.arraylist" :use *)
+(import "coil.alloc" :use [malloc-allocator])
+(defstruct Worker [(ticks i64) (in bool)])
+(import "coil.var" :use [Var var-static])
+(def kept (Var :cell (primitive/alloc-static (ArrayList Worker))))
+(defn workers [] (-> (ptr (ArrayList Worker))) (.cell kept))
+(def seen (var-static i64 0))
+(defn met [] (-> i64) (primitive/load (.cell seen)))
+(defn* nap [(ms i64)] (-> i64)
+  (match (time/Duration::millis ms)
+    (Ok [d] (match (time/sleep d) (Ok [_] 0) (Err [_] 0)))
+    (Err [_] 0)))
+(defn other [(id i64)] (-> i64) (- 1 id))
+(defn step [(id i64)] (-> i64)
+  (let [w (elem (workers) id)]
+    (set! (.in w) true)
+    (nap 2)
+    (when (.in (elem (workers) (other id))) (primitive/store! (.cell seen) 1) 0)
+    (set! (.ticks w) (+ (.ticks w) 1))
+    (set! (.in w) false)
+    0))
+(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (let [id (primitive/cast i64 argument)]
+    (loop
+      (live/steady (step id))
+      (nap 1)))
+  argument)
+(defn start [] (-> i64)
+  (primitive/store! (workers) (ArrayList::new [Worker] (malloc-allocator)))
+  (push! (workers) (Worker :ticks 0 :in false))
+  (push! (workers) (Worker :ticks 0 :in false))
+  (for [id 0 2]
+    (let [(mut t) (primitive/zeroed thread/Thread)]
+      (thread/Thread::spawn (mut t) (primitive/fnptr-of work) (primitive/cast (ptr i8) id))))
+  0)
+(defn ticked [] (-> i64) (if (and (> (.ticks (elem (workers) 0)) 0) (> (.ticks (elem (workers) 1)) 0)) 1 0))
+(defn inside [] (-> i64) (+ (if (.in (elem (workers) 0)) 1 0) (if (.in (elem (workers) 1)) 1 0)))
+;;@ expect (start) = 0
+;;@ wait
+;;@ expect (ticked) = 1
+;;@ expect (met) = 1
+;;@ expect (inside) = 0
+;;@ expect (inside) = 0
+;;@ expect (inside) = 0
+;;@ edit
+(module app)
+(defstruct Worker [(name i64) (ticks i64) (in bool) (laps i64)])
+(live/init Worker name 7)
+(live/init Worker laps (.ticks old))
+;;@ reports (changed Worker)
+;;@ prompt
+;;@ expect (.name (elem (workers) 1)) = 7
+;;@ expect (if (> (.laps (elem (workers) 0)) 0) 1 0) = 1
+;;@ expect (inside) = 0
+;;@ edit
+(module app)
+(defn step [(id i64)] (-> i64)
+  (let [w (elem (workers) id)]
+    (set! (.in w) true)
+    (nap 2)
+    (set! (.laps w) 0)
+    (set! (.ticks w) (+ (.ticks w) 1))
+    (set! (.in w) false)
+    0))
+;;@ prompt
+;;@ wait
+;;@ expect (.laps (elem (workers) 0)) = 0
+;;@ expect (.laps (elem (workers) 1)) = 0
+;;@ expect (ticked) = 1
+;;@ scenario threads.waits: an edit that arrives while a thread is inside a region is not refused: it waits, says what it is waiting for, and lands when the region ends
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.time" :as time)
+(import "coil.thread" :as thread)
+(import "coil.var" :use [Var var-static])
+(defstruct State [(long i64) (laps i64) (seen i64)])
+(def state (var-static State (State :long 0 :laps 0 :seen 0)))
+(defn st [] (-> (ptr State)) (.cell state))
+(defn* nap [(ms i64)] (-> i64)
+  (match (time/Duration::millis ms)
+    (Ok [d] (match (time/sleep d) (Ok [_] 0) (Err [_] 0)))
+    (Err [_] 0)))
+(defn value [] (-> i64) 1)
+(defn step [] (-> i64)
+  (when (= (.long (st)) 1)
+    (set! (.long (st)) 0)
+    (let [before (value)]
+      (nap 2500)
+      ; the region saw one version of the program from end to end
+      (set! (.seen (st)) (+ (* before 10) (value)))
+      0))
+  (set! (.laps (st)) (+ (.laps (st)) 1))
+  0)
+(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (loop
+    (live/steady (step))
+    (nap 1))
+  argument)
+(defn start [] (-> i64)
+  (let [(mut t) (primitive/zeroed thread/Thread)]
+    (thread/Thread::spawn (mut t) (primitive/fnptr-of work) (primitive/cast (ptr i8) 0)))
+  0)
+(defn stall [] (-> i64) (set! (.long (st)) 1) 0)
+;;@ expect (start) = 0
+;;@ expect (stall) = 0
+;;@ wait
+;;@ edit
+(module app)
+(defn value [] (-> i64) 2)
+;;@ report ((redefined value))
+;;@ waited a thread has been inside (live/steady) at app.coil:
+;;@ expect (.seen (st)) = 11
+;;@ expect (value) = 2
+;;@ edit
+(module app)
+(defn value [] (-> i64) 3)
+;;@ prompt
+;;@ expect (value) = 3
+;;@ scenario threads.blocking: a thread that leaves its region for a blocking call holds no edit of a function up; an edit that lays a value out anew waits for it to come back and end its region, and then lands
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.time" :as time)
+(import "coil.thread" :as thread)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defstruct State [(long i64) (sums i64)])
+(def state (var-static State (State :long 0 :sums 0)))
+(defn st [] (-> (ptr State)) (.cell state))
+(defn* nap [(ms i64)] (-> i64)
+  (match (time/Duration::millis ms)
+    (Ok [d] (match (time/sleep d) (Ok [_] 0) (Err [_] 0)))
+    (Err [_] 0)))
+(defn label [] (-> i64) 1)
+(defn step [] (-> i64)
+  (when (= (.long (st)) 1)
+    (set! (.long (st)) 0)
+    ; it holds a Point, as it was laid out, across the call
+    (let [p (primitive/load (.cell kept))]
+      (live/blocking (nap 2500))
+      (set! (.sums (st)) (+ (.x p) (.y p)))
+      0))
+  0)
+(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (loop
+    (live/steady (step))
+    (nap 1))
+  argument)
+(defn start [] (-> i64)
+  (let [(mut t) (primitive/zeroed thread/Thread)]
+    (thread/Thread::spawn (mut t) (primitive/fnptr-of work) (primitive/cast (ptr i8) 0)))
+  0)
+(defn stall [] (-> i64) (set! (.long (st)) 1) 0)
+;;@ expect (start) = 0
+;;@ expect (stall) = 0
+;;@ wait
+;;@ edit
+(module app)
+(defn label [] (-> i64) 2)
+;;@ prompt
+;;@ expect (label) = 2
+;;@ expect (.sums (st)) = 0
+;;@ edit
+(module app)
+(defstruct Point [(pad i64) (y i64) (x i64)])
+(live/init Point pad 100)
+(def kept (var-static Point (Point :pad 0 :y 0 :x 0)))
+;;@ reports (changed Point)
+;;@ waited a thread has been in (live/blocking) at app.coil:
+;;@ expect (.sums (st)) = 7
+;;@ expect (.pad (.cell kept)) = 100
+;;@ expect (.x (.cell kept)) = 3
+;;@ scenario threads.uncovered: a live function a thread runs outside every region is said, once, with its name
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.time" :as time)
+(import "coil.thread" :as thread)
+(import "coil.var" :use [Var var-static])
+(def laps (var-static i64 0))
+(defn step [] (-> i64) (primitive/store! (.cell laps) (+ (primitive/load (.cell laps)) 1)) 0)
+(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (loop
+    (step)
+    (match (time/Duration::millis 1)
+      (Ok [d] (match (time/sleep d) (Ok [_] 0) (Err [_] 0)))
+      (Err [_] 0)))
+  argument)
+(defn start [] (-> i64)
+  (let [(mut t) (primitive/zeroed thread/Thread)]
+    (thread/Thread::spawn (mut t) (primitive/fnptr-of work) (primitive/cast (ptr i8) 0)))
+  0)
+;;@ expect (start) = 0
+;;@ wait
+;;@ stderr live: step ran outside a region

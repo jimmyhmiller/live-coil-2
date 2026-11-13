@@ -13,14 +13,20 @@
 (import "balls.canvas" :as canvas)
 (import "balls.scene" :as scene)
 
-;;; The scene's thread: the world is made once, and then it runs.
-(defn animate :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
-  (scene/seed)
+;;; The scene's thread: the world is made once, and then it runs. A thread's
+;;; entry is a `defn*`; what it runs of the program, it runs inside a region.
+(defn* animate :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (live/steady (scene/seed))
   (scene/run)
   argument)
 
-(defn build [] (-> i64)
-  (let [(mut worker) (primitive/zeroed thread/Thread)]
+;;; What the application does once it has launched: the window, the server
+;;; edits arrive by, and the scene's thread.
+(defn launch [] (-> i64)
+  (let [(mut worker) (primitive/zeroed thread/Thread)
+        port (live/start-nrepl! "127.0.0.1" 0)]
+    (when (< port 0) (panic "balls: nREPL could not be served"))
+    (println "{}" port)
     (canvas/open!)
     (store! (scene/world) (ArrayList::new [scene/Particle] (malloc-allocator)))
     (when (!= (thread/Thread::spawn (mut worker)
@@ -30,10 +36,8 @@
       (panic "balls: the scene's thread could not be started"))
     0))
 
-(defn main [] (-> i64)
-  (let [port (live/start-nrepl! "127.0.0.1" 0)]
-    (if (< port 0)
-        1
-        (do
-          (println "{}" port)
-          (app build)))))
+(defn* build [] (-> i64)
+  (live/steady (launch)))
+
+(defn* main [] (-> i64)
+  (app build))

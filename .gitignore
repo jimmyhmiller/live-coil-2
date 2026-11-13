@@ -1,3 +1,4 @@
 .worktrees/
 build/
 .nrepl-port
+__pycache__/
