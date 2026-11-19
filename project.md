@@ -65,8 +65,9 @@ convention of its own (`:cc`) are compiled as written.
 
 Send the definition again as it is to be. The type is laid out as it is
 written, at whatever size that is, and every value of it the program holds is
-built again: in a global, in a list, inside another struct, inside an
-`Option` or any other generic. Every type of the program that names the
+built again: in a global, in a list, inside another struct, in a fixed array
+`(array T N)` (element by element, however deep), inside an `Option` or any
+other generic. Every type of the program that names the
 changed one is laid out again with it, in whatever module it is. A generic struct or sum is edited the same way,
 and each of its instances is built again.
 

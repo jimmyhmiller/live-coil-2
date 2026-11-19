@@ -1,0 +1,166 @@
+;;@ scenario type.array-of-changed: a fixed array of a struct, in a global, is built again when the struct changes
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var])
+(defstruct P [(x i64) (y i64)])
+(defstruct Holder [(ps (array P 2)) (n i64)])
+(def held (Var :cell (primitive/alloc-static Holder)))
+(defn at [(i i64)] (-> (ptr P)) (primitive/index (primitive/cast (ptr P) (field (.cell held) ps)) i))
+(defn fill [] (-> i64)
+  (set! (at 0) (P :x 3 :y 4))
+  (set! (at 1) (P :x 5 :y 6))
+  (set! (.n (.cell held)) 7)
+  0)
+(defn total [] (-> i64) (+ (+ (.x (at 0)) (.y (at 0))) (+ (+ (.x (at 1)) (.y (at 1))) (.n (.cell held)))))
+;;@ expect (fill) = 0
+;;@ expect (total) = 25
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 100) (x i64) (y i64)])
+;;@ reports (changed P)
+;;@ expect (total) = 25
+;;@ expect (.z (at 1)) = 100
+
+;;@ scenario type.list-in-array: a list of a struct, in a struct held in array, is built again when the struct changes
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use *)
+(import "coil.var" :use [Var])
+(defstruct P [(x i64) (y i64)])
+(defstruct Box [(list (ArrayList P)) (k i64)])
+(defstruct Holder [(boxes (array Box 2)) (n i64)])
+(def held (Var :cell (primitive/alloc-static Holder)))
+(defn the-box [] (-> (ptr Box)) (primitive/index (primitive/cast (ptr Box) (field (.cell held) boxes)) 1))
+(defn fill [] (-> i64)
+  (set! (.list (the-box)) (ArrayList::new [P] (malloc-allocator)))
+  (push! (field (the-box) list) (P :x 3 :y 4))
+  (push! (field (the-box) list) (P :x 5 :y 6))
+  0)
+(defn total [] (-> i64)
+  (let [l (.list (the-box))]
+    (+ (+ (.x (get l 0)) (.y (get l 0))) (+ (.x (get l 1)) (.y (get l 1))))))
+;;@ expect (fill) = 0
+;;@ expect (total) = 18
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 100) (x i64) (y i64)])
+;;@ reports (changed P)
+;;@ expect (total) = 18
+;;@ expect (.z (get (.list (the-box)) 1)) = 100
+
+;;@ scenario type.list-in-nested: a list of a struct, in a struct held in nested, is built again when the struct changes
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use *)
+(import "coil.var" :use [Var])
+(defstruct P [(x i64) (y i64)])
+(defstruct Box [(list (ArrayList P)) (k i64)])
+(defstruct Holder [(pad i64) (box Box) (n i64)])
+(def held (Var :cell (primitive/alloc-static Holder)))
+(defn the-box [] (-> (ptr Box)) (field (.cell held) box))
+(defn fill [] (-> i64)
+  (set! (.list (the-box)) (ArrayList::new [P] (malloc-allocator)))
+  (push! (field (the-box) list) (P :x 3 :y 4))
+  (push! (field (the-box) list) (P :x 5 :y 6))
+  0)
+(defn total [] (-> i64)
+  (let [l (.list (the-box))]
+    (+ (+ (.x (get l 0)) (.y (get l 0))) (+ (.x (get l 1)) (.y (get l 1))))))
+;;@ expect (fill) = 0
+;;@ expect (total) = 18
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 100) (x i64) (y i64)])
+;;@ reports (changed P)
+;;@ expect (total) = 18
+;;@ expect (.z (get (.list (the-box)) 1)) = 100
+
+;;@ scenario type.array-in-variant: a fixed array of a struct, in a variant of a sum, is built again when the struct changes
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct P [(x i64) (y i64)])
+(defsum Shape (Pair [(ps (array P 2))]) (Empty))
+(def held (var-static Shape (Empty)))
+(defn fill [] (-> i64)
+  (let [(mut ps) (primitive/zeroed (array P 2))]
+    (set! (primitive/index (primitive/cast (ptr P) (mut ps)) 0) (P :x 3 :y 4))
+    (set! (primitive/index (primitive/cast (ptr P) (mut ps)) 1) (P :x 5 :y 6))
+    (primitive/store! (.cell held) (Pair ps))
+    0))
+(defn second [] (-> P)
+  (match (primitive/load (.cell held))
+    (Pair [(mut ps)] (primitive/load (primitive/index (primitive/cast (ptr P) (mut ps)) 1)))
+    (Empty [] (P :x 0 :y 0))))
+(defn total [] (-> i64)
+  (match (primitive/load (.cell held))
+    (Pair [(mut ps)]
+          (let [q (primitive/cast (ptr P) (mut ps))]
+            (+ (+ (.x (primitive/index q 0)) (.y (primitive/index q 0)))
+               (+ (.x (primitive/index q 1)) (.y (primitive/index q 1))))))
+    (Empty [] 0)))
+;;@ expect (fill) = 0
+;;@ expect (total) = 18
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 100) (x i64) (y i64)])
+;;@ reports (changed P)
+;;@ expect (total) = 18
+;;@ expect (.z (second)) = 100
+
+;;@ scenario type.array-in-generic: a fixed array of a type parameter, in an instance of a generic struct, is built again when the argument's struct changes
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var])
+(defstruct P [(x i64) (y i64)])
+(defstruct Two [T] [(items (array T 2)) (n i64)])
+(def held (Var :cell (primitive/alloc-static (Two P))))
+(defn at [(i i64)] (-> (ptr P)) (primitive/index (primitive/cast (ptr P) (field (.cell held) items)) i))
+(defn fill [] (-> i64)
+  (set! (at 0) (P :x 3 :y 4))
+  (set! (at 1) (P :x 5 :y 6))
+  (set! (.n (.cell held)) 7)
+  0)
+(defn total [] (-> i64) (+ (+ (.x (at 0)) (.y (at 0))) (+ (+ (.x (at 1)) (.y (at 1))) (.n (.cell held)))))
+;;@ expect (fill) = 0
+;;@ expect (total) = 25
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 100) (x i64) (y i64)])
+;;@ reports (changed P)
+;;@ expect (total) = 25
+;;@ expect (.z (at 1)) = 100
+
+;;@ scenario type.array-of-arrays: a fixed array of fixed arrays of a struct is built again element by element when the struct changes
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var])
+(defstruct P [(x i64) (y i64)])
+(defstruct Grid [(rows (array (array P 2) 2)) (n i64)])
+(def held (Var :cell (primitive/alloc-static Grid)))
+(defn at [(r i64) (c i64)] (-> (ptr P))
+  (primitive/index (primitive/cast (ptr P) (field (.cell held) rows)) (+ (* r 2) c)))
+(defn fill [] (-> i64)
+  (for [r 0 2] (for [c 0 2] (set! (at r c) (P :x (+ (* r 2) c) :y 10))))
+  (set! (.n (.cell held)) 1)
+  0)
+(defn total [] (-> i64)
+  (let [(mut t) (.n (.cell held))]
+    (for [r 0 2] (for [c 0 2] (set! t (+ (load t) (+ (.x (at r c)) (.y (at r c)))))))
+    (load t)))
+;;@ expect (fill) = 0
+;;@ expect (total) = 47
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 100) (x i64) (y i64)])
+;;@ reports (changed P)
+;;@ expect (total) = 47
+;;@ expect (.z (at 1 1)) = 100

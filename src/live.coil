@@ -1974,14 +1974,21 @@
     (load found)))
 
 ;;; The value that was HELD, a FIELD-TYPE as it was, as one is now: HELD itself
-;;; when no changed type is in it.
+;;; when no changed type is in it. A fixed array is built element by element
+;;; (`reshape-step`).
 (defn carried [(l (ptr Lowering))
                (names (ptr (ArrayList (slice u8))))
                (field-type Code)
                (held Code)] (-> Code)
-  (if (not (mentions-types? l field-type (.module l) names))
-      held
-      `(rt/carried ~held)))
+  (cond (not (mentions-types? l field-type (.module l) names)) held
+        (array-type? field-type)
+          (let [slot (primitive/gensym)
+                from (primitive/gensym)]
+            `(let [~slot (primitive/alloc-stack ~field-type)
+                   (mut ~from) ~held]
+               ~(reshape-step l names field-type slot `(mut ~from))
+               (primitive/load ~slot)))
+        :else `(rt/carried ~held)))
 
 ;;; What FIELD, a struct's field as written, says `:default` is: `(VALUE)`, or
 ;;; `()` for a field with none.
@@ -2007,6 +2014,58 @@
             :else (do (primitive/code-list-push! out (primitive/code-nth field i)) 0)))
     (primitive/code-list-done out)))
 
+;;; Whether TYPE, as a field is written, is a fixed array: `(array ELEMENT N)`.
+(defn array-type? [(type Code)] (-> bool)
+  (and (primitive/code-list? type)
+       (= (primitive/code-count type) 3)
+       (primitive/code-sym? (primitive/code-nth type 0))
+       (= (primitive/code-source (primitive/code-nth type 0)) "array")))
+
+;;; How a value of TYPE at SELF, a place, is built from the one it was at HELD,
+;;; a place of the type as it was. Its type says how (`live.rt/Reshape`), but a
+;;; fixed array has no impl of its own: one whose elements are of a changed
+;;; type is built element by element, each as its type says, stepping through
+;;; the elements as they were laid out. The loop is this edit's own code, so it
+;;; reaches the impls this edit writes.
+;;; How many bytes a value of TYPE at AT, a pointer to one, took before the
+;;; edit: as its type says, and for a fixed array, its count of its elements'.
+(defn was-size-of [(type Code) (at Code)] (-> Code)
+  (if (array-type? type)
+      (let [element (primitive/code-nth type 1)]
+        `(* ~(primitive/code-nth type 2)
+            ~(was-size-of element `(primitive/cast (ptr ~element) ~at))))
+      `(rt/was-size ~at)))
+
+(defn reshape-step [(l (ptr Lowering))
+                    (names (ptr (ArrayList (slice u8))))
+                    (type Code)
+                    (self Code)
+                    (held Code)] (-> Code)
+  (if (and (array-type? type) (mentions-types? l type (.module l) names))
+      (let [element (primitive/code-nth type 1)
+            count (primitive/code-nth type 2)
+            to (primitive/gensym)
+            from (primitive/gensym)
+            step (primitive/gensym)
+            i (primitive/gensym)]
+        ; both sides step by bytes: `primitive/index` of a pointer to an
+        ; array indexes into that array, not past it
+        `(let [~to (primitive/cast (ptr u8) ~self)
+               ~from (primitive/cast (ptr u8) ~held)
+               ~step ~(was-size-of element `(primitive/cast (ptr ~element) ~to))]
+           (for [~i 0 ~count]
+             ~(reshape-step l
+                            names
+                            element
+                            `(primitive/cast (ptr ~element)
+                                             (primitive/index ~to
+                                                              (* ~i
+                                                                 (primitive/cast i64
+                                                                                 (primitive/sizeof ~element)))))
+                            `(primitive/index ~from (* ~i ~step))))
+           0))
+      `(rt/reshape! ~self (primitive/cast (ptr u8) ~held))))
+
 ;;; Lay the struct NAME out anew: OLD is its definition as the program has it
 ;;; and NEW as it is to be.
 (defn reshape-struct! [(l (ptr Lowering))
@@ -2027,10 +2086,11 @@
             field-name (primitive/code-nth field 0)]
         (if (has-field? before field-name (primitive/code-nth field 1))
             (primitive/code-list-push! steps
-                                       `(rt/reshape! (primitive/field ~self ~field-name)
-                                                     (primitive/cast (ptr u8)
-                                                                     (primitive/field ~held
-                                                                                      ~field-name))))
+                                       (reshape-step l
+                                                     names
+                                                     (primitive/code-nth field 1)
+                                                     `(primitive/field ~self ~field-name)
+                                                     `(primitive/field ~held ~field-name)))
             (let [given (member-value l `live/init text field-name)
                   default (field-default field)]
               (cond (entry? given)
@@ -2759,6 +2819,30 @@
               0)))
         (primitive/code-list-done out))))
 
+;;; The name a type parameter P binds: `T` of `T` and of `(T Bound)`, `N` of
+;;; `(const N T)`.
+(defn parameter-name [(p Code)] (-> Code)
+  (cond (not (primitive/code-list? p)) p
+        (primitive/code-eq (primitive/code-nth p 0) `const) (primitive/code-nth p 1)
+        :else (primitive/code-nth p 0)))
+
+;;; FORM, a type a generic's definition writes, with each of its type
+;;; PARAMETERS replaced by the instance's ARGUMENTS, NOW `(GENERIC ARGUMENT…)`.
+(defn substituted [(form Code) (parameters Code) (now Code)] (-> Code)
+  (cond (primitive/code-sym? form)
+          (let [(mut out) form]
+            (for [i 0 (primitive/code-count parameters)]
+              (when (same-text? form (parameter-name (primitive/code-nth parameters i)))
+                (set! out (primitive/code-nth now (+ i 1)))
+                0))
+            (load out))
+        (primitive/code-list? form)
+          (let [out (primitive/code-list-new)]
+            (for [i 0 (primitive/code-count form)]
+              (primitive/code-list-push! out (substituted (primitive/code-nth form i) parameters now)))
+            (primitive/code-list-like form (primitive/code-list-done out)))
+        :else form))
+
 ;;; Say how the values of one instance of the generic GENERIC (a qualified
 ;;; name, defined by SOURCE) are built again: NOW is the instance and BEFORE
 ;;; the same generic of what its arguments were. A struct is built field by
@@ -2768,7 +2852,8 @@
                          (generic (slice u8))
                          (source Code)
                          (now Code)
-                         (before Code)] (-> i64)
+                         (before Code)
+                         (names (ptr (ArrayList (slice u8))))] (-> i64)
   (let [self (primitive/gensym)
         held (primitive/gensym)
         own (module-of-name generic)]
@@ -2799,7 +2884,8 @@
                                                                           (match (primitive/load ~held)
                                                                             ~@(primitive/code-list-done arms))))))
         (let [steps (primitive/code-list-new)
-              fields (struct-fields source)]
+              fields (struct-fields source)
+              parameters (parameters-of-type source)]
           (for [k 0 (primitive/code-count fields)]
             (let [field-name
                     (primitive/datum->syntax anchor
@@ -2807,10 +2893,13 @@
                                                                                                             k)
                                                                                         0)))]
               (primitive/code-list-push! steps
-                                         `(rt/reshape! (primitive/field ~self ~field-name)
-                                                       (primitive/cast (ptr u8)
-                                                                       (primitive/field ~held
-                                                                                        ~field-name))))))
+                                         (reshape-step l
+                                                       names
+                                                       (substituted (primitive/code-nth (primitive/code-nth fields k) 1)
+                                                                    parameters
+                                                                    now)
+                                                       `(primitive/field ~self ~field-name)
+                                                       `(primitive/field ~held ~field-name)))))
           (primitive/code-list-push! (.out l)
                                      (instance-reshape now
                                                        before
@@ -2926,7 +3015,7 @@
                                 (do
                                   (when (!= (primitive/iand how 1) 0)
                                     (retire-instance-reshape! l impls now)
-                                    (rebuild-instance! l anchor generic source now before)
+                                    (rebuild-instance! l anchor generic source now before names)
                                     0)
                                   (when (!= (primitive/iand how 2) 0)
                                     (primitive/code-list-push! (.report l)
