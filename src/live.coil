@@ -2543,7 +2543,9 @@
     ; types it reads
     (lay-out! l entries name f (mut names) 0 (mut laid))
     (let [first (.relays l)
-          (mut objects) false]
+          ; an instance whose generic says how it is built again is built by
+          ; that impl's methods as the edit leaves them
+          (mut objects) (> (rebuild-instances! l entries name (mut names)) 0)]
       (for [i 0 (len names)]
         (when (trait-name? l (get names i)) (set! objects true) 0))
       ; A trait object that may be of a changed type is made again by its
@@ -2567,7 +2569,6 @@
                             (mut names))
           0))
       (set! (.relays l) first))
-    (rebuild-instances! l name (mut names))
     (affected! l (mut names))
     (primitive/code-list-push! (.report l) `(changed ~name))
     0))
@@ -2922,6 +2923,45 @@
         (primitive/code-list-push! out (primitive/code-nth all i))))
     (primitive/code-list-done out)))
 
+;;; GENERIC, a qualified name, says how its instances are built again in an
+;;; impl of `live.rt/Reshape` of its own, and one of its instances holds a type
+;;; this edit changes. An instance of that impl the program has made already
+;;; was compiled against the impls of its arguments as they were then, and an
+;;; argument this edit changes has an impl this edit writes: the generic's
+;;; impl is declared again, in its own module, so the instance the edit uses is
+;;; made from it anew. Once in an edit.
+(defn declare-reshape-again! [(l (ptr Lowering)) (entries (ptr Table)) (generic (slice u8))]
+  (-> i64)
+  (let [key (primitive/code-str "reshape " generic)]
+    (when (match (get (load (.handled l)) key) (Some [_] false) (None [] true))
+      (set! (.handled l) key 1)
+      (let [own (module-of-name generic)
+            short (last-part generic)
+            kept (records-list (.kept l))]
+        (for [i 0 (primitive/code-count kept)]
+          (let [record (primitive/code-nth kept i)
+                module (primitive/code-nth record 0)
+                form (primitive/code-nth record 1)]
+            (when (and (= (primitive/code-source module) own)
+                       (impl-form? form)
+                       (>= (primitive/code-count form) 4)
+                       (primitive/code-vector? (primitive/code-nth form 1))
+                       (ends-with (primitive/code-source (primitive/code-nth form 2)) "Reshape")
+                       (primitive/code-list? (primitive/code-nth form 3))
+                       (> (primitive/code-count (primitive/code-nth form 3)) 0)
+                       (let [head (primitive/code-source (primitive/code-nth (primitive/code-nth form 3) 0))]
+                         (or (= head short)
+                             (ends-with head (primitive/code-str "/" short))
+                             (ends-with head (primitive/code-str "." short)))))
+              (if (same-text? module (.module l))
+                  (lower-impl! l entries (with-again l module form) true)
+                  (let [(mut there) (lowering-there l module)]
+                    (lower-impl! (mut there) entries (with-again l module form) true)
+                    (there-done! l (mut there) (primitive/code-nth form 0))))
+              0))))
+      0)
+    0))
+
 ;;; Each instance of a generic struct or sum the program has made that holds
 ;;; one of the changed types NAMES, qualified names, by value is laid out anew
 ;;; with it, so its
@@ -2934,10 +2974,19 @@
 ;;; What is behind a pointer is not found: an instance whose generic keeps a
 ;;; type parameter behind one, and has no impl of its own, is reported
 ;;; `(not-rebuilt GENERIC [ARGUMENT…])`, as is a map whose keys change.
-(defn rebuild-instances! [(l (ptr Lowering)) (anchor Code) (names (ptr (ArrayList (slice u8))))]
+;;;
+;;; Answers how many of the instances are built by an impl of their generic's
+;;; own, which is declared again (`declare-reshape-again!`): its methods are
+;;; live, so what the globals hold is carried over once the edit's cells are
+;;; written.
+(defn rebuild-instances! [(l (ptr Lowering))
+                          (entries (ptr Table))
+                          (anchor Code)
+                          (names (ptr (ArrayList (slice u8))))]
   (-> i64)
   (let [made (primitive/code-session-monomorphs)
         qualified names
+        (mut own) 0
         impls
           (match (primitive/module-impls (.module l))
             (primitive/Answer [forms] forms)
@@ -2963,6 +3012,14 @@
               (when (holds-by-value? (primitive/code-nth arguments k) qualified)
                 (set! held true)
                 0))
+            ; an instance an earlier type of this edit had built by its
+            ; generic's own impl is built so for this one too
+            (when (and (load held)
+                       (match (get (load (.handled l)) (primitive/code-str "own instance " key))
+                         (Some [_] true)
+                         (None [] false)))
+              (set! own (+ (load own) 1))
+              0)
             (when (and (load held)
                        ; once in an edit, however many types it changes
                        (match (get (load (.handled l)) (primitive/code-str "instance " key))
@@ -2989,9 +3046,14 @@
                             how (holds-parameters source)]
                         (cond (or (= generic "coil.var.Var")
                                   ; one this edit lays out anew says so itself
-                                  (or (named? qualified generic)
-                                      (reshapes-itself? generic (.module l) anchor)))
+                                  (named? qualified generic))
                                 0
+                              (reshapes-itself? generic (.module l) anchor)
+                                (do
+                                  (declare-reshape-again! l entries generic)
+                                  (set! (.handled l) (primitive/code-str "own instance " key) 1)
+                                  (set! own (+ (load own) 1))
+                                  0)
                               (= generic "coil.hashmap.HashMap")
                                 (if (holds-by-value? (primitive/code-nth arguments 0) qualified)
                                     (do
@@ -3024,7 +3086,7 @@
                                                                              ~arguments))
                                     0)
                                   0))))))))))))
-    0))
+    (load own)))
 
 (defn sum-form? [(f Code)] (-> bool)
   (and (primitive/code-list? f)
@@ -3365,7 +3427,7 @@
             (recheck-through-fixed! l entries target this (mut names))
             (reshape-globals! l entries name target (mut names))))
         (set! (.relays l) first))
-      (rebuild-instances! l name (mut names))
+      (rebuild-instances! l entries name (mut names))
       (affected! l (mut names))
       0)
     (recheck-dependents! l entries (qualified (.module l) name) name (no-types))
