@@ -1,0 +1,35 @@
+;;; A checker that says, for the module `app`, which forms the compiler counts
+;;; as the user's (`code-from-user?`): each top-level form, and inside it each
+;;; call whose head is `alloc-static` (live's cells) or `+` (the user's body).
+(module tools.look)
+(import "coil.primitive" :as primitive)
+(import "coil.meta" :as meta)
+(import "coil.io" :use *)
+
+(defn head-is? [(node Code) (name (slice u8))] (-> bool)
+  (and (primitive/code-list? node)
+       (> (primitive/code-count node) 0)
+       (primitive/code-sym? (primitive/code-nth node 0))
+       (let [s (primitive/code-source (primitive/code-nth node 0))]
+         (or (= s name) (= s (primitive/code-str "primitive/" name))))))
+
+(defn walk [(node Code) (depth i64)] (-> i64)
+  (when (or (head-is? node "alloc-static") (head-is? node "+"))
+    (println "    inside: user={} line={} {}" (primitive/code-from-user? node) (primitive/code-line node) (meta/source node))
+    0)
+  (when (primitive/code-list? node)
+    (for [i 0 (primitive/code-count node)] (walk (primitive/code-nth node i) (+ depth 1)))
+    0)
+  0)
+
+(defn look [(prog Code)] (-> Code)
+  (for m (iter prog)
+    (when (and (primitive/code-list? m) (= (primitive/code-str (get m 0)) "app.other"))
+      (for [i 1 (len m)]
+        (let [f (get m i)]
+          (println "user={} {}" (primitive/code-from-user? f) (meta/source f))
+          (walk f 0)))
+      0))
+  prog)
+
+(checker look)

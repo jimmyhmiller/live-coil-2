@@ -1,0 +1,4 @@
+(module app.other)
+(import "coil.primitive" :as primitive)
+
+(defn twice [(n i64)] (-> i64) (+ n n))

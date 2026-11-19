@@ -1,0 +1,10 @@
+[package]
+name = "generated-forms"
+entry = "src/app.coil"
+source-roots = ["src", "tools"]
+
+[dependencies]
+live = { path = "../.." }
+
+[metaprograms]
+use = ["tools.look"]
