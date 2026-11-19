@@ -16,3 +16,24 @@
 (defstruct P [(z i64 :default 100) (x i64) (y i64)])
 ;;@ reports (changed P)
 ;;@ reports (cast-reaches app.Inner)
+
+;;@ scenario type.no-cast-of-live's-own: an edit that lays out a struct anew, held by value in another the program never casts, says no cast reaches either, however many edits live has written code for
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var])
+(defstruct P [(x i64) (y i64)])
+(defstruct Holder [(p P) (ps (array P 2)) (n i64)])
+(def held (Var :cell (primitive/alloc-static Holder)))
+(defn fill [] (-> i64) (set! (.p (.cell held)) (P :x 3 :y 4)) 0)
+(defn total [] (-> i64) (+ (.x (.p (.cell held))) (.y (.p (.cell held)))))
+;;@ expect (fill) = 0
+;;@ edit
+(module app)
+(defstruct Holder [(p P) (ps (array P 2)) (n i64) (m i64 :default 1)])
+;;@ reports (changed Holder)
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 100) (x i64) (y i64)])
+;;@ report ((changed P) (recompiled fill) (recompiled total))
+;;@ expect (total) = 7

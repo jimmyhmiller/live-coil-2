@@ -20,6 +20,8 @@
 (import "coil.slice" :use [subslice])
 
 (export publish-begin!
+        bytes-of
+        at-bytes
         publish-end!
         publish-abandon!
         await-redefinition
@@ -1168,6 +1170,18 @@
       0))
   (reshapes? [(self (ptr (ArrayList T)))] (-> bool)
     (reshapes? (primitive/alloc-stack T))))
+
+;;; P, a pointer to a T, as the bytes it points at. Code `live` writes reads a
+;;; value as it was through these two, never through a cast of its own: they
+;;; are generic, so their casts convert no struct of the program, and
+;;; `coil.meta/cast-structs` names only the program's own casts
+;;; (`(cast-reaches …)` in an edit's reply).
+(defn bytes-of [T] [(p (ptr T))] (-> (ptr u8))
+  (primitive/cast (ptr u8) p))
+
+;;; The bytes at P as a T.
+(defn at-bytes [T] [(p (ptr u8))] (-> (ptr T))
+  (primitive/cast (ptr T) p))
 
 ;;; The value at WAS, as a T is now.
 (defn reshaped [(T Reshape)] [(was (ptr u8))] (-> T)

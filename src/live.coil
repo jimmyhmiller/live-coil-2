@@ -2033,7 +2033,7 @@
   (if (array-type? type)
       (let [element (primitive/code-nth type 1)]
         `(* ~(primitive/code-nth type 2)
-            ~(was-size-of element `(primitive/cast (ptr ~element) ~at))))
+            ~(was-size-of element `(rt/at-bytes [~element] (rt/bytes-of ~at)))))
       `(rt/was-size ~at)))
 
 (defn reshape-step [(l (ptr Lowering))
@@ -2050,21 +2050,21 @@
             i (primitive/gensym)]
         ; both sides step by bytes: `primitive/index` of a pointer to an
         ; array indexes into that array, not past it
-        `(let [~to (primitive/cast (ptr u8) ~self)
-               ~from (primitive/cast (ptr u8) ~held)
-               ~step ~(was-size-of element `(primitive/cast (ptr ~element) ~to))]
+        `(let [~to (rt/bytes-of ~self)
+               ~from (rt/bytes-of ~held)
+               ~step ~(was-size-of element `(rt/at-bytes [~element] ~to))]
            (for [~i 0 ~count]
              ~(reshape-step l
                             names
                             element
-                            `(primitive/cast (ptr ~element)
+                            `(rt/at-bytes [~element]
                                              (primitive/index ~to
                                                               (* ~i
                                                                  (primitive/cast i64
                                                                                  (primitive/sizeof ~element)))))
                             `(primitive/index ~from (* ~i ~step))))
            0))
-      `(rt/reshape! ~self (primitive/cast (ptr u8) ~held))))
+      `(rt/reshape! ~self (rt/bytes-of ~held))))
 
 ;;; Lay the struct NAME out anew: OLD is its definition as the program has it
 ;;; and NEW as it is to be.
@@ -2770,7 +2770,7 @@
                              (primitive/alignof ~now))))
        (reshape! [(~self (ptr ~now)) (~was (ptr u8))] (-> i64)
          (if (= (rt/epoch) ~edit)
-             (let [~held (primitive/cast (ptr ~before) ~was)]
+             (let [~held (rt/at-bytes [~before] ~was)]
                ~body
                0)
              (rt/same! ~self ~was)))
@@ -3311,8 +3311,8 @@
                                                  object
                                                  self
                                                  held
-                                                 `(rt/redyn! (primitive/cast (ptr u8) ~self)
-                                                             (primitive/cast (ptr u8) ~held))))
+                                                 `(rt/redyn! (rt/bytes-of ~self)
+                                                             (rt/bytes-of ~held))))
     0))
 
 ;;; Lay out anew, each in its own module, the types NAMES from FIRST on: the
