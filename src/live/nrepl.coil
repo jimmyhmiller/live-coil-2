@@ -598,7 +598,10 @@
         a (alloc/malloc-allocator)
         ns (slice::new module module-length)
         code (slice::new source source-length)]
-    (must "live.nrepl: the edits' turn could not be taken" (lock! (field s turn)))
+    ; Not the edits' turn: what a function left for later compiles to is the
+    ; program's own, which no client's edit is ordered with, and a client's
+    ; edit that waits for the program keeps the turn while it waits, maybe for
+    ; the very thread that called the function.
     (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
     (let [status
             (if (not (ready? s))
@@ -623,8 +626,6 @@
                   status))]
       (must "live.nrepl: the session's lock could not be released"
             (unlock! (field s lock)))
-      (must "live.nrepl: the edits' turn could not be released"
-            (unlock! (field s turn)))
       (rt/land! (= status 0))
       status)))
 

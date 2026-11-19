@@ -1435,13 +1435,12 @@
     found))
 
 ;;; Compile SOURCE, a function of MODULE whose thunk was called, now. The
-;;; calling thread waits for the compiler as it would wait on a paused
-;;; function: it lets go of its region, or of the program, meanwhile.
+;;; calling thread waits for the compiler as it would in a blocking call
+;;; (`blocking-begin!`): it lets go of its region, or of the program, and an
+;;; edit that lays values out anew waits for it while it is inside a function
+;;; the edit replaces.
 (defn realize! [(module (slice u8)) (source (slice u8))] (-> i64)
-  (let [l (later)
-        g (ready-gate)
-        self (thread/current-id)
-        m (member g)]
+  (let [l (later)]
     (unless (.set l)
       (panic "live: a function was left to be compiled when it is called, and this program has no compiler: it does not serve edits"))
     ; it is being compiled now: not again later
@@ -1456,16 +1455,15 @@
                     (set! i (+ i 1))))))
     (must "live: the lock of what is compiled later could not be released"
           (unlock! (field l lock)))
-    (lock-gate! g)
-    (let [h (hold g m self)]
-      (step-out! g m h)
-      (unlock-gate! g)
+    ; The thread leaves its region as a blocking call does, and says what it
+    ; is inside: it is in the middle of a region, holding in its locals what
+    ; the program held, so an edit that lays values out anew and replaces
+    ; one of those functions waits for it to come back and end its region.
+    (let [held (blocking-begin! "a function compiled when it is called")]
       (primitive/call-ptr (.realizer l)
                           (data module)
                           (len module)
                           (data source)
                           (len source))
-      (lock-gate! g)
-      (step-in! g m self h)
-      (unlock-gate! g))
+      (blocking-end! held))
     0))
