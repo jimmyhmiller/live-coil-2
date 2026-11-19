@@ -1,0 +1,41 @@
+;;@ scenario type.own-generic-control: a generic of the program's own that keeps its type parameter behind a pointer, and says how in an impl of live.rt/Reshape, has its values built again when the parameter's struct changes, after an edit that built the holder again for a change of its own
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc)
+(import "coil.var" :use [Var])
+(import "live.rt" :as rt)
+(defstruct Pool [T] [(items (ptr T)) (count i64)])
+(impl [(T rt/Reshape)] rt/Reshape (Pool T)
+  (was-size [(self (ptr (Pool T)))] (-> i64) (primitive/cast i64 (primitive/sizeof (Pool T))))
+  (was-align [(self (ptr (Pool T)))] (-> i64) (primitive/cast i64 (primitive/alignof (Pool T))))
+  (reshape! [(self (ptr (Pool T))) (was (ptr u8))] (-> i64)
+    (let [held (primitive/load (primitive/cast (ptr (Pool u8)) was))
+          slot (primitive/alloc-stack T)
+          step (rt/was-size slot)
+          items (primitive/cast (ptr T) (alloc/malloc (* (.count held) (primitive/cast i64 (primitive/sizeof T)))))]
+      (for [i 0 (.count held)]
+        (rt/reshape! slot (primitive/index (.items held) (* i step)))
+        (set! (primitive/index items i) (primitive/load slot)))
+      (set! self (Pool :items items :count (.count held)))
+      0))
+  (reshapes? [(self (ptr (Pool T)))] (-> bool) (rt/reshapes? (primitive/alloc-stack T))))
+(defstruct P [(x i64) (y i64)])
+(defstruct Holder [(pool (Pool P)) (n i64)])
+(def held (Var :cell (primitive/alloc-static Holder)))
+(defn fill [] (-> i64)
+  (let [items (primitive/cast (ptr P) (alloc/malloc (* 2 (primitive/cast i64 (primitive/sizeof P)))))]
+    (set! (primitive/index items 0) (P :x 3 :y 4))
+    (set! (primitive/index items 1) (P :x 5 :y 6))
+    (set! (.pool (.cell held)) (Pool :items items :count 2))
+    0))
+(defn at [(i i64)] (-> (ptr P)) (primitive/index (.items (.pool (.cell held))) i))
+(defn total [] (-> i64) (+ (+ (.x (at 0)) (.y (at 0))) (+ (.x (at 1)) (.y (at 1)))))
+;;@ expect (fill) = 0
+;;@ expect (total) = 18
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 100) (x i64) (y i64)])
+;;@ reports (changed P)
+;;@ expect (total) = 18
+;;@ expect (.z (at 1)) = 100
