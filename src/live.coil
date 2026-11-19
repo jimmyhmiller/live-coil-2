@@ -505,7 +505,9 @@
              (let [f (primitive/code-nth m i)]
                (when (and (primitive/code-list? f)
                           (> (primitive/code-count f) 0)
-                          (primitive/code-eq (primitive/code-nth f 0) `declare))
+                          (or (primitive/code-eq (primitive/code-nth f 0) `declare)
+                              (primitive/code-eq (primitive/code-nth f 0) `checker)
+                              (primitive/code-eq (primitive/code-nth f 0) `transform)))
                  (set! declares true)
                  0)))
            (not (load declares))))))
@@ -3727,12 +3729,35 @@
       (for [i 0 (len all)] (primitive/code-list-push! out (get all i)))
       (primitive/code-list-done out))))
 
+;;; A module of a program built without its compiler state (`coil build`
+;;; without `--emit-state`, `coil run`, `coil check`, `coil lint`): it is
+;;; compiled as written, and gets only the function that says which module it
+;;; is, which `start-nrepl!` names. The server it starts answers every edit
+;;; `state-unavailable`.
+(defn named-only [(m Code)] (-> Code)
+  (if (not (lowers? m))
+      m
+      (let [out (primitive/code-list-new)]
+        (for [i 0 (primitive/code-count m)]
+          (primitive/code-list-push! out (primitive/code-nth m i)))
+        (primitive/code-list-push! out `(lowered))
+        (primitive/code-list-push! out
+                                   `(defn* ~(primitive/syntax->datum (primitive/code-symbol (module-namer)))
+                                      []
+                                      (-> (slice u8))
+                                      ~(primitive/code-nth `(~(primitive/code-source (primitive/code-nth m 0)))
+                                                           0)))
+        (primitive/code-list-like m (primitive/code-list-done out)))))
+
 (defn lower [(modules Code)] (-> Code)
   (let [(mut active) false]
     (for [i 0 (primitive/code-count modules)]
       (when (lowers? (primitive/code-nth modules i)) (set! active true) 0))
     (if (not (and (load active) (primitive/code-session-active?)))
-        `(do ~@modules)
+        (let [out (primitive/code-list-new)]
+          (for [i 0 (primitive/code-count modules)]
+            (primitive/code-list-push! out (named-only (primitive/code-nth modules i))))
+          `(do ~@(primitive/code-list-done out)))
         (let [state (primitive/code-session-state (empty-state))
               (mut table) (table-of (state-entries state))
               recheck (primitive/code-list-new)

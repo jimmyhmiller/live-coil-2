@@ -37,6 +37,13 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -8
   [ "$rc" = 0 ] || fail=1
 fi
+# A live program builds as any program does: without its state, and in a
+# project with a checker of its own.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/builds.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -8
+  [ "$rc" = 0 ] || fail=1
+fi
 # Real programs as live programs: Coil's examples, when that checkout is beside
 # this one, must behave as they do built plainly.
 if [ $# = 0 ]; then

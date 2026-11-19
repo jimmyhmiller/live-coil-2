@@ -12,7 +12,8 @@ callers. Built by the `live-coil` factory in `coil-factory`.
 
 A program that loads `live` is live as a whole: every module of it, the
 toolchain's library excluded (the compiler says which files are the
-library's). One `(import "live")` anywhere does it, or `coil build --use live`.
+library's), and so is a module that registers a checker or a transform, which
+is code the compiler runs (a project's `[metaprograms] use`). One `(import "live")` anywhere does it, or `coil build --use live`.
 The module that serves nREPL imports `live.nrepl` as well:
 
 ```coil
@@ -37,7 +38,9 @@ COIL_NAMESPACE_ROOTS=path/to/live-coil-2/src:. \
 ```
 
 The state file is found at `<executable>.state`, or where `LIVE_STATE` says. It
-belongs to that build: a session refuses one written by another.
+belongs to that build: a session refuses one written by another. A build
+without `--emit-state` (`coil build`, `coil run`, `coil test`) is the program
+compiled as written; its server answers every `eval` `state-unavailable`.
 
 Over nREPL (`eval`, with `ns` the module; without it, the module that started
 the server):
