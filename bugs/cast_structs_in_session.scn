@@ -1,0 +1,18 @@
+;;@ scenario type.through-a-cast: a struct the program reaches through a pointer cast is laid out anew, and the edit says the values behind the cast are not built again
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var])
+(defstruct P [(x i64) (y i64)])
+(defstruct Inner [(p P) (n i64)])
+(def block (Var :cell (primitive/alloc-static (array u8 64))))
+(defn state [] (-> (ptr Inner)) (primitive/cast (ptr Inner) (.cell block)))
+(defn fill [] (-> i64) (set! (state) (Inner :p (P :x 3 :y 4) :n 5)) 0)
+(defn total [] (-> i64) (+ (+ (.x (.p (state))) (.y (.p (state)))) (.n (state))))
+;;@ expect (fill) = 0
+;;@ expect (total) = 12
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 100) (x i64) (y i64)])
+;;@ reports (changed P)
+;;@ reports (not-rebuilt-through-cast app.Inner)
