@@ -2569,6 +2569,7 @@
                             (mut names))
           0))
       (set! (.relays l) first))
+    (report-casts! l (mut names))
     (affected! l (mut names))
     (primitive/code-list-push! (.report l) `(changed ~name))
     0))
@@ -3368,6 +3369,33 @@
           (unless (trait-form? old) (push! laid q) 0)
           0))))
   0)
+
+;;; Each type NAMES says this edit lays out anew that a pointer cast of the
+;;; program converts to or from (`coil.meta/cast-structs`) is reported
+;;; `(cast-reaches NAME)`, once in an edit: a value the program reaches only
+;;; through such a cast is not found, so it is not built again. One the program
+;;; also holds where live finds it (a global, a list, a field) is.
+(defn report-casts! [(l (ptr Lowering)) (names (ptr (ArrayList (slice u8))))] (-> i64)
+  (let [cast
+          (match (meta/cast-structs)
+            (primitive/Answer [records] records)
+            (primitive/NotInProgram [] `())
+            (primitive/NoProgram [] `()))]
+    (for [i 0 (len (load names))]
+      (let [q (get (load names) i)
+            key (primitive/code-str "cast " q)
+            (mut found) false]
+        (for [k 0 (primitive/code-count cast)]
+          (when (= (primitive/code-source (primitive/code-nth cast k)) q)
+            (set! found true)
+            0))
+        (when (and (load found)
+                   (match (get (load (.handled l)) key) (Some [_] false) (None [] true)))
+          (set! (.handled l) key 1)
+          (primitive/code-list-push! (.report l)
+                                     `(cast-reaches ~(primitive/datum->syntax (.module l) q)))
+          0)))
+    0))
 
 ;;; Lower F, an edit to the trait KNOWN is the program's record of.
 (defn change-trait! [(l (ptr Lowering)) (entries (ptr Table)) (f Code) (known Code)]

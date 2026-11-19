@@ -111,7 +111,10 @@ What an edit cannot reach, it does not build again:
 
 - a value the program reaches only through a raw pointer (`(ptr T)` fields are
   copied as pointers). `(live/migrate BODY…)`, code of the edit that runs once
-  as the edit lands, is for those;
+  as the edit lands, is for those. An edit that lays out anew a struct some
+  pointer cast of the program converts to or from says so in its reply,
+  `(cast-reaches app.Inner)` (`coil.meta/cast-structs`): such a struct may be
+  held where only the cast reaches it;
 - what a generic keeps behind a pointer of its own. An instance that holds
   the changed type in its fields is built again field by field, or variant by
   variant; a list and a map build their storage again. A generic of the

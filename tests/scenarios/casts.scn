@@ -1,4 +1,4 @@
-;;@ scenario type.through-a-cast: a struct the program reaches through a pointer cast is laid out anew, and the edit says the values behind the cast are not built again
+;;@ scenario type.through-a-cast: a struct a pointer cast of the program converts is laid out anew, and the edit says a cast reaches it
 ;;@ edit
 (module app) (import "live")
 (import "coil.primitive" :as primitive)
@@ -15,4 +15,4 @@
 (module app)
 (defstruct P [(z i64 :default 100) (x i64) (y i64)])
 ;;@ reports (changed P)
-;;@ reports (not-rebuilt-through-cast app.Inner)
+;;@ reports (cast-reaches app.Inner)
