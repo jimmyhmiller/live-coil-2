@@ -452,9 +452,11 @@
         body (text3 a retired code "\n")
         ; the entry names `live`, which a module of a live program may not
         ; have imported itself
-        source (text3 a "(module " ns (text3 a ")\n(import \"live\")\n" body ""))
+        rest (text3 a ")\n(import \"live\")\n" body "")
+        source (text3 a "(module " ns rest)
         status
           (do
+            (rt/forget-landing!)
             (set! (.editing s) c)
             (set! (.editing-id s) id)
             (set! (.editing-session s) session)
@@ -474,7 +476,12 @@
     ; this program's own `live.rt` is the one the edit was compiled against
     (rt/land! (= status 0))
     (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+    ; what earlier edits retired, once no thread can be running it
+    (when (and (= status 0) (rt/landed-clear?))
+      (jit/jit-reclaim-retired! (field s session))
+      0)
     (alloc/free a source)
+    (alloc/free a rest)
     (alloc/free a body)
     (alloc/free a retired)
     (cond (= status 0) (answer! c id session ns report)

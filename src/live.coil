@@ -1166,12 +1166,14 @@
         known (entry-of entries module name)
         same (and (entry? known) (same-text? (entry-signature known) signature))]
     (primitive/code-list-push! (.out l) (implementation-of implementation f))
-    (when (entry? known)
-      (primitive/code-list-push! (.out l)
-                                 `(retire-defn ~(entry-implementation known)))
-      0)
     (if same
         (do
+          ; the cell holds the new implementation from now on, and nothing
+          ; reaches the one it held
+          (when (entry? known)
+            (primitive/code-list-push! (.out l)
+                                       `(retire-defn ~(entry-implementation known)))
+            0)
           (install! l (entry-cell known) implementation f)
           (primitive/code-list-push! (.report l) `(redefined ~name))
           (entries-put! entries
@@ -1182,7 +1184,10 @@
           0)
         (let [cell (numbered name "--cell")]
           ; Another signature is another stub and another cell. Code compiled
-          ; against the old ones keeps them, and what they hold.
+          ; against the old ones keeps them, and what they hold: the old
+          ; implementation stays, as a function value of the old type calls it
+          ; through the old cell (`fnptr-of` is the stub). Only its name goes
+          ; out of use; its code is not given back.
           (when (entry? known)
             (primitive/code-list-push! (.out l) `(retire-defn ~name))
             (recheck-dependents! l entries (qualified module name) name (no-types))
@@ -1233,9 +1238,9 @@
           0)
           :else
         (do
+          ; the name goes; the implementation the cell holds stays, as a
+          ; function value made before calls it through the cell
           (primitive/code-list-push! (.out l) `(retire-defn ~name))
-          (primitive/code-list-push! (.out l)
-                                     `(retire-defn ~(entry-implementation known)))
           (recheck-dependents! l
                                entries
                                (qualified (.module l) name)

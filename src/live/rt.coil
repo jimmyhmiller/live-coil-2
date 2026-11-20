@@ -52,6 +52,8 @@
         cell-address
         relay-from!
         stood-aside?
+        forget-landing!
+        landed-clear?
         edit-begin!
         affects!
         replaces-named!
@@ -155,6 +157,9 @@
    (inside i64)
    ; how many left their region for a blocking call and have not come back
    (blocked i64)
+   ; how many wait on a paused function (`await-redefinition`): each is
+   ; inside the functions that called it, and returns into their code
+   (parked i64)
    ; how many edits and expressions wait for the program: a thread that
    ; reaches a region waits behind them
    (wanting i64)
@@ -829,8 +834,33 @@
         (set! (.stood a) true)
         (set! (.reshapes a) reshapes)
         0)
+      (when had
+        (primitive/store! (landing-cell)
+                          (and (= (.blocked g) 0)
+                               (= (.parked g) 0)
+                               (= (len (.strays g)) 0)))
+        0)
       (unlock-gate! g)
       had)))
+
+;;; Whether, when the edit that landed last took the program, no thread could
+;;; be running code an edit retires: none was in a blocking call or waiting on
+;;; a paused function (each is inside the functions that led there, and goes on
+;;; in their code), and no live function had run outside a region (where an
+;;; edit lands under it). Then what earlier edits retired is no thread's, and
+;;; can be given back (`jit-reclaim-retired!`). A function value is a stub,
+;;; which calls what its cell holds; an edit retires only an implementation no
+;;; cell holds any longer (one a retype or a deletion leaves in its cell stays).
+(defn landing-cell [] (-> (ptr bool))
+  (primitive/alloc-static bool))
+
+(defn landed-clear? [] (-> bool)
+  (primitive/load (landing-cell)))
+
+;;; Before an edit is submitted: what the last one found is not this one's.
+(defn forget-landing! [] (-> i64)
+  (primitive/store! (landing-cell) false)
+  0)
 
 ;;; Whether the edit just submitted stood aside (`publish-begin!`).
 (defn stood-aside? [] (-> bool)
@@ -1084,12 +1114,16 @@
                 (do
                   (unless out
                     (step-out! g m h)
+                    (set! (.parked g) (+ (.parked g) 1))
                     (set! out true)
                     0)
                   (must "live: waiting for a redefinition failed"
                         (wait! (field g changed) (field g lock)))
                   0)))
-      (when out (step-in! g m self h) 0))
+      (when out
+        (set! (.parked g) (- (.parked g) 1))
+        (step-in! g m self h)
+        0))
     (unlock-gate! g)))
 
 ; ---- values across a type edit ----------------------------------------------------
