@@ -1,0 +1,56 @@
+;;@ scenario reclaim.fn-values: a function value saved before edits calls what its type says after code the edits retired is given back (coexist 18.3, 20)
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(defn score [(x i64)] (-> i64) (+ x 1))
+(defn* saved [] (-> (ptr (fnptr (cc/C) [i64] i64))) (primitive/alloc-static (fnptr (cc/C) [i64] i64)))
+(defn* save [] (-> i64) (primitive/store! (saved) (primitive/fnptr-of score)) 0)
+(defn* call-saved [(x i64)] (-> i64) (primitive/call-ptr (primitive/load (saved)) x))
+;;@ expect (save) = 0
+;;@ expect (call-saved 1) = 2
+;;@ edit
+(module app)
+(defn score [(x i64)] (-> i64) (+ x 10))
+;;@ expect (call-saved 1) = 11
+;;@ edit
+(module app)
+(defn score [(x i64) (y i64)] (-> i64) (+ x y))
+;;@ expect (call-saved 1) = 11
+;;@ edit
+(module app)
+(defn score [(x i64) (y i64)] (-> i64) (* x y))
+;;@ edit
+(module app)
+(defn other [] (-> i64) 5)
+;;@ edit
+(module app)
+(defn other [] (-> i64) 6)
+;;@ expect (call-saved 1) = 11
+;;@ expect (score 2 3) = 6
+;;@ expect (other) = 6
+
+;;@ scenario reclaim.fn-deleted: a function value saved before its function is deleted calls what it called, after the code the edits retired is given back
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(defn bonus [(x i64)] (-> i64) (+ x 100))
+(defn* kept [] (-> (ptr (fnptr (cc/C) [i64] i64))) (primitive/alloc-static (fnptr (cc/C) [i64] i64)))
+(defn* keep [] (-> i64) (primitive/store! (kept) (primitive/fnptr-of bonus)) 0)
+(defn* call-kept [(x i64)] (-> i64) (primitive/call-ptr (primitive/load (kept)) x))
+;;@ expect (keep) = 0
+;;@ edit
+(module app)
+(defn bonus [(x i64)] (-> i64) (+ x 200))
+;;@ expect (call-kept 1) = 201
+;;@ edit
+(module app)
+(live/delete bonus)
+;;@ edit
+(module app)
+(defn filler [] (-> i64) 1)
+;;@ edit
+(module app)
+(defn filler [] (-> i64) 2)
+;;@ expect (call-kept 1) = 201
