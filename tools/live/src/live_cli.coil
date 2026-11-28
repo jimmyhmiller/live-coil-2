@@ -1,0 +1,710 @@
+;;; `live`: work on a running live program from the command line, and from an
+;;; agent's hooks.
+;;;
+;;;     live sync [FILE]       send the program what its files say it does not
+;;;                            have (FILE alone, or every file), and say what
+;;;                            was done. Exit 0 when everything landed, 1 when
+;;;                            something waits or was refused, 2 when no
+;;;                            program answers.
+;;;     live eval [--print-length N] EXPR [NS]
+;;;                            evaluate EXPR in the running program (in module
+;;;                            NS, or the one that serves) and print its value,
+;;;                            at most N elements of each list in it (-1 all;
+;;;                            by default what the program says). EXPR
+;;;                            may begin with imports for its own use.
+;;;     live hook              a Claude Code PostToolUse hook for Edit and
+;;;                            Write: when the edited file is a `.coil` file of
+;;;                            a running live program, sync it and tell the
+;;;                            agent what the program took, or what it did
+;;;                            not and why. Prints nothing otherwise.
+;;;     live session-start     a SessionStart hook: when a live program serves
+;;;                            the project, tell the agent so, and how to work
+;;;                            on it. Prints nothing otherwise.
+;;;     live hold              hold the program's files: a save is checked
+;;;                            against the program and lands only with the
+;;;                            rest, when they are let go.
+;;;     live land              let the files go: everything they say lands as
+;;;                            one edit.
+;;;     live stop-hook         a Stop hook: when a live program serves the
+;;;                            project and does not have what its files say,
+;;;                            keep the agent working, saying what is missing.
+;;;                            Files the turn held land first.
+;;;
+;;; The program is found by the `.nrepl-port` it writes, in the directory it
+;;; runs in: the nearest one at or above the current directory (`sync`,
+;;; `eval`) or the edited file (`hook`).
+(module live-cli)
+(import "coil.alloc" :as alloc :use [Allocator malloc-allocator])
+(import "coil.primitive" :as primitive)
+(import "coil.slice" :use *)
+(import "coil.str" :use *)
+(import "coil.io" :use *)
+(import "coil.arraylist" :use *)
+(import "coil.args" :as args)
+(import "coil.os" :as os)
+(import "coil.json" :as json)
+(import "coil.reader" :as reader)
+(import "live-cli.client" :as client)
+
+; ---- the records of a sync --------------------------------------------------------
+
+;;; What a sync's records say, sorted for whoever reads them: what landed,
+;;; what the program keeps until it starts again, and what it did not take.
+(defstruct Verdict
+  [(landed StrBuf)
+   (kept StrBuf)
+   (problems StrBuf)
+   (count i64)
+   ; what the program runs that no file says (sent with `eval`), and how many
+   (drift StrBuf)
+   (drifts i64)
+   ; what is said but asks nothing of the agent: a file that is not the program's
+   (notes StrBuf)
+   ; how many functions compile again on their next call: their names say
+   ; nothing an agent acts on, and a struct edit can defer hundreds
+   (deferred i64)
+   ; whether what LANDED is what a sync before this one (the program's own
+   ; watcher) took of the file this one asks about
+   (earlier bool)
+   ; whether the program's files are held (`live hold`), and what of them
+   ; checks and waits to land, file by file, and how many; and of those, what
+   ; is of the file the request named, and how many
+   (holding bool)
+   (held StrBuf)
+   (helds i64)
+   (held-path (slice u8))
+   (held-asked StrBuf)
+   (helds-asked i64)
+   ; the file the request named, while the files are held (`asked`)
+   (asked (slice u8))
+   ; how many forms did not land for a diagnostic of their own, and the forms
+   ; that did not land with the rest of a submission that did not compile
+   (pendings i64)
+   (rest StrBuf)
+   ; how many things the program keeps as they were until it restarts: a
+   ; changed definition live does not give it again, one the files no longer
+   ; have. The program lacks what its files say until then.
+   (restarts i64)])
+
+(defn text-of [(text (slice u8)) (x (ptr reader/Sexp))] (-> (slice u8))
+  (subslice text (.lo x) (.hi x)))
+
+;;; Argument I of the record R: a string's contents, or how anything else is
+;;; written.
+(defn arg [(text (slice u8)) (r (ptr reader/Sexp)) (i i64)] (-> (slice u8))
+  (if (>= i (reader/sexp-count r))
+      ""
+      (let [x (reader/sexp-nth r i)]
+        (if (reader/sexp-str? x) (reader/sexp-str x) (text-of text x)))))
+
+(defn problem! [(v (ptr Verdict)) (line (slice u8))] (-> i64)
+  (push-str! (field v problems) "- ")
+  (push-str! (field v problems) line)
+  (push-str! (field v problems) "\n")
+  (set! (.count v) (+ (.count v) 1))
+  0)
+
+(defn problem-detail! [(v (ptr Verdict)) (detail (slice u8))] (-> i64)
+  (push-str! (field v problems) detail)
+  (push-str! (field v problems) "\n")
+  0)
+
+(defn verdict-free! [(v (ptr Verdict))] (-> i64)
+  (free! (field v landed))
+  (free! (field v kept))
+  (free! (field v problems))
+  (free! (field v drift))
+  (free! (field v notes))
+  (free! (field v held))
+  (free! (field v held-asked))
+  (free! (field v rest))
+  0)
+
+;;; Read the reply VALUE of a sync, a list of records, into a verdict.
+(defn verdict-of [(a (dyn Allocator)) (value (slice u8))] (-> Verdict)
+  (let [(mut v) (Verdict :landed (StrBuf::new a) :kept (StrBuf::new a)
+                         :problems (StrBuf::new a) :count 0
+                         :drift (StrBuf::new a) :drifts 0
+                         :notes (StrBuf::new a) :deferred 0
+                         :earlier false
+                         :holding false :held (StrBuf::new a) :helds 0
+                         :held-path "" :held-asked (StrBuf::new a) :helds-asked 0 :asked ""
+                         :pendings 0 :rest (StrBuf::new a)
+                         :restarts 0)]
+    (match (reader/read-all a value 0)
+      (Err [_] (let [(mut b) (StrBuf::new a)]
+                 (push-str! (mut b) "the program's answer does not read: ")
+                 (push-str! (mut b) value)
+                 (problem! (mut v) (str (load b)))))
+      (Ok [forms]
+        (when (> (len (load forms)) 0)
+          (let [top (elem forms 0)]
+            ; held, wherever it says so: a land that did not land says it last;
+            ; and the forms that went with a rejection, said with it
+            (for [i 0 (reader/sexp-count top)]
+              (let [r (reader/sexp-nth top i)
+                    head (if (and (reader/sexp-list? r) (> (reader/sexp-count r) 0)
+                                  (reader/sexp-sym? (reader/sexp-nth r 0)))
+                             (reader/sexp-sym (reader/sexp-nth r 0))
+                             "")]
+                (cond (= head "holding") (do (set! (.holding v) true) 0)
+                      (= head "asked") (do (set! (.asked v) (shown-path a (arg value r 1))) 0)
+                      (= head "with-rest")
+                        (do
+                          (when (> (len (str (.rest v))) 0) (push-str! (mut (.rest v)) ", ") 0)
+                          (push-str! (mut (.rest v)) "`")
+                          (push-str! (mut (.rest v)) (arg value r 3))
+                          (push-str! (mut (.rest v)) "` (")
+                          (push-str! (mut (.rest v)) (shown-path a (arg value r 1)))
+                          (push-str! (mut (.rest v)) ":")
+                          (push-str! (mut (.rest v)) (arg value r 2))
+                          (push-str! (mut (.rest v)) ")")
+                          0)
+                      :else 0)))
+            (for [i 0 (reader/sexp-count top)]
+              (let [r (reader/sexp-nth top i)
+                    head (if (and (reader/sexp-list? r) (> (reader/sexp-count r) 0)
+                                  (reader/sexp-sym? (reader/sexp-nth r 0)))
+                             (reader/sexp-sym (reader/sexp-nth r 0))
+                             "")]
+                (cond (= head "pending")
+                        (let [(mut b) (StrBuf::new a)]
+                          (set! (.pendings v) (+ (.pendings v) 1))
+                          (push-str! (mut b) "`") (push-str! (mut b) (arg value r 3))
+                          (push-str! (mut b) "` (") (push-str! (mut b) (shown-path a (arg value r 1)))
+                          (push-str! (mut b) ":") (push-str! (mut b) (arg value r 2))
+                          (push-str! (mut b) (if (.holding v)
+                                                 ") does not compile with the rest of the held change, so it would not land; fix it:"
+                                                 ") does not compile, so the program still runs the old one; fix it and it lands:"))
+                          (problem! (mut v) (str (load b)))
+                          (problem-detail! (mut v) (arg value r 4))
+                          (free! (mut b)))
+                      (= head "paused")
+                        (let [(mut b) (StrBuf::new a)]
+                          (push-str! (mut b) "`") (push-str! (mut b) (arg value r 1))
+                          (push-str! (mut b) "` no longer typechecks against this edit and is PAUSED: a thread that calls it waits until it is fixed. Fix it next:")
+                          (problem! (mut v) (str (load b)))
+                          (problem-detail! (mut v) (arg value r 2))
+                          (free! (mut b)))
+                      (= head "pending-migration")
+                        (let [(mut b) (StrBuf::new a)]
+                          (push-str! (mut b) "the migration ") (push-str! (mut b) (shown-path a (arg value r 1)))
+                          (push-str! (mut b) " did not land, and waits with the edit it is for; fix it:")
+                          (problem! (mut v) (str (load b)))
+                          (problem-detail! (mut v) (arg value r 2))
+                          (free! (mut b)))
+                      (= head "rejected")
+                        (let [(mut b) (StrBuf::new a)
+                              after (> (.pendings v) 0)]
+                          (push-str! (mut b) (cond (and after (.holding v))
+                                                     "with those left out, the rest of the held change does not compile either, so none of it would land yet ("
+                                                   after
+                                                     "with those left out, the rest of the edit does not compile either, so none of it landed ("
+                                                   (.holding v)
+                                                     "the held change would not land yet, so none of it lands ("
+                                                   :else "nothing of this edit landed ("))
+                          (push-str! (mut b) (arg value r 1))
+                          (push-str! (mut b) "):")
+                          (problem! (mut v) (str (load b)))
+                          (problem-detail! (mut v) (arg value r 2))
+                          (when (> (len (str (.rest v))) 0)
+                            (let [(mut w) (StrBuf::new a)]
+                              (push-str! (mut w) (if (.holding v) "  waiting with it: " "  not landed with it: "))
+                              (push-str! (mut w) (str (.rest v)))
+                              (problem-detail! (mut v) (str (load w)))
+                              (free! (mut w))))
+                          (free! (mut b)))
+                      (= head "with-rest") 0
+                      (= head "asked") 0
+                      (= head "unreadable")
+                        (let [(mut b) (StrBuf::new a)]
+                          (push-str! (mut b) (shown-path a (arg value r 1))) (push-str! (mut b) ":")
+                          (push-str! (mut b) (arg value r 2)) (push-str! (mut b) ":")
+                          (push-str! (mut b) (arg value r 3))
+                          (push-str! (mut b) " does not read (") (push-str! (mut b) (arg value r 4))
+                          (push-str! (mut b) "), so nothing of the file was sent")
+                          (problem! (mut v) (str (load b)))
+                          (free! (mut b)))
+                      (= head "module-changed")
+                        (let [(mut b) (StrBuf::new a)]
+                          (push-str! (mut b) (shown-path a (arg value r 1)))
+                          (push-str! (mut b) " now says it is the module ") (push-str! (mut b) (arg value r 3))
+                          (push-str! (mut b) ", not ") (push-str! (mut b) (arg value r 2))
+                          (push-str! (mut b) ": the running program cannot take that; restart it for the rename")
+                          (problem! (mut v) (str (load b)))
+                          (free! (mut b)))
+                      (or (= head "no-module") (= head "gone"))
+                        (let [(mut b) (StrBuf::new a)]
+                          (push-str! (mut b) (shown-path a (arg value r 1)))
+                          (push-str! (mut b) (if (= head "no-module")
+                                                 ": the file has no (module …) form, so nothing of it was sent"
+                                                 ": the file is gone; the program keeps what it had of it until it restarts"))
+                          (problem! (mut v) (str (load b)))
+                          (free! (mut b)))
+                      (= head "not-in-program")
+                        (do
+                          (push-str! (mut (.notes v)) "live: ")
+                          (push-str! (mut (.notes v)) (shown-path a (arg value r 1)))
+                          (push-str! (mut (.notes v)) " is not a file of the running program (a test, a tool, or a module nothing it runs imports yet), so nothing of it was sent. A new module joins the program when a file of the program imports it.\n")
+                          0)
+                      (= head "deferred")
+                        (do (set! (.deferred v) (+ (.deferred v) 1)) 0)
+                      (= head "holding")
+                        (do (set! (.holding v) true) 0)
+                      (= head "held")
+                        (let [path (shown-path a (arg value r 1))
+                              (mut item) (StrBuf::new a)]
+                          (push-str! (mut item) "`")
+                          (push-str! (mut item) (arg value r 3))
+                          (push-str! (mut item) "`")
+                          (if (= (arg value r 2) "0")
+                              (push-str! (mut item) " taken out")
+                              (do (push-str! (mut item) " :") (push-str! (mut item) (arg value r 2)) 0))
+                          ; the forms of one file come together
+                          (if (and (> (.helds v) 0) (= path (.held-path v)))
+                              (push-str! (mut (.held v)) ", ")
+                              (do
+                                (push-str! (mut (.held v)) "\n- ")
+                                (push-str! (mut (.held v)) path)
+                                (push-str! (mut (.held v)) ": ")
+                                (set! (.held-path v) path)
+                                0))
+                          (push-str! (mut (.held v)) (str (load item)))
+                          (set! (.helds v) (+ (.helds v) 1))
+                          (when (= path (.asked v))
+                            (when (> (.helds-asked v) 0) (push-str! (mut (.held-asked v)) ", ") 0)
+                            (push-str! (mut (.held-asked v)) (str (load item)))
+                            (set! (.helds-asked v) (+ (.helds-asked v) 1))
+                            0)
+                          (free! (mut item)))
+                      (= head "taken-earlier")
+                        (let [(mut list) (StrBuf::new a)]
+                          (push-str! (mut list) "(")
+                          (push-str! (mut list) (arg value r 1))
+                          (push-str! (mut list) ")")
+                          (let [(mut w) (verdict-of a (str (load list)))]
+                            (when (> (len (str (.landed w))) 0)
+                              (when (> (len (str (.landed v))) 0) (push-str! (mut (.landed v)) " ") 0)
+                              (push-str! (mut (.landed v)) (str (.landed w)))
+                              0)
+                            (set! (.deferred v) (+ (.deferred v) (.deferred w)))
+                            (set! (.earlier v) true)
+                            (verdict-free! (mut w)))
+                          (free! (mut list)))
+                      (= head "drift")
+                        (do
+                          (push-str! (mut (.drift v)) "- ")
+                          (push-str! (mut (.drift v)) (arg value r 1))
+                          (push-str! (mut (.drift v)) ": ")
+                          (push-str! (mut (.drift v)) (arg value r 2))
+                          (push-str! (mut (.drift v)) "\n")
+                          (set! (.drifts v) (+ (.drifts v) 1))
+                          0)
+                      (= head "restart")
+                        (do
+                          (push-str! (mut (.kept v)) "- `")
+                          (push-str! (mut (.kept v)) (arg value r 3))
+                          (push-str! (mut (.kept v)) "` (")
+                          (push-str! (mut (.kept v)) (shown-path a (arg value r 1)))
+                          (push-str! (mut (.kept v)) ":")
+                          (push-str! (mut (.kept v)) (arg value r 2))
+                          (push-str! (mut (.kept v)) "): live does not give a running program another defn*, macro, or function with its own calling convention (what was compiled against it would go on calling the one it has), so the program runs the one it started with until it RESTARTS. Nothing else of the file waits for it. (A thread's loop that should change while it runs belongs in a plain defn it calls.)\n")
+                          (set! (.restarts v) (+ (.restarts v) 1))
+                          0)
+                      (= head "kept")
+                        (do
+                          (push-str! (mut (.kept v)) "- no longer in the file, and no edit takes it away: ")
+                          (push-str! (mut (.kept v)) (arg value r 2))
+                          (push-str! (mut (.kept v)) "\n")
+                          (set! (.restarts v) (+ (.restarts v) 1))
+                          0)
+                      :else
+                        (do
+                          (when (> (len (str (.landed v))) 0) (push-str! (mut (.landed v)) " ") 0)
+                          (push-str! (mut (.landed v)) (text-of value r))
+                          0))))))))
+    (load v)))
+
+;;; PATH, a file the program names whole, as it is from the current directory
+;;; when it is under it.
+(defn shown-path [(a (dyn Allocator)) (path (slice u8))] (-> (slice u8))
+  (let [dir (here a)]
+    (if (and (> (len path) (+ (len dir) 1))
+             (starts-with path dir)
+             (= (cast i64 (get path (len dir))) 47))
+        (subslice path (+ (len dir) 1) (len path))
+        path)))
+
+;;; What V says, for a person or an agent. SAVED: it answers a save of one
+;;; file (the hook), and of what is held it names what is of that file.
+(defn describe [(a (dyn Allocator)) (v (ptr Verdict)) (saved bool)] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)
+        _ (when (.holding v)
+            (push-str! (mut out) "live: the program's files are HELD (`live hold`): each save is checked against the running program, and none of it lands until `live land` (the end of the turn lands it too).\n")
+            (cond (= (.helds v) 0) 0
+                  saved
+                    (let [others (- (.helds v) (.helds-asked v))]
+                      (if (> (.helds-asked v) 0)
+                          (do
+                            (push-str! (mut out) "live: checked; of this file, waiting to land: ")
+                            (push-str! (mut out) (str (load (field v held-asked))))
+                            (when (> others 0)
+                              (push-str! (mut out) "; and ")
+                              (push-i64! (mut out) others)
+                              (push-str! (mut out) (if (= others 1) " form" " forms"))
+                              (push-str! (mut out) " of other files (`live sync` lists them all)")
+                              0)
+                            0)
+                          (do
+                            (push-str! (mut out) "live: checked; ")
+                            (push-i64! (mut out) others)
+                            (push-str! (mut out) (if (= others 1) " form" " forms"))
+                            (push-str! (mut out) " of other files wait to land (`live sync` lists them)")
+                            0))
+                      (push-str! (mut out) "\n")
+                      0)
+                  :else
+                    (do
+                      (push-str! (mut out) "live: checked, and waiting to land as one edit:")
+                      (push-str! (mut out) (str (load (field v held))))
+                      (push-str! (mut out) "\n")
+                      0))
+            0)
+        landed (str (load (field v landed)))
+        kept (str (load (field v kept)))
+        problems (str (load (field v problems)))]
+    (when (> (len landed) 0)
+      (push-str! (mut out) (if (.earlier v)
+                               "live: the running program had already taken this save (its own file watcher, or another sync, got to it first): "
+                               "live: the running program took: "))
+      (push-str! (mut out) landed)
+      (push-str! (mut out) "\n")
+      0)
+    (when (> (.deferred v) 0)
+      (push-str! (mut out) "live: ")
+      (push-i64! (mut out) (.deferred v))
+      (push-str! (mut out) (if (= (.deferred v) 1)
+                               " function that uses what changed compiles again on its next call\n"
+                               " functions that use what changed compile again on their next call\n"))
+      0)
+    (when (> (len (str (load (field v notes)))) 0)
+      (push-str! (mut out) (str (load (field v notes))))
+      0)
+    (when (> (len kept) 0)
+      (push-str! (mut out) "live: the running program keeps these as they were until it RESTARTS, so it lacks what the files say until then. Restarting is the user's call: if you were asked not to restart it, say that a restart is needed for these:\n")
+      (push-str! (mut out) kept)
+      0)
+    (when (> (len (str (load (field v drift)))) 0)
+      (push-str! (mut out) "live: the running program has these, sent with eval, and no file says them: a restart, which builds from the files, would lose them. Put them in their files, or leave them out on purpose:\n")
+      (push-str! (mut out) (str (load (field v drift))))
+      0)
+    (when (> (len problems) 0)
+      (push-str! (mut out) "live: the running program did NOT take all of what the files say:\n")
+      (push-str! (mut out) problems)
+      0)
+    (when (= (len (str (load out))) 0)
+      (push-str! (mut out) "live: the running program already has the files as they are\n")
+      0)
+    (finish! (mut out))))
+
+; ---- commands ---------------------------------------------------------------------
+
+(defn here [(a (dyn Allocator))] (-> (slice u8))
+  (match (os/current-dir a)
+    (Ok [d] (.bytes d))
+    (Err [_] (panic "live: the current directory cannot be read"))))
+
+(defn port-or-exit [(a (dyn Allocator)) (dir (slice u8))] (-> i64)
+  (let [port (client/port-near a dir)]
+    (when (< port 0)
+      (eprintln "live: no .nrepl-port at or above {}: no live program serves here" dir)
+      (os/exit 2))
+    port))
+
+(defn sync-command [(a (dyn Allocator))] (-> i64)
+  (let [port (port-or-exit a (here a))
+        given (if (> (args/count) 2) (args/nth 2) "")
+        ; whole, as the program, which runs elsewhere, cannot read it from here
+        file (if (or (= (len given) 0) (= (cast i64 (get given 0)) 47))
+                 given
+                 (let [(mut b) (StrBuf::new a)]
+                   (push-str! (mut b) (here a))
+                   (push-str! (mut b) "/")
+                   (push-str! (mut b) given)
+                   (finish! (mut b))))
+        (mut kv) (ArrayList::new [(slice u8)] a)]
+    (when (> (len file) 0) (push! (mut kv) "file") (push! (mut kv) file) 0)
+    (push! (mut kv) "id") (push! (mut kv) "1")
+    (push! (mut kv) "op") (push! (mut kv) "sync")
+    (match (client/ask a port (slice kv) "1")
+      (client/Unreachable [why] (do (eprintln "live: {}" why) 2))
+      (client/Answered [reply]
+        (if (> (len (.ex reply)) 0)
+            (do (eprintln "live: {}: {}" (.ex reply) (.err reply)) 1)
+            (let [(mut v) (verdict-of a (.value reply))]
+              (print "{}" (describe a (mut v) false))
+              (if (> (+ (+ (+ (.count v) (.drifts v)) (.helds v)) (.restarts v)) 0) 1 0)))))))
+
+;;; `live hold` and `live land`: OP, asked of the program that serves here.
+;;; A hold says so; a land says what landed, as `live sync` does, and exits
+;;; as it does.
+(defn held-command [(a (dyn Allocator)) (op (slice u8))] (-> i64)
+  (match (ask-near a (here a) op)
+    (None [] (do (eprintln "live: no live program serves here") 2))
+    (Some [v0]
+      (let [(mut v) v0]
+        (print "{}" (describe a (mut v) false))
+        (if (> (+ (+ (+ (.count v) (.drifts v)) (.helds v)) (.restarts v)) 0) 1 0)))))
+
+(defn eval-usage [] (-> i64)
+  (eprintln "usage: live eval [--print-length N] EXPR [NS]   (N: how many elements of a list to print, 0 or more, or -1 for all)")
+  (os/exit 2)
+  2)
+
+;;; Whether TEXT is a number `--print-length` takes: 0 or more, or -1.
+(defn print-length? [(text (slice u8))] (-> bool)
+  (or (= text "-1")
+      (match (parse-int text) (Some [n] (>= n 0)) (None [] false))))
+
+(defn eval-command [(a (dyn Allocator))] (-> i64)
+  (let [(mut positional) (ArrayList::new [(slice u8)] a)
+        (mut print-length) ""
+        (mut i) 2]
+    (loop
+      (when (>= (load i) (args/count)) (break))
+      (let [arg (args/nth (load i))]
+        (if (= arg "--print-length")
+            (do
+              (when (or (>= (+ (load i) 1) (args/count)) (not (print-length? (args/nth (+ (load i) 1)))))
+                (eval-usage))
+              (set! print-length (args/nth (+ (load i) 1)))
+              (set! i (+ (load i) 2)))
+            (do (push! (mut positional) arg)
+                (set! i (+ (load i) 1))))))
+    (when (or (< (len positional) 1) (> (len positional) 2)) (eval-usage))
+    (eval-asking a (get positional 0) (if (> (len positional) 1) (get positional 1) "") (load print-length))))
+
+;;; Evaluate CODE in the module NS ("": the one that serves), printing at most
+;;; PRINT-LENGTH of a list's elements ("": as the program says).
+(defn eval-asking [(a (dyn Allocator)) (code (slice u8)) (ns (slice u8)) (print-length (slice u8))] (-> i64)
+  (let [port (port-or-exit a (here a))
+        (mut kv) (ArrayList::new [(slice u8)] a)
+        (mut ints) (ArrayList::new [(slice u8)] a)]
+    (push! (mut kv) "code") (push! (mut kv) code)
+    (push! (mut kv) "id") (push! (mut kv) "1")
+    (when (> (len ns) 0) (push! (mut kv) "ns") (push! (mut kv) ns) 0)
+    (push! (mut kv) "op") (push! (mut kv) "eval")
+    (when (> (len print-length) 0) (push! (mut ints) "print-length") (push! (mut ints) print-length) 0)
+    (match (client/ask-with-integers a port (slice kv) (slice ints) "1")
+      (client/Unreachable [why] (do (eprintln "live: {}" why) 2))
+      (client/Answered [reply]
+        (do
+          (when (> (len (.notes reply)) 0) (eprint "{}" (.notes reply)) 0)
+          (if (> (len (.ex reply)) 0)
+              (do (eprintln "{}: {}" (.ex reply) (.err reply)) 1)
+              (do (println "{}" (.value reply)) 0)))))))
+
+;;; TEXT as a JSON string.
+(defn push-json! [(out (ptr StrBuf)) (text (slice u8))] (-> i64)
+  (push-str! out "\"")
+  (for [i 0 (len text)]
+    (let [c (cast i64 (get text i))]
+      (cond (= c 34) (push-str! out "\\\"")
+            (= c 92) (push-str! out "\\\\")
+            (= c 10) (push-str! out "\\n")
+            (= c 13) (push-str! out "\\r")
+            (= c 9) (push-str! out "\\t")
+            (< c 32) (do (push-str! out "\\u00")
+                         (push-str! out (subslice "0123456789abcdef" (/ c 16) (+ (/ c 16) 1)))
+                         (push-str! out (subslice "0123456789abcdef" (% c 16) (+ (% c 16) 1))))
+            :else (push-str! out (subslice text i (+ i 1))))))
+  (push-str! out "\"")
+  0)
+
+;;; Whether PATH is a migration waiting beside a program (`.live/migrations/`).
+(defn migration? [(path (slice u8))] (-> bool)
+  (match (find path "/.live/migrations/") (Some [_] true) (None [] false)))
+
+;;; The string at KEY of the object at index O of D, or "".
+(defn json-string [(a (dyn Allocator)) (d json/Doc) (o i64) (key (slice u8))] (-> (slice u8))
+  (if (or (< o 0) (not (json/is-object? (json/token d o))))
+      ""
+      (let [at (json/object-get d o key)]
+        (if (and (>= at 0) (json/is-string? (json/token d at)))
+            (match (json/string-decode a d (json/token d at)) (Ok [s] s) (Err [_] ""))
+            ""))))
+
+(defn hook-command [(a (dyn Allocator))] (-> i64)
+  (let [input (match (read-to-end a (stdin))
+                (Ok [b] (.bytes b))
+                (Err [_] (panic "live: the hook's input cannot be read")))]
+    (match (json/parse a input)
+      (Err [_] (do (eprintln "live: the hook's input is not JSON") 0))
+      (Ok [d]
+        (let [tool-input (if (json/is-object? (json/root d)) (json/object-get d 0 "tool_input") -1)
+              file (json-string a d tool-input "file_path")]
+          (if (not (and (> (len file) 5) (= (subslice file (- (len file) 5) (len file)) ".coil")))
+              0
+              (let [(mut slash) 0]
+                (for [i 0 (len file)] (when (= (cast i64 (get file i)) 47) (set! slash i) 0))
+                (let [port (client/port-near a (subslice file 0 (load slash)))]
+                  (if (< port 0)
+                      0
+                      (let [(mut kv) (ArrayList::new [(slice u8)] a)]
+                        ; a migration is sent with the edit it is for: the
+                        ; whole program is synced, which sends it
+                        (when (not (migration? file))
+                          (push! (mut kv) "file") (push! (mut kv) file)
+                          0)
+                        (push! (mut kv) "id") (push! (mut kv) "1")
+                        (push! (mut kv) "op") (push! (mut kv) "sync")
+                        (let [(mut out) (StrBuf::new a)]
+                          (match (client/ask a port (slice kv) "1")
+                            (client/Unreachable [why]
+                              (do
+                                (push-str! (mut out) "{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":")
+                                (let [(mut b) (StrBuf::new a)]
+                                  (push-str! (mut b) "live: this project has a .nrepl-port, but ")
+                                  (push-str! (mut b) why)
+                                  (push-str! (mut b) ". The edit is only on disk.")
+                                  (push-json! (mut out) (str (load b))))
+                                (push-str! (mut out) "}}")
+                                0))
+                            (client/Answered [reply]
+                              (let [(mut v) (if (> (len (.ex reply)) 0)
+                                                (let [(mut w) (verdict-of a "()")]
+                                                  (problem! (mut w) (.ex reply))
+                                                  (problem-detail! (mut w) (.err reply))
+                                                  (load w))
+                                                (verdict-of a (.value reply)))
+                                    text (describe a (mut v) true)]
+                                ; while the files are held, what would not land
+                                ; yet is the check's answer, not a stop
+                                (if (and (> (.count v) 0) (not (.holding v)))
+                                    (do
+                                      (push-str! (mut out) "{\"decision\":\"block\",\"reason\":")
+                                      (push-json! (mut out) text)
+                                      (push-str! (mut out) "}")
+                                      0)
+                                    (do
+                                      (push-str! (mut out) "{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":")
+                                      (push-json! (mut out) text)
+                                      (push-str! (mut out) "}}")
+                                      0)))))
+                          (println "{}" (str (load out)))
+                          0)))))))))))
+
+;;; How to work on a live program, for an agent that is starting to.
+(defn guidance [] (-> (slice u8))
+  "This project is a RUNNING live Coil program (live-coil-2), and it keeps its state while you change it.\n- Edit the source files as usual. Each Edit or Write of a .coil file is sent to the running program, and the result comes back with the edit: what it took, or Coil's diagnostic for what it did not.\n- Do not restart it or `coil run` a second copy to see a change: the change is already running. Look with `live eval '(expression)' MODULE`.\n- To check a change that needs the program in some state (a level loaded, a screen open), put it there yourself with `live eval`, calling the program's own functions; don't wait for a person to click.\n- A PAUSED function no longer typechecks against your edit, and a thread that calls it waits. Fix that function next.\n- A struct field you add needs `:default VALUE` (or a migration) so the values the program holds can be built again.\n- Only what the result says is kept until restart (an impl you removed, startup code in main) needs a restart.\n- `live sync` says whether the program has everything the files say.\n- A change that spans several saves (a type and the functions that match on it, a signature and its callers in other files): run `live hold` first. Each save is then checked against the running program and nothing lands; `live land` sends it all as one edit, so the program never runs half of it. The end of the turn lands a hold too.")
+
+;;; Ask the program near DIR for a sync of every file: its verdict, or none
+;;; when no program serves there.
+(defn sync-near [(a (dyn Allocator)) (dir (slice u8))] (-> (Option Verdict))
+  (ask-near a dir "sync"))
+
+;;; Ask the program near DIR for OP (`sync`, `hold`, `land`), which answers
+;;; records as a sync does: its verdict, or none when no program serves there.
+(defn ask-near [(a (dyn Allocator)) (dir (slice u8)) (op (slice u8))] (-> (Option Verdict))
+  (let [port (client/port-near a dir)]
+    (if (< port 0)
+        (None)
+        (let [(mut kv) (ArrayList::new [(slice u8)] a)]
+          (push! (mut kv) "id") (push! (mut kv) "1")
+          (push! (mut kv) "op") (push! (mut kv) op)
+          (match (client/ask a port (slice kv) "1")
+            (client/Unreachable [_] (None))
+            (client/Answered [reply]
+              (if (> (len (.ex reply)) 0)
+                  (let [(mut w) (verdict-of a "()")]
+                    (problem! (mut w) (.ex reply))
+                    (problem-detail! (mut w) (.err reply))
+                    (Some (load w)))
+                  (Some (verdict-of a (.value reply))))))))))
+
+;;; The directory a hook's input says the session is in, or the current one.
+(defn hook-dir [(a (dyn Allocator))] (-> (slice u8))
+  (let [input (match (read-to-end a (stdin)) (Ok [b] (.bytes b)) (Err [_] ""))]
+    (match (json/parse a input)
+      (Err [_] (here a))
+      (Ok [d]
+        (let [cwd (json-string a d 0 "cwd")]
+          (if (> (len cwd) 0) cwd (here a)))))))
+
+(defn session-start-command [(a (dyn Allocator))] (-> i64)
+  (match (sync-near a (hook-dir a))
+    (None [] 0)
+    (Some [v0]
+      (let [(mut v) v0]
+        (println "{}" (guidance))
+        (println "")
+        (print "{}" (describe a (mut v) false))
+        0))))
+
+(defn stop-hook-command [(a (dyn Allocator))] (-> i64)
+  (let [input (match (read-to-end a (stdin)) (Ok [b] (.bytes b)) (Err [_] ""))]
+    (match (json/parse a input)
+      (Err [_] 0)
+      (Ok [d]
+        (let [active (let [at (if (json/is-object? (json/root d)) (json/object-get d 0 "stop_hook_active") -1)]
+                       (and (>= at 0) (json/is-bool? (json/token d at)) (json/bool (json/token d at))))
+              cwd (let [c (json-string a d 0 "cwd")] (if (> (len c) 0) c (here a)))]
+          ; already kept working once for this: say no more, so it cannot loop
+          (if active
+              0
+              (match (sync-near a cwd)
+                (None [] 0)
+                (Some [v1]
+                  ; a turn that held the files lands what they say as it ends
+                  (let [(mut v) (if (.holding v1)
+                                    (match (ask-near a cwd "land") (Some [w] w) (None [] v1))
+                                    v1)]
+                    (when (> (+ (+ (.count v) (.drifts v)) (.restarts v)) 0)
+                      (let [(mut out) (StrBuf::new a)]
+                        (push-str! (mut out) "{\"decision\":\"block\",\"reason\":")
+                        (push-json! (mut out) (describe a (mut v) false))
+                        (push-str! (mut out) "}")
+                        (println "{}" (str (load out)))
+                        0))
+                    0)))))))))
+
+;;; What `live` does, for whoever asks (`live help`).
+(defn help-text [] (-> (slice u8))
+  "live: work on a running live Coil program (live-coil-2). The program is found by the .nrepl-port it writes, at or above the current directory.
+
+  live sync [FILE]      send the program what its files (or FILE) say that it does not have, and say
+                        what it took and what it did not. Exit 0 when it has everything the files say,
+                        1 when something waits or runs that no file says, 2 when no program answers.
+  live eval EXPR [NS]   evaluate EXPR in the running program, in module NS (by default the module that
+                        serves): an expression answers its value, a definition is taken as an edit.
+                        `(import …)` forms before the expression are its own to use (the module
+                        keeps them).
+                        --print-length N prints at most N elements of each list in the value (-1 all;
+                        by default 100, or what LIVE_PRINT_LENGTH says where the program runs).
+  live hold             hold the program's files: each save is checked against the running program
+                        and none of it lands, until `live land` sends it all as one edit.
+  live land             let the files go: send everything they say as one edit, as `live sync` does.
+  live hook             Claude Code PostToolUse hook for Edit and Write of .coil files.
+  live session-start    Claude Code SessionStart hook.
+  live stop-hook        Claude Code Stop hook.
+  live help             this.
+")
+
+(defn usage [] (-> i64)
+  (eprint "{}" (help-text))
+  2)
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (args/init! argc argv)
+  (let [a (malloc-allocator)
+        command (if (> (args/count) 1) (args/nth 1) "")]
+    (cond (= command "sync") (sync-command a)
+          (= command "eval") (eval-command a)
+          (= command "hook") (hook-command a)
+          (= command "session-start") (session-start-command a)
+          (= command "stop-hook") (stop-hook-command a)
+          (= command "hold") (held-command a "hold")
+          (= command "land") (held-command a "land")
+          (or (= command "help") (= command "--help") (= command "-h"))
+            (do (print "{}" (help-text)) 0)
+          :else (usage))))

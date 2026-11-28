@@ -41,9 +41,10 @@
 (import "coil.jit.reload" :as reload)
 (import "coil.slice" :use *)
 (import "coil.str" :use *)
-(import "coil.alloc" :use [malloc-allocator free])
+(import "coil.alloc" :as alloc :use [malloc-allocator free])
 (import "coil.arraylist" :use *)
 (import "coil.hashmap" :use *)
+(import "coil.fmt" :use [Display Debug])
 (import "live.rt" :as rt)
 
 (export commit
@@ -52,7 +53,16 @@
         report-address
         report-length
         start-nrepl!
-        expression
+        expression-printer
+        expression-into
+        show-text
+        show-display
+        show-debug
+        null?
+        deref
+        shown
+        show-more
+        show-address
         lowered
         not-implemented
         steady
@@ -69,6 +79,13 @@
 ;;; cell updates.
 (defn commit [] (-> Code)
   (primitive/error "live/commit must be the transaction entry of a submission"))
+
+;;; The transaction entry of an edit that lands whole or not at all, as
+;;; `(live/commit)` is otherwise: a function the edit would pause, as it no
+;;; longer checks against the edit, is an error of the edit instead. A change
+;;; held over several saves is checked and landed so (`hold`, `land`).
+(defn commit-whole [] (-> Code)
+  (primitive/error "live/commit-whole must be the transaction entry of a submission"))
 
 ;;; `(live/delete NAME)`, a top-level form of an edit: NAME is no longer
 ;;; defined. A live function that calls it no longer typechecks, and is paused.
@@ -190,15 +207,54 @@
         ~port
         (~(primitive/datum->syntax here (module-namer))))))
 
-;;; `(live/expression NAME VALUE)`, a top-level form the nREPL transport
-;;; submits: the function NAME, which writes VALUE as it is printed. It runs
-;;; with the program to itself, as an edit lands: an expression and a thread's
-;;; region never run at once, so one may change what the other reads.
-(defn expression [(name Code) (value Code)] (-> Code)
+;;; `(live/expression-printer NAME VALUE)`: the function NAME, which writes
+;;; the source of a printer for VALUE's type (`printer-of`, which live's
+;;; transform rewrites), for an expression sent over nREPL. VALUE is checked,
+;;; never run.
+(defn expression-printer [(name Code) (value Code)] (-> Code)
   `(defn* ~name [(out (ptr StrBuf))] (-> i64)
+     (rt/answer-text out (rt/printer-of ~value))))
+
+;;; `(live/expression-into NAME OUT BODY)`: the function NAME, which runs BODY
+;;; with the program to itself, as an edit lands (an expression and a thread's
+;;; region never run at once, so one may change what the other reads). BODY
+;;; writes the value to OUT, a name it chooses, with a printer
+;;; `expression-printer` made.
+(defn expression-into [(name Code) (out Code) (body Code)] (-> Code)
+  `(defn* ~name [(~out (ptr StrBuf))] (-> i64)
      (let [took (rt/alone-begin!)]
        (defer (rt/alone-end! took))
-       (rt/answer out ~value))))
+       ~body
+       0)))
+
+;;; What a printer `expression-printer` made calls, through `live`, which every
+;;; submission imports: TEXT as it is, a value as `{}` and as `{:?}` print
+;;; it, and whether a pointer points at nothing and what it points at.
+(defn show-text [(out (ptr StrBuf)) (text (slice u8))] (-> i64)
+  (rt/show-text out text))
+
+(defn show-display [(T Display)] [(out (ptr StrBuf)) (value T)] (-> i64)
+  (rt/show-display out value))
+
+(defn show-debug [(T Debug)] [(out (ptr StrBuf)) (value T)] (-> i64)
+  (rt/show-debug out value))
+
+(defn null? [T] [(p (ptr T))] (-> bool)
+  (rt/null? p))
+
+(defn deref [T] [(p (ptr T))] (-> T)
+  (rt/deref p))
+
+;;; How many of a list's N elements a printer writes, at most LIMIT (a
+;;; negative LIMIT, all), and how many it left out, after them.
+(defn shown [(limit i64) (n i64)] (-> i64)
+  (rt/shown limit n))
+
+(defn show-more [(out (ptr StrBuf)) (limit i64) (n i64)] (-> i64)
+  (rt/show-more out limit n))
+
+(defn show-address [T] [(out (ptr StrBuf)) (p (ptr T))] (-> i64)
+  (rt/show-address out p))
 
 ;;; What the last published edit did, as the text of a list of records in the
 ;;; order it did them: `(defined f)`, `(redefined f)`, `(retyped f)`,
@@ -250,6 +306,12 @@
 ;;; is the function that answers where the global's cell is.
 (defn state-roots [(state Code)] (-> Code)
   (if (> (primitive/code-count state) 6) (primitive/code-nth state 6) `()))
+
+;;; Whether the submission is an edit that lands whole (`live/commit-whole`):
+;;; `(whole)` in its state, `()` for any other.
+(defn state-whole? [(state Code)] (-> bool)
+  (and (> (primitive/code-count state) 7)
+       (> (primitive/code-count (primitive/code-nth state 7)) 0)))
 
 (defn empty-state [] (-> Code)
   `(() () () () () () ()))
@@ -457,7 +519,16 @@
 (defn commit-marker? [(x Code)] (-> bool)
   (and (primitive/code-list? x)
        (= (primitive/code-count x) 1)
-       (primitive/code-eq (primitive/code-nth x 0) `live/commit)))
+       (or (primitive/code-eq (primitive/code-nth x 0) `live/commit)
+           (primitive/code-eq (primitive/code-nth x 0) `live/commit-whole))))
+
+;;; Whether F is the entry of an edit that lands whole (`live/commit-whole`).
+(defn whole-entry? [(f Code)] (-> bool)
+  (and (reload/rr-defn? f)
+       (= (primitive/code-count f) 5)
+       (primitive/code-list? (primitive/code-nth f 4))
+       (= (primitive/code-count (primitive/code-nth f 4)) 1)
+       (primitive/code-eq (primitive/code-nth (primitive/code-nth f 4) 0) `live/commit-whole)))
 
 (defn commit-entry? [(f Code)] (-> bool)
   (and (reload/rr-defn? f)
@@ -492,6 +563,17 @@
        (= (primitive/code-count f) 2)
        (primitive/code-eq (primitive/code-nth f 0) `live/delete)
        (primitive/code-sym? (primitive/code-nth f 1))))
+
+;;; Whether one of MODULES holds the entry of an edit that lands whole.
+(defn wholly? [(modules Code)] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (primitive/code-count modules)]
+      (let [m (primitive/code-nth modules i)]
+        (when (primitive/code-list? m)
+          (for [k 1 (primitive/code-count m)]
+            (when (whole-entry? (primitive/code-nth m k)) (set! found true) 0))
+          0)))
+    (load found)))
 
 ;;; Whether M holds the transaction entry `(live/commit)`.
 (defn commits? [(m Code)] (-> bool)
@@ -763,6 +845,31 @@
       (when (same-text? (primitive/code-nth keys i) key) (set! found true) 0))
     (load found)))
 
+;;; What the whole submission MODULES defines or deletes itself, module by
+;;; module: `(MODULE KEYS)` for each module it lowers. A dependent the
+;;; submission gives anew, in whichever of its modules, is compiled from what
+;;; it gives, not checked again from what it had, whatever order the modules
+;;; are written in.
+(defn submission-keys [(modules Code)] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (for [i 0 (primitive/code-count modules)]
+      (let [m (primitive/code-nth modules i)]
+        (when (lowers? m)
+          (primitive/code-list-push! out `(~(primitive/code-nth m 0) ~(submitted-keys m)))
+          0)))
+    (primitive/code-list-done out)))
+
+;;; Whether SUBMISSION (`submission-keys`) defines or deletes KEY in MODULE.
+(defn submits-in? [(submission Code) (module Code) (key Code)] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (primitive/code-count submission)]
+      (let [r (primitive/code-nth submission i)]
+        (when (and (same-text? (primitive/code-nth r 0) module)
+                   (submits? (primitive/code-nth r 1) key))
+          (set! found true)
+          0)))
+    (load found)))
+
 ; ---- impls ---------------------------------------------------------------------
 ; `(impl [T…]? Trait? Type (METHOD [PARAM…] (-> RET) BODY…)…)`. A method is live
 ; as a function is: the method in the impl is the stub, and its cell holds an
@@ -881,7 +988,8 @@
    (roots (ptr Records))
    (recheck CodeBuilder)
    (report CodeBuilder)
-   ; the keys this submission defines or deletes itself
+   ; what this submission defines or deletes itself, in each of its modules
+   ; (`submission-keys`)
    (submitted Code)
    ; how many method cells this module's lowering has named
    (cells i64)
@@ -908,7 +1016,10 @@
    (checked bool)
    ; what the entry says of the edit before it asks for the program: the
    ; functions it compiles again that are no cell's (`note-fixed!`)
-   (notes CodeBuilder)])
+   (notes CodeBuilder)
+   ; where among FORMS each `live/init` and `live/becomes` a changed type took
+   ; its value from is (`member-value`): one no change took is a mistake
+   (used (ptr (ArrayList i64)))])
 
 ;;; The updates that put IMPLEMENTATION in the cell named CELL of a live
 ;;; function whose definition is F: one store, or for a generic one for each
@@ -993,7 +1104,21 @@
     :affected (.affected l)
     :handled (.handled l)
     :checked (checked-module? module)
-    :notes (.notes l)))
+    :notes (.notes l)
+    ; its forms are only its module's name: it has no migrations of its own
+    :used (.used l)))
+
+;;; MODULE's name as a part of an identifier: each `.` in it is `--`.
+(defn module-tag [(module Code)] (-> (slice u8))
+  (let [name (primitive/code-source module)
+        (mut out) (StrBuf::new (malloc-allocator))]
+    (for [i 0 (len name)]
+      (if (= (cast i64 (get name i)) 46)
+          (push-str! (mut out) "--")
+          (push-str! (mut out) (subslice name i (+ i 1)))))
+    (let [tag (primitive/code-str (str (load out)))]
+      (free! (mut out))
+      tag)))
 
 ;;; Add what THERE, a `lowering-there`, came to: its forms go to its module, and
 ;;; its cells are written by a function of that module, which L's entry calls.
@@ -1003,9 +1128,13 @@
   (let [module (.module there)
         ; A plain name of that module, which the edited module imports to call
         ; it: an edit's entry is compiled in the module the edit was sent to.
+        ; Named for the module that writes, too: two modules of one edit can
+        ; each write cells of this one.
         spelling
           (primitive/code-str "live--publish-"
                               (primitive/int->str (primitive/code-session-submission))
+                              "-"
+                              (module-tag (.module l))
                               "-"
                               (primitive/int->str (.writes l)))
         publish (primitive/datum->syntax anchor spelling)
@@ -1097,7 +1226,8 @@
       (let [e (primitive/code-nth dependents d)
             key (entry-name e)
             home (same-text? (entry-module e) (.module l))]
-        (unless (or (and home (or (same-text? key self) (submits? (.submitted l) key)))
+        (unless (or (and home (same-text? key self))
+                    (submits-in? (.submitted l) (entry-module e) key)
                     (handled! l (entry-module e) key))
           (let [source (entry-source e)
                 implementation (implementation-name (primitive/code-nth source 1))
@@ -1993,7 +2123,15 @@
                    (= (primitive/code-source (primitive/code-nth f 1)) type)
                    (same-text? (primitive/code-nth f 2) member))
           (set! found f)
+          (push! (.used l) i)
           0)))
+    (load found)))
+
+;;; Whether the form at I among L's forms is a migration a change took.
+(defn used? [(l (ptr Lowering)) (i i64)] (-> bool)
+  (let [(mut found) false]
+    (for [k 0 (len (load (.used l)))]
+      (when (= (get (load (.used l)) k) i) (set! found true) 0))
     (load found)))
 
 ;;; The value that was HELD, a FIELD-TYPE as it was, as one is now: HELD itself
@@ -2235,8 +2373,15 @@
                                                `(~v-was [~@bound]
                                                    (~v-name ~@(primitive/code-list-done built)))))
                 :else
-                  (do
-                    (primitive/report v-name
+                  ; said at the edit's own form, where its author is: the
+                  ; variant of that name the new sum has, or the sum's name
+                  ; when the edit takes the variant out
+                  (let [(mut at) (primitive/code-nth new 1)]
+                    (for [k (sum-variants-at new) (primitive/code-count new)]
+                      (when (same-text? (variant-name (primitive/code-nth new k)) v-name)
+                        (set! at (variant-name (primitive/code-nth new k)))
+                        0))
+                    (primitive/report (load at)
                                       (primitive/code-str "live: say what each `"
                                                           (primitive/code-source v-name)
                                                           "` the program already holds becomes: (live/becomes "
@@ -3250,11 +3395,12 @@
 (defn again-name? [(name Code)] (-> bool)
   (ends-with (primitive/code-source name) "--live-again"))
 
-;;; Whether the trait F gets the method: one of `Self` alone. A trait with
-;;; other parameters has no trait objects.
+;;; Whether the trait F, a `deftrait` as written, gets the method: whether it
+;;; has trait objects, which is Coil's to say (`code-deftrait-dyn?`, its own
+;;; rule, asked of the form before it is declared). A trait whose methods take
+;;; `Self` by value, or that has other parameters, has none to make again.
 (defn again-trait? [(f Code)] (-> bool)
-  (and (primitive/code-vector? (primitive/code-nth f 2))
-       (= (primitive/code-count (primitive/code-nth f 2)) 1)))
+  (primitive/code-deftrait-dyn? f))
 
 ;;; The trait F as the program has it: with the method that makes a trait
 ;;; object again before its own, so that it is the first in every table of
@@ -3756,7 +3902,9 @@
                     ; whether the edit has its entry in a module, and what the
                     ; entry calls for the modules it is not in
                     (committing bool)
-                    (calls CodeBuilder)] (-> Code)
+                    (calls CodeBuilder)
+                    ; what the whole submission defines (`submission-keys`)
+                    (submission Code)] (-> Code)
   (let [(mut l)
           (Lowering
             :module (primitive/code-nth m 0)
@@ -3768,7 +3916,7 @@
             :roots roots
             :recheck recheck
             :report report
-            :submitted (submitted-keys m)
+            :submitted submission
             :cells 0
             :writes 0
             :elsewhere elsewhere
@@ -3779,7 +3927,8 @@
             :affected affected
             :handled handled
             :checked false
-            :notes notes)
+            :notes notes
+            :used (alloc/box! (malloc-allocator) (ArrayList i64) (ArrayList::new [i64] (malloc-allocator))))
         (mut migrates) false
         new
           (match (primitive/definition-kind (qualified (.module l)
@@ -3838,6 +3987,33 @@
                   (primitive/code-list-push! (.out l) f)
                   0)
               :else (do (primitive/code-list-push! (.out l) f) 0))))
+    ; A migration is for a change the edit makes: one no changed type took is
+    ; not for anything, and dropping it would lose what its author meant
+    ; (RULES.md 7).
+    (for [i 1 (primitive/code-count m)]
+      (let [f (primitive/code-nth m i)]
+        (when (and (or (member-form? f `live/init) (member-form? f `live/becomes))
+                   (not (used? (mut l) i)))
+          (primitive/report f
+                            (cond (not (commits? m))
+                                    (primitive/code-str "live: "
+                                                        (if (member-form? f `live/init) "live/init" "live/becomes")
+                                                        " is a form of an edit, and a program being built has no objects yet, so this one is for nothing; a migration goes in .live/migrations/, beside the running program, not in its files")
+                                  (member-form? f `live/init)
+                                    (primitive/code-str "live: this edit does not add `"
+                                                        (primitive/code-source (primitive/code-nth f 2))
+                                                        "` to `"
+                                                        (primitive/code-source (primitive/code-nth f 1))
+                                                        "` or give it another type, so this live/init is for nothing it does; send it with the edit that does")
+                                  :else
+                                    (primitive/code-str "live: this edit does not remove the variant `"
+                                                        (primitive/code-source (primitive/code-nth f 2))
+                                                        "` of `"
+                                                        (primitive/code-source (primitive/code-nth f 1))
+                                                        "` or give it other fields, so this live/becomes is for nothing it does; send it with the edit that does")))
+          0)))
+    (free! (.used l))
+    (alloc/free (malloc-allocator) (slice::new (.used l) 1))
     ; Only an edit writes cells, and it writes them in its transaction entry.
     ; A module compiled for the first time defines its functions, whose cells
     ; start out holding them.
@@ -3958,7 +4134,117 @@
                                                            0)))
         (primitive/code-list-like m (primitive/code-list-done out)))))
 
+;;; Whether MODULES, a program, has the module NAME.
+(defn has-module? [(modules Code) (name (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (primitive/code-count modules)]
+      (when (= (primitive/code-source (primitive/code-nth (primitive/code-nth modules i) 0)) name)
+        (set! found true)
+        0))
+    (load found)))
+
+;;; Whether M, a module as it is written, imports the module PATH in a form
+;;; its author wrote. An import a profile's `use` or `--use` gives every module
+;;; is the compiler's (`code-from-user?` is false of it), not the module's.
+(defn writes-import? [(m Code) (path (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (for [i 1 (primitive/code-count m)]
+      (let [f (primitive/code-nth m i)]
+        (when (and (primitive/code-list? f)
+                   (primitive/code-from-user? f)
+                   (>= (primitive/code-count f) 2)
+                   (= (primitive/code-source (primitive/code-nth f 0)) "import")
+                   (primitive/code-string? (primitive/code-nth f 1))
+                   (= (primitive/code-str (primitive/code-nth f 1)) path))
+          (set! found true)
+          0)))
+    (load found)))
+
+;;; Where M, a module as it is written, defines `main` (`defn` or `defn*`), or -1.
+(defn main-at [(m Code)] (-> i64)
+  (let [(mut at) -1]
+    (for [i 1 (primitive/code-count m)]
+      (let [f (primitive/code-nth m i)]
+        (when (and (primitive/code-list? f)
+                   (>= (primitive/code-count f) 3)
+                   (or (= (primitive/code-source (primitive/code-nth f 0)) "defn")
+                       (= (primitive/code-source (primitive/code-nth f 0)) "defn*"))
+                   (primitive/code-sym? (primitive/code-nth f 1))
+                   (= (primitive/code-source (primitive/code-nth f 1)) "main"))
+          (set! at i)
+          0)))
+    (load at)))
+
+;;; MAIN, a `main` as it is written, starting the server first: the call goes
+;;; before its body, after its return type.
+(defn serving-main [(main Code)] (-> Code)
+  (let [out (primitive/code-list-new)
+        (mut placed) false]
+    (for [i 0 (primitive/code-count main)]
+      (let [item (primitive/code-nth main i)]
+        (primitive/code-list-push! out item)
+        (when (and (not (load placed))
+                   (>= i 2)
+                   (primitive/code-list? item)
+                   (> (primitive/code-count item) 0)
+                   (= (primitive/code-source (primitive/code-nth item 0)) "->"))
+          (primitive/code-list-push! out
+                                     `(~(primitive/datum->syntax main "live.nrepl/start-default!")
+                                         (~(primitive/datum->syntax main (module-namer)))))
+          (set! placed true)
+          0)))
+    (when (not (load placed))
+      (primitive/error "live: the program's main has no return type to start serving after"))
+    (primitive/code-list-like main (primitive/code-list-done out))))
+
+;;; MODULES, the program as the build has it. A live build whose program has
+;;; `live.nrepl` though no module of its own imports it (a profile's `use`
+;;; loaded it, and the program is written with `live.api`) serves nREPL from
+;;; the start of `main` (`live.nrepl/start-default!`). Only the build itself is
+;;; changed: what an edit later sends is the program's own, as written, and
+;;; once a module is lowered it is not changed again.
+(defn serving [(modules Code)] (-> Code)
+  (let [(mut own) -1
+        (mut mains) 0
+        (mut asks) false]
+    (for [i 0 (primitive/code-count modules)]
+      (let [m (primitive/code-nth modules i)]
+        (when (own-module? m)
+          (when (writes-import? m "live.nrepl") (set! asks true) 0)
+          (when (and (lowers? m) (>= (main-at m) 0))
+            (set! own i)
+            (set! mains (+ (load mains) 1))
+            0)
+          0)))
+    (cond (not (and (primitive/code-session-active?)
+                    (= (primitive/code-session-submission) 1)
+                    (has-module? modules "live.nrepl")
+                    (not (load asks))))
+            modules
+          (= (load mains) 0) modules
+          (> (load mains) 1)
+            (primitive/error "live: the program has more than one module with a main, so live cannot tell which one to start serving from; import live.nrepl in it and call live/start-nrepl! there")
+          :else
+            (let [out (primitive/code-list-new)]
+              (for [i 0 (primitive/code-count modules)]
+                (let [m (primitive/code-nth modules i)]
+                  (if (!= i (load own))
+                      (primitive/code-list-push! out m)
+                      (let [at (main-at m)
+                            forms (primitive/code-list-new)]
+                        (for [k 0 (primitive/code-count m)]
+                          (primitive/code-list-push! forms
+                                                     (if (= k at)
+                                                         (serving-main (primitive/code-nth m k))
+                                                         (primitive/code-nth m k))))
+                        (primitive/code-list-push! out
+                                                   (primitive/code-list-like m (primitive/code-list-done forms)))))))
+              (primitive/code-list-like modules (primitive/code-list-done out))))))
+
 (defn lower [(modules Code)] (-> Code)
+  (lower-modules (serving modules)))
+
+(defn lower-modules [(modules Code)] (-> Code)
   (let [(mut active) false]
     (for [i 0 (primitive/code-count modules)]
       (when (lowers? (primitive/code-nth modules i)) (set! active true) 0))
@@ -4040,6 +4326,7 @@
           ; calls what the edit does in the others.
           (let [(mut lowered) (ArrayList::new [Code] (malloc-allocator))
                 calls (primitive/code-list-new)
+                submission (submission-keys modules)
                 (mut committing) false]
             (for [i 0 (primitive/code-count modules)]
               (push! (mut lowered) (primitive/code-nth modules i))
@@ -4067,7 +4354,8 @@
                                         (mut handled)
                                         notes
                                         (load committing)
-                                        calls))
+                                        calls
+                                        submission))
                     0))))
             (for [i 0 (len lowered)] (primitive/code-list-push! out (get lowered i)))
             (free! (mut lowered)))
@@ -4077,7 +4365,8 @@
                                              ; unused: a list an earlier version kept
                                              ()
                                              ~(records-list (mut kept))
-                                             ~(records-list (mut roots))))
+                                             ~(records-list (mut roots))
+                                             ~(if (wholly? modules) `(whole) `())))
           (table-free! (mut table))
           (records-free! (mut roots))
           (records-free! (mut types))
@@ -4153,6 +4442,210 @@
             (primitive/code-list-like f (primitive/code-list-done out)))
         :else f))
 
+; ---- printers ---------------------------------------------------------------------
+; An expression sent over nREPL is written by a printer made from its type,
+; which only the checked program knows: the expression is first submitted as
+; `(live/expression-printer NAME VALUE)`, and here, after the check, the call
+; `(rt/printer-of VALUE)` becomes the printer's source as a string. The server
+; submits that source as an expression of its own, which writes VALUE, bound
+; to `live--v`, to `live--out`: a list (`printer-list?`) as its elements, at
+; most `live--length` of them (a negative length, all; the server binds it,
+; from its request or `LIVE_PRINT_LENGTH`) and how many more there are; with
+; `{}` what has `Display`, with `{:?}` what has `Debug`, a struct as its
+; fields, a sum as its variant, a pointer to a struct or sum as what it points
+; at, and anything else as its type.
+
+;;; Whether the type T implements the trait named NAME (qualified).
+(defn printer-has? [(t Code) (name (slice u8))] (-> bool)
+  (match (primitive/code-type-traits t)
+    (primitive/TraitsAre [names]
+      (let [(mut found) false]
+        (for [i 0 (primitive/code-count names)]
+          (when (= (primitive/code-source (primitive/code-nth names i)) name) (set! found true) 0))
+        (load found)))
+    (primitive/TraitsUnknown [] false)))
+
+(defn printer-head? [(t Code) (name (slice u8))] (-> bool)
+  (and (primitive/code-list? t)
+       (> (primitive/code-count t) 0)
+       (= (primitive/code-source (primitive/code-nth t 0)) name)))
+
+(defn printer-struct? [(t Code)] (-> bool)
+  (match (primitive/code-type-shape t) (primitive/StructShape [] true) (_ false)))
+
+(defn printer-sum? [(t Code)] (-> bool)
+  (match (primitive/code-type-shape t) (primitive/SumShape [] true) (_ false)))
+
+;;; Source that writes TEXT, which has no quote or backslash in it.
+(defn printer-text! [(b (ptr StrBuf)) (text (slice u8))] (-> i64)
+  (push-str! b "(live/show-text live--out \"")
+  (push-str! b text)
+  (push-str! b "\")")
+  0)
+
+;;; How deep a printer looks into what a value holds.
+(defn printer-depth [] (-> i64) 6)
+
+;;; NAME without the module it is in: `app.Todo` is `Todo`, as a variant is
+;;; written.
+(defn printer-short [(name (slice u8))] (-> (slice u8))
+  (let [(mut at) -1]
+    (for [i 0 (len name)] (when (= (cast i64 (get name i)) 46) (set! at i) 0))
+    (subslice name (+ (load at) 1) (len name))))
+
+;;; Source that writes X, an expression of type T0, DEPTH levels into what the
+;;; value printed holds.
+(defn printer! [(b (ptr StrBuf)) (t0 Code) (x (slice u8)) (depth i64)] (-> i64)
+  (let [t (if (or (printer-head? t0 "mut") (printer-head? t0 "ref")) (primitive/code-nth t0 1) t0)
+        a (malloc-allocator)]
+    ; the value itself as `{}` shows it; what it holds as `{:?}`, which
+    ; quotes text, when it can
+    (cond (and (printer-list? t) (> depth (printer-depth))) (printer-text! b "…")
+          (printer-list? t) (printer-list! b t x depth)
+          (and (= depth 0) (printer-has? t "coil.fmt.Display"))
+            (do (push-str! b "(live/show-display live--out ") (push-str! b x) (push-str! b ")") 0)
+          (printer-has? t "coil.fmt.Debug")
+            (do (push-str! b "(live/show-debug live--out ") (push-str! b x) (push-str! b ")") 0)
+          (printer-has? t "coil.fmt.Display")
+            (do (push-str! b "(live/show-display live--out ") (push-str! b x) (push-str! b ")") 0)
+          (> depth (printer-depth)) (printer-text! b "…")
+          ; a pointer inside the value is written as where it points: it may
+          ; point at nothing the program still has, and reading it there would
+          ; fault. The value itself, a pointer the expression answered, is
+          ; followed, as the expression asks.
+          (and (printer-head? t "ptr") (> depth 0))
+            (do
+              (printer-text! b "#<")
+              (printer-text! b (primitive/code-source t))
+              (printer-text! b " ")
+              (push-str! b "(live/show-address live--out ") (push-str! b x) (push-str! b ")")
+              (printer-text! b ">")
+              0)
+          (and (printer-head? t "ptr")
+               (= (primitive/code-count t) 2)
+               (or (printer-struct? (primitive/code-nth t 1)) (printer-sum? (primitive/code-nth t 1))))
+            ; what it points at is read once, and named: each part of it
+            ; printed is then a part of that one copy
+            (let [inner (primitive/code-str "live--p" (primitive/int->str depth))]
+              (push-str! b "(if (live/null? ") (push-str! b x) (push-str! b ") ")
+              (printer-text! b "null")
+              (push-str! b " (do ")
+              (printer-text! b "&")
+              (push-str! b "(let [") (push-str! b inner) (push-str! b " (live/deref ") (push-str! b x)
+              (push-str! b ")] ")
+              (printer! b (primitive/code-nth t 1) inner (+ depth 1))
+              (push-str! b " 0) 0))")
+              0)
+          (printer-struct? t)
+            (do
+              (printer-text! b "(")
+              (printer-text! b (printer-short (primitive/code-source (if (primitive/code-list? t) (primitive/code-nth t 0) t))))
+              (for [k 0 (primitive/code-field-count t)]
+                (let [name (primitive/code-source (primitive/code-field-name t k))
+                      (mut f) (StrBuf::new a)]
+                  (printer-text! b " :")
+                  (printer-text! b name)
+                  (printer-text! b " ")
+                  (push-str! (mut f) "(.") (push-str! (mut f) name)
+                  (push-str! (mut f) " ") (push-str! (mut f) x) (push-str! (mut f) ")")
+                  (printer! b (primitive/code-field-type t k) (str (load f)) (+ depth 1))
+                  (free! (mut f))))
+              (printer-text! b ")")
+              0)
+          (printer-sum? t)
+            (do
+              (push-str! b " (match ") (push-str! b x)
+              (for [v 0 (primitive/code-variant-count t)]
+                (push-str! b " (")
+                (push-str! b (primitive/code-source (primitive/code-variant-qname t v)))
+                (push-str! b " [")
+                (for [k 0 (primitive/code-variant-fields t v)]
+                  (push-str! b " live--d") (push-str! b (primitive/int->str depth))
+                  (push-str! b "f") (push-str! b (primitive/int->str k)))
+                (push-str! b "] (do ")
+                (printer-text! b "(")
+                (printer-text! b (primitive/code-source (primitive/code-variant-name t v)))
+                (for [k 0 (primitive/code-variant-fields t v)]
+                  (printer-text! b " ")
+                  (printer! b (primitive/code-variant-field-type t v k)
+                            (primitive/code-str "live--d" (primitive/int->str depth) "f" (primitive/int->str k))
+                            (+ depth 1)))
+                (printer-text! b ")")
+                (push-str! b " 0))"))
+              (push-str! b ")")
+              0)
+          :else
+            (do (printer-text! b "#<") (printer-text! b (primitive/code-source t)) (printer-text! b ">") 0))))
+
+;;; Whether T is a list a printer writes as its elements, though it has
+;;; `Display` of its own, so it writes no more of them than its request asks:
+;;; a slice (but text, a slice of bytes), an array, or a list of coil's whose
+;;; `get` answers the element itself (`ArrayList`, `FixedList`). A collection
+;;; whose `get` answers an `Option` is written as any other value.
+(defn printer-list? [(t Code)] (-> bool)
+  (cond (and (printer-head? t "slice") (= (primitive/code-count t) 2))
+          (not (= (primitive/code-source (primitive/code-nth t 1)) "u8"))
+        (and (printer-head? t "array") (= (primitive/code-count t) 3)) true
+        (and (primitive/code-list? t) (= (primitive/code-count t) 2))
+          (let [head (primitive/code-source (primitive/code-nth t 0))]
+            (or (= head "coil.arraylist.ArrayList") (= head "coil.fixedlist.FixedList")))
+        :else false))
+
+;;; Source that writes X, a list of type T (`printer-list?`), DEPTH levels into
+;;; what the value printed holds: at most `live--length` of its elements, and
+;;; how many more there are.
+(defn printer-list! [(b (ptr StrBuf)) (t Code) (x (slice u8)) (depth i64)] (-> i64)
+  (let [i (primitive/code-str "live--i" (primitive/int->str depth))
+        element (primitive/code-str "live--e" (primitive/int->str depth))]
+    (printer-text! b "[")
+    (push-str! b " (for [") (push-str! b i) (push-str! b " 0 (live/shown live--length (len ")
+    (push-str! b x)
+    (push-str! b "))] (when (> ") (push-str! b i) (push-str! b " 0) ")
+    (printer-text! b " ")
+    (push-str! b " 0) ")
+    ; each element lent where it lies (`at`), not copied, and named once
+    (push-str! b "(let [") (push-str! b element) (push-str! b " (at ") (push-str! b x)
+    (push-str! b " ") (push-str! b i) (push-str! b ")] ")
+    (printer! b (primitive/code-nth t 1) element (+ depth 1))
+    (push-str! b " 0) 0) ")
+    (push-str! b "(live/show-more live--out live--length (len ") (push-str! b x) (push-str! b ")) ")
+    (printer-text! b "]")
+    0))
+
+;;; What an edit that lands whole says of NAME, which it would pause as it no
+;;; longer checks against the edit, with ERROR, `(MESSAGE)`, the checker's.
+(defn paused-whole [(name Code) (error Code)] (-> (slice u8))
+  (let [said (primitive/code-nth error 0)]
+    (primitive/code-str "live: this change lands whole, and "
+                        (primitive/code-source name)
+                        " would have to pause, as it no longer checks against it: "
+                        (if (primitive/code-string? said)
+                            (primitive/code-str said)
+                            (primitive/code-source said)))))
+
+;;; F with each `(rt/printer-of VALUE)` in it replaced by the source of a
+;;; printer for VALUE's type, as the checker inferred it.
+(defn printed [(f Code)] (-> Code)
+  (cond (and (primitive/code-list? f)
+             (= (primitive/code-count f) 2)
+             (primitive/code-eq (primitive/code-nth f 0) `rt/printer-of))
+          (match (primitive/type-of (primitive/code-nth f 1))
+            (primitive/TypeIs [t]
+              (let [(mut b) (StrBuf::new (malloc-allocator))]
+                (printer! (mut b) t "live--v" 0)
+                (let [text (primitive/code-nth `(~(primitive/code-str (str (load b)))) 0)]
+                  (free! (mut b))
+                  text)))
+            (primitive/TypeUnknown []
+              (do (primitive/report f "live: the checker inferred no type for this value, so live has no printer to make for it")
+                  f)))
+        (primitive/code-list? f)
+          (let [out (primitive/code-list-new)]
+            (for [i 0 (primitive/code-count f)]
+              (primitive/code-list-push! out (printed (primitive/code-nth f i))))
+            (primitive/code-list-like f (primitive/code-list-done out)))
+        :else f))
+
 (defn pause [(modules Code)] (-> Code)
   (if (not (primitive/code-session-active?))
       `(do ~@modules)
@@ -4172,7 +4665,14 @@
                 module (primitive/code-nth m 0)]
             (primitive/code-list-push! forms module)
             (for [i 1 (primitive/code-count m)]
-              (let [f (primitive/code-nth m i)
+              (let [given (primitive/code-nth m i)
+                    ; only an expression the server sent has a printer to make
+                    f (if (and (primitive/code-list? given)
+                               (> (primitive/code-count given) 1)
+                               (starts-with (primitive/code-source (primitive/code-nth given 1))
+                                            "live--expression-"))
+                          (printed given)
+                          given)
                     found (rechecked recheck module f)
                     ; An implementation is spelled as its function is, and so
                     ; is the stub an edit of a type compiles again after it:
@@ -4208,6 +4708,12 @@
                                                          0)
                                                        f)
                                                      (do
+                                                       ; an edit that lands whole
+                                                       ; pauses nothing: what it
+                                                       ; would pause is its error
+                                                       (when (state-whole? state)
+                                                         (primitive/report f (paused-whole name error))
+                                                         0)
                                                        (primitive/code-list-push! report
                                                                                   `(paused ~name
                                                                                            ~@error))

@@ -1,0 +1,21 @@
+;;@ scenario edit.modules.order: an edit of two modules lands whichever of them it writes first
+; A signature changes in `lib` and its caller in `app` changes with it, in one
+; edit, written caller first. What the edit gives anew, in any of its modules,
+; is compiled from what it gives: the caller is not checked again from what it
+; had against the new F (live/submission-keys). Within one module the order
+; never made a difference; across modules it did, until 2026-11-22.
+;;@ module lib
+(module lib) (import "live")
+(defn F [(x i64)] (-> i64) (* x 2))
+;;@ edit
+(module app) (import "live")
+(import "lib" :as lib)
+(defn G [] (-> i64) (lib/F 3))
+;;@ expect (G) = 6
+;;@ edit
+(module app)
+(defn G [] (-> i64) (lib/F 3 10))
+(module lib)
+(defn F [(x i64) (s i64)] (-> i64) (* s (* x 2)))
+;;@ reports (retyped F)
+;;@ expect (G) = 60

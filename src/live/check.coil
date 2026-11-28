@@ -1,0 +1,256 @@
+;;; What a running live program lacks of its files, said by `coil check`.
+;;;
+;;; A live program says in `.live/status`, beside its `.nrepl-port`, what its
+;;; files say that it does not have: a form that did not compile or needs a
+;;; migration, what it keeps that a file no longer says, what it runs that no
+;;; file says, and the migrations that wait (`live.nrepl/write-status!`). This
+;;; checker, in the live profile, says each of those as a warning at the form
+;;; it is about, while that program runs:
+;;;
+;;;     [profile.live]
+;;;     use = ["live", "live.nrepl", "live.check"]
+;;;
+;;;     coil check --profile live
+;;;
+;;; A checker runs on a program that checks: a form that does not compile gets
+;;; Coil's error, which is what it needs, and nothing of live.
+;;;
+;;; The status is the nearest `.live/status` at or above the directory the check
+;;; runs in. They are warnings: whether the files compile is Coil's to say, and Coil
+;;; says it as it always does. A status about another save of a file than the
+;;; one being checked says only that the program has not taken this save yet.
+;;; Nothing is said in a compile of an edit, or when no live program runs.
+(module live.check)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc :use [Allocator malloc-allocator])
+(import "coil.cc" :as cc)
+(import "coil.fs" :as fs)
+(import "coil.mem" :as mem)
+(import "coil.os" :as os)
+(import "coil.slice" :use *)
+(import "coil.str" :use *)
+(import "coil.reader" :as reader)
+(import "coil.meta" :use [user-module?])
+
+(extern kill :as "kill" :cc (cc/C) [i32 i32] (-> i32))
+(extern realpath :as "realpath" :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+;;; As `live.nrepl/text-hash`: which save of a file a status is about.
+(defn text-hash [(text (slice u8))] (-> i64)
+  (let [(mut h) (primitive/cast i64 -3750763034362895579)]
+    (for [i 0 (len text)]
+      (set! h (primitive/imul (primitive/ixor (load h) (cast i64 (get text i)))
+                              1099511628211)))
+    (load h)))
+
+(defn bytes! [(a (dyn Allocator)) (n i64)] (-> (slice u8))
+  (match (alloc/alloc-bytes a n 1)
+    (Some [memory] memory)
+    (None [] (panic "live.check: out of memory"))))
+
+;;; PATH as the file it names, absolute and with no links, or PATH itself
+;;; when there is no such file.
+(defn canonical [(a (dyn Allocator)) (path (slice u8))] (-> (slice u8))
+  (let [(mut c) (bytes! a (+ (len path) 1))
+        buffer (bytes! a 4096)]
+    (mem/copy (data (load c)) (data path) (len path))
+    (set! (mut c) (len path) (: 0 u8))
+    (let [found (realpath (primitive/cast (ptr i8) (data (load c)))
+                          (primitive/cast (ptr i8) (data buffer)))
+          (mut out) (StrBuf::new a)]
+      (push-str! (mut out)
+                 (if (= (primitive/cast i64 found) 0)
+                     path
+                     (from-cstr (primitive/cast (ptr i8) (data buffer)))))
+      (alloc/free a (load c))
+      (alloc/free a buffer)
+      (finish! (mut out)))))
+
+(defn parent [(path (slice u8))] (-> (slice u8))
+  (let [(mut slash) -1]
+    (for [i 0 (len path)] (when (= (cast i64 (get path i)) 47) (set! slash i) 0))
+    (if (<= (load slash) 0) "" (subslice path 0 (load slash)))))
+
+;;; The nearest `.live/status` at or above DIR: its text, or "".
+(defn status-near [(a (dyn Allocator)) (dir (slice u8))] (-> (slice u8))
+  (let [(mut at) dir
+        (mut found) ""]
+    (loop
+      (when (= (len (load at)) 0) (break))
+      (let [(mut name) (StrBuf::new a)]
+        (push-str! (mut name) (load at))
+        (push-str! (mut name) "/.live/status")
+        (match (fs/read-file a (str (load name)))
+          (Ok [text] (set! found text))
+          (Err [_] 0))
+        (free! (mut name)))
+      (when (> (len (load found)) 0) (break))
+      (set! at (parent (load at))))
+    (load found)))
+
+(defn arg-str [(x (ptr reader/Sexp)) (i i64)] (-> (slice u8))
+  (if (and (< i (reader/sexp-count x)) (reader/sexp-str? (reader/sexp-nth x i)))
+      (reader/sexp-str (reader/sexp-nth x i))
+      ""))
+
+(defn arg-int [(x (ptr reader/Sexp)) (i i64)] (-> i64)
+  (if (and (< i (reader/sexp-count x)) (reader/sexp-int? (reader/sexp-nth x i)))
+      (reader/sexp-int (reader/sexp-nth x i))
+      0))
+
+(defn head [(x (ptr reader/Sexp))] (-> (slice u8))
+  (if (and (reader/sexp-list? x) (> (reader/sexp-count x) 0) (reader/sexp-sym? (reader/sexp-nth x 0)))
+      (reader/sexp-sym (reader/sexp-nth x 0))
+      ""))
+
+;;; The first line of TEXT.
+(defn first-line [(text (slice u8))] (-> (slice u8))
+  (match (find text "\n")
+    (Some [at] (subslice text 0 at))
+    (None [] text)))
+
+;;; The first form of the module M that its file has: a profile's `use` puts
+;;; forms of its own before it (`<cli-use>`). Or `()`.
+(defn first-own-form [(m Code)] (-> Code)
+  (let [(mut found) `()]
+    (for [i 1 (primitive/code-count m)]
+      (when (and (= (primitive/code-count (load found)) 0)
+                 (not (starts-with (primitive/code-file (primitive/code-nth m i)) "<")))
+        (set! found (primitive/code-nth m i))
+        0))
+    (load found)))
+
+;;; The module of MODULES, the program, that is the file PATH; or `()`.
+(defn module-of-file [(a (dyn Allocator)) (modules Code) (path (slice u8))] (-> Code)
+  (let [(mut found) `()]
+    (for [i 0 (primitive/code-count modules)]
+      (let [m (primitive/code-nth modules i)]
+        (when (user-module? m)
+          (let [own (first-own-form m)]
+            (when (primitive/code-list? own)
+              (let [file (canonical a (primitive/code-file own))]
+                (when (= file path) (set! found m) 0)
+                (alloc/free a file)))
+            0))
+        0))
+    (load found)))
+
+;;; The module of MODULES named NAME; or `()`.
+(defn module-named [(modules Code) (name (slice u8))] (-> Code)
+  (let [(mut found) `()]
+    (for [i 0 (primitive/code-count modules)]
+      (let [m (primitive/code-nth modules i)]
+        (when (and (> (primitive/code-count m) 1)
+                   (= (primitive/code-source (primitive/code-nth m 0)) name))
+          (set! found m)
+          0)))
+    (load found)))
+
+;;; The top-level form of M that begins on LINE; or the first its file has.
+(defn form-at [(m Code) (line i64)] (-> Code)
+  (let [(mut found) (first-own-form m)]
+    (for [i 1 (primitive/code-count m)]
+      (when (and (= (primitive/code-line (primitive/code-nth m i)) line)
+                 (not (starts-with (primitive/code-file (primitive/code-nth m i)) "<")))
+        (set! found (primitive/code-nth m i))
+        0))
+    (load found)))
+
+(defn say [(at Code) (a (dyn Allocator)) (parts (slice (slice u8)))] (-> i64)
+  (let [(mut b) (StrBuf::new a)]
+    (for [i 0 (len parts)] (push-str! (mut b) (get parts i)))
+    (primitive/warn at (str (load b)))
+    (free! (mut b))
+    0))
+
+(defn gap [(modules Code)] (-> Code)
+  (when (not (primitive/code-session-active?))
+    (let [a (malloc-allocator)
+          ; where the check runs, the project's directory, which is where the
+          ; program runs and says what it lacks, as `.nrepl-port` is found
+          here (match (os/current-dir a)
+                 (Ok [d] (canonical a (.bytes d)))
+                 (Err [_] ""))]
+      (let [text (if (> (len here) 0) (status-near a here) "")]
+        (when (> (len text) 0)
+          (match (reader/read-all a text 0)
+            (Err [_] 0)
+            (Ok [forms]
+              (when (and (> (len (load forms)) 0) (= (head (elem forms 0)) "live-status"))
+                (let [status (elem forms 0)
+                      (mut alive) false]
+                  (for [i 1 (reader/sexp-count status)]
+                    (let [r (reader/sexp-nth status i)]
+                      (when (= (head r) "pid")
+                        (set! alive (= (kill (primitive/cast i32 (arg-int r 1)) (: 0 i32)) (: 0 i32)))
+                        0)))
+                  ; a status no running program wrote says nothing
+                  (when (load alive)
+                    (for [i 1 (reader/sexp-count status)]
+                      (let [r (reader/sexp-nth status i)
+                            what (head r)]
+                        (cond (= what "file")
+                                (let [path (arg-str r 1)
+                                      m (module-of-file a modules path)]
+                                  (when (primitive/code-list? (first-own-form m))
+                                    (let [now (match (fs/read-file a path) (Ok [t] (text-hash t)) (Err [_] 0))]
+                                      (if (!= now (arg-int r 2))
+                                          (say (first-own-form m) a
+                                               ["live: the running program has not taken this save of the file yet; "
+                                                "it takes a save when it syncs (an agent's hook, its own watcher, or `live sync`)"])
+                                          (for [k 3 (reader/sexp-count r)]
+                                            (let [e (reader/sexp-nth r k)]
+                                              (cond (= (head e) "pending")
+                                                      (say (form-at m (arg-int e 1)) a
+                                                           ["live: the running program does not have this, and still runs what it had: "
+                                                            (first-line (arg-str e 3))])
+                                                    (= (head e) "restart")
+                                                      (say (form-at m (arg-int e 1)) a
+                                                           ["live: the running program keeps the `" (arg-str e 2)
+                                                            "` it started with until it restarts: Coil holds a defn*, a macro or a function with its own calling convention static"])
+                                                    (= (head e) "kept")
+                                                      (say (first-own-form m) a
+                                                           ["live: the running program still has what the file no longer says, until it restarts: "
+                                                            (first-line (arg-str e 1))])
+                                                    :else 0))))))
+                                  0)
+                              (= what "drift")
+                                (let [m (module-named modules (arg-str r 1))]
+                                  (when (primitive/code-list? (first-own-form m))
+                                    (say (first-own-form m) a
+                                         ["live: the running program has `" (arg-str r 2)
+                                          "`, sent with eval, which no file says: a restart would lose it"])
+                                    0)
+                                  0)
+                              (= what "held")
+                                ; said once, at the program's first module of its own
+                                (let [(mut at) `()]
+                                  (for [k 0 (primitive/code-count modules)]
+                                    (let [m (primitive/code-nth modules k)]
+                                      (when (and (= (primitive/code-count (load at)) 0)
+                                                 (user-module? m)
+                                                 (primitive/code-list? (first-own-form m)))
+                                        (set! at (first-own-form m))
+                                        0)))
+                                  (when (primitive/code-list? (load at))
+                                    (say (load at) a
+                                         ["live: the running program's files are held (`live hold`): a save is checked, and lands with the rest at `live land`"])
+                                    0)
+                                  0)
+                              (= what "pending-migration")
+                                (let [m (module-named modules (arg-str r 2))]
+                                  (when (primitive/code-list? (first-own-form m))
+                                    (say (first-own-form m) a
+                                         ["live: the migration " (arg-str r 1) " did not land: "
+                                          (first-line (arg-str r 3))])
+                                    0)
+                                  0)
+                              :else 0)))
+                    0)
+                  0))
+              0))
+          0)
+        0)))
+  `0)
+
+(checker gap)

@@ -14,7 +14,7 @@
 (import "coil.thread" :as thread)
 (import "coil.str" :use *)
 (import "coil.io" :use *)
-(import "coil.fmt" :use [Display])
+(import "coil.fmt" :use [Display Debug])
 (import "coil.os" :as os)
 (import "coil.time" :as time)
 (import "coil.slice" :use [subslice])
@@ -76,14 +76,93 @@
         set-notice!
         last-report
         held
-        answer)
+        answer-text
+        printer-of
+        show-text
+        show-display
+        show-debug
+        null?
+        deref
+        shown
+        show-more
+        show-address)
 
-;;; Write VALUE to OUT as `{}` prints it: the value of an expression sent over
-;;; nREPL.
-(defn answer [(T Display)] [(out (ptr StrBuf)) (value T)] (-> i64)
+;;; Write TEXT to OUT: the source of the printer live made for the value of an
+;;; expression (`printer-of`).
+(defn answer-text [(out (ptr StrBuf)) (text (slice u8))] (-> i64)
+  (push-str! out text)
+  0)
+
+;;; The source of a printer for VALUE's type: what an expression whose value
+;;; has no `Display` is written with. It is never called: live's transform
+;;; puts the printer's source, as a string, where the call is, from the type
+;;; the checker inferred for VALUE, and VALUE is not evaluated.
+(defn printer-of [T] [(value T)] (-> (slice u8))
+  (panic "live: printer-of runs only as live's transform rewrites it, and this call was not rewritten"))
+
+;;; The pieces a printer is made of: TEXT as it is, a value as `{}` prints it,
+;;; and one as `{:?}` prints it.
+(defn show-text [(out (ptr StrBuf)) (text (slice u8))] (-> i64)
+  (push-str! out text)
+  0)
+
+(defn show-display [(T Display)] [(out (ptr StrBuf)) (value T)] (-> i64)
   (let [(mut w) (primitive/zeroed Writer)]
     (fmt (StrBuf::writer (mut w) out) "{}" value)
     0))
+
+(defn show-debug [(T Debug)] [(out (ptr StrBuf)) (value T)] (-> i64)
+  (let [(mut w) (primitive/zeroed Writer)]
+    (fmt (StrBuf::writer (mut w) out) "{:?}" value)
+    0))
+
+;;; How many of a list's N elements a printer writes, when it writes at most
+;;; LIMIT of them (a negative LIMIT, all of them).
+(defn shown [(limit i64) (n i64)] (-> i64)
+  (if (or (< limit 0) (<= n limit)) n limit))
+
+;;; Write to OUT how many of a list's N elements a printer that writes at most
+;;; LIMIT of them left out, when it left out any: ` … 7 more` after the
+;;; elements it wrote.
+(defn show-more [(out (ptr StrBuf)) (limit i64) (n i64)] (-> i64)
+  (let [written (shown limit n)]
+    (when (< written n)
+      (when (> written 0) (push-str! out " ") 0)
+      (push-str! out "… ")
+      (push-i64! out (- n written))
+      (push-str! out " more")
+      0)
+    0))
+
+;;; Write to OUT where P points, in hexadecimal (`0x10a3c`), or `null`: a
+;;; pointer inside a value, which a printer does not follow, as it may point
+;;; at nothing the program still has.
+(defn show-address [T] [(out (ptr StrBuf)) (p (ptr T))] (-> i64)
+  (let [n (primitive/cast i64 p)]
+    (if (= n 0)
+        (push-str! out "null")
+        (let [(mut digits) (StrBuf::new (alloc/malloc-allocator))
+              (mut rest) n]
+          (loop
+            (let [d (& (load rest) 15)]
+              (push-str! (mut digits) (subslice "0123456789abcdef" d (+ d 1)))
+              (set! rest (>> (load rest) 4))
+              (when (= (load rest) 0) (break))))
+          (push-str! out "0x")
+          (let [ds (str (load digits))]
+            (for [i 0 (len ds)]
+              (push-str! out (subslice ds (- (- (len ds) i) 1) (- (len ds) i)))))
+          (free! (mut digits))
+          0))
+    0))
+
+;;; Whether P points at nothing, and what it points at: a printer looks
+;;; through a pointer to the struct or sum it points at.
+(defn null? [T] [(p (ptr T))] (-> bool)
+  (= (primitive/cast i64 p) 0))
+
+(defn deref [T] [(p (ptr T))] (-> T)
+  (primitive/load p))
 
 ;;; What CELL holds, as a function of LIKE's type. A cell holds a code address,
 ;;; untyped. A stub passes a pointer to itself as LIKE: the cell holds a

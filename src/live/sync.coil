@@ -1,0 +1,634 @@
+;;; Keeping a running program with the files it is written in.
+;;;
+;;; A file is a way for a client to name forms: when it is saved, the forms the
+;;; save touched are sent to the program as one edit, as a person at an editor
+;;; would send them. live itself never sees a file. This module is the part of
+;;; that client which decides what a save touched, and it decides it the way
+;;; Jimmy chose (pad live-coil-2-dev-workflow, 2026-11-22): from the text the
+;;; file had when it was last in step with the program.
+;;;
+;;; What the program has of a file is kept as the text of each of the file's
+;;; top-level forms that the program has, and what each defines (`Tracked`).
+;;; It is never compiled, and nothing is spliced into it: a form of the file is
+;;; sent when the program does not have its text, and a definition the file no
+;;; longer has is deleted. The file is read by Coil's own reader
+;;; (`coil.reader`), the one the compiler reads it with.
+(module live.sync)
+(import "coil.alloc" :as alloc :use [Allocator])
+(import "coil.primitive" :as primitive)
+(import "coil.slice" :use *)
+(import "coil.str" :use *)
+(import "coil.arraylist" :use *)
+(import "coil.reader" :as reader)
+(import "coil.scratch" :use [ScratchArena])
+
+(export imports?
+        FormKind
+        Module
+        Import
+        Named
+        Impl
+        Other
+        Form
+        Read
+        Readable
+        Unreadable
+        read-forms
+        free-forms!
+        Tracked
+        tracked-new
+        tracked-free!
+        tracked-count
+        tracked-text
+        Plan
+        plan
+        plan-free!
+        PlanProblem
+        Planned
+        NotRead
+        ModuleChanged
+        NoModule
+        land!)
+
+; ---- a file's top-level forms ---------------------------------------------------
+
+;;; What a top-level form is to the program: the file's `module` form, an
+;;; `import` or `export`, a definition by a name (`defn`, `defstruct`, `def`,
+;;; `const`, `extern`, …), an `impl`, or something else (a `derive`, a macro's
+;;; call).
+(defsum FormKind
+  (Module [])
+  (Import [])
+  (Named [])
+  (Impl [])
+  (Other []))
+
+;;; A top-level form of a file. LO and HI are its bytes in the file; LINE and
+;;; COLUMN where it begins, as Coil counts them (from 1, the column in bytes).
+;;; KEY is what it defines: a module's or a definition's name, an impl's header
+;;; (`impl Show Point`), for an import the module it imports, "" for an
+;;; export, and for anything else what it is called (`other-key`: `derive Eq
+;;; Status`). BOUND is whether it is a definition Coil holds
+;;; static, which live leaves as it is written (`live/live-defn?`): a `defn*`,
+;;; a `defn` with a calling convention of its own, a macro. live does not give
+;;; a running program another one of those: what was compiled against it
+;;; calls it directly and would keep the one it has (a C caller holds a `:cc`
+;;; function's address, and a macro's uses are expanded already), so the
+;;; program keeps it until it restarts. SHAPE is the form as Coil's reader
+;;; reads it (`shape-of`), whatever its spacing and comments: a save changed a
+;;; form when its shape changed.
+(defstruct Form
+  [(lo i64)
+   (hi i64)
+   (line i64)
+   (column i64)
+   (kind FormKind)
+   (key (slice u8))
+   (bound bool)
+   (shape (slice u8) :default "")])
+
+;;; A file read: its forms in order, or why the reader refused it, with the
+;;; line and column the reader's diagnostic is at.
+(defsum Read
+  (Readable [(forms (ArrayList Form))])
+  (Unreadable [(message (slice u8)) (line i64) (column i64)]))
+
+(defn head-is? [(x (ptr reader/Sexp)) (name (slice u8))] (-> bool)
+  (and (reader/sexp-list? x)
+       (> (reader/sexp-count x) 0)
+       (reader/sexp-sym? (reader/sexp-nth x 0))
+       (= (reader/sexp-sym (reader/sexp-nth x 0)) name)))
+
+(defn text-of [(text (slice u8)) (x (ptr reader/Sexp))] (-> (slice u8))
+  (subslice text (.lo x) (.hi x)))
+
+;;; Whether X is a method of an impl, `(NAME [PARAMS…] (-> RET) BODY…)`, as
+;;; live itself tells one (`live/method-form?`).
+(defn method? [(x (ptr reader/Sexp))] (-> bool)
+  (and (reader/sexp-list? x)
+       (>= (reader/sexp-count x) 3)
+       (reader/sexp-sym? (reader/sexp-nth x 0))
+       (reader/sexp-vec? (reader/sexp-nth x 1))
+       (let [ret (reader/sexp-nth x 2)]
+         (and (reader/sexp-list? ret)
+              (> (reader/sexp-count ret) 0)
+              (reader/sexp-sym? (reader/sexp-nth ret 0))
+              (= (reader/sexp-sym (reader/sexp-nth ret 0)) "->")))))
+
+;;; An impl's header, as live keys its methods (`live/method-key`): its type
+;;; parameters when it has them, its trait when it has one, and its type, each
+;;; as written, with a space between.
+(defn impl-key [(a (dyn Allocator)) (text (slice u8)) (x (ptr reader/Sexp))] (-> (slice u8))
+  (let [n (reader/sexp-count x)
+        at (if (and (> n 1) (reader/sexp-vec? (reader/sexp-nth x 1))) 2 1)
+        inherent (or (>= (+ at 1) n) (method? (reader/sexp-nth x (+ at 1))))
+        end (+ at (if inherent 1 2))
+        (mut out) (StrBuf::new a)]
+    (push-str! (mut out) "impl")
+    (for [i 1 (if (> end n) n end)]
+      (push-str! (mut out) " ")
+      (push-str! (mut out) (text-of text (reader/sexp-nth x i))))
+    (finish! (mut out))))
+
+(defn copy [(a (dyn Allocator)) (text (slice u8))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (push-str! (mut out) text)
+    (finish! (mut out))))
+
+;;; What a form that names nothing (a `derive`, a macro's call) is called: its
+;;; head and arguments as written, each list among them as its head and `…`,
+;;; so `(derive (Debug (variant …)) Event)` is `derive (Debug …) Event`. At
+;;; most four arguments are named, then `…`.
+(defn other-key [(a (dyn Allocator)) (text (slice u8)) (x (ptr reader/Sexp))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)
+        n (reader/sexp-count x)]
+    (for [i 0 (if (> n 5) 5 n)]
+      (when (> i 0) (push-str! (mut out) " ") 0)
+      (let [y (reader/sexp-nth x i)]
+        (if (or (reader/sexp-list? y) (reader/sexp-vec? y))
+            (do
+              (push-str! (mut out) (if (reader/sexp-vec? y) "[" "("))
+              (when (and (> (reader/sexp-count y) 0)
+                         (not (or (reader/sexp-list? (reader/sexp-nth y 0))
+                                  (reader/sexp-vec? (reader/sexp-nth y 0)))))
+                (push-str! (mut out) (text-of text (reader/sexp-nth y 0)))
+                (when (> (reader/sexp-count y) 1) (push-str! (mut out) " ") 0)
+                0)
+              (when (or (> (reader/sexp-count y) 1)
+                        (and (= (reader/sexp-count y) 1)
+                             (or (reader/sexp-list? (reader/sexp-nth y 0))
+                                 (reader/sexp-vec? (reader/sexp-nth y 0)))))
+                (push-str! (mut out) "…")
+                0)
+              (push-str! (mut out) (if (reader/sexp-vec? y) "]" ")"))
+              0)
+            (do (push-str! (mut out) (text-of text y)) 0))))
+    (when (> n 5) (push-str! (mut out) " …") 0)
+    (finish! (mut out))))
+
+(defn named-head? [(head (slice u8))] (-> bool)
+  (or (starts-with head "def") (or (= head "const") (= head "extern"))))
+
+;;; Whether S ends with SUFFIX.
+(defn suffix? [(s (slice u8)) (suffix (slice u8))] (-> bool)
+  (and (>= (len s) (len suffix))
+       (= (subslice s (- (len s) (len suffix)) (len s)) suffix)))
+
+;;; Whether X names the type `Code`, as written or qualified.
+(defn code-type? [(x (ptr reader/Sexp))] (-> bool)
+  (and (reader/sexp-sym? x)
+       (let [s (reader/sexp-sym x)]
+         (or (= s "Code") (suffix? s "/Code") (suffix? s ".Code")))))
+
+;;; Whether X, a `defn`, is a macro: a function that returns `Code` or takes
+;;; it, as Coil's own macros are (`coil guide`). Its return is the first list
+;;; after its name headed `->`, and its parameters the vector just before it.
+(defn macro-form? [(x (ptr reader/Sexp))] (-> bool)
+  (let [(mut ret) -1]
+    (for [i 2 (reader/sexp-count x)]
+      (let [y (reader/sexp-nth x i)]
+        (when (and (< (load ret) 0)
+                   (reader/sexp-list? y)
+                   (> (reader/sexp-count y) 1)
+                   (reader/sexp-sym? (reader/sexp-nth y 0))
+                   (= (reader/sexp-sym (reader/sexp-nth y 0)) "->"))
+          (set! ret i)
+          0)))
+    (if (< (load ret) 3)
+        false
+        (let [params (reader/sexp-nth x (- (load ret) 1))
+              (mut takes) false]
+          (when (reader/sexp-vec? params)
+            (for [i 0 (reader/sexp-count params)]
+              (let [p (reader/sexp-nth params i)]
+                (when (and (reader/sexp-list? p)
+                           (= (reader/sexp-count p) 2)
+                           (code-type? (reader/sexp-nth p 1)))
+                  (set! takes true)
+                  0)))
+            0)
+          (or (load takes)
+              (code-type? (reader/sexp-nth (reader/sexp-nth x (load ret)) 1)))))))
+
+;;; Whether X, a definition whose head is HEAD, is one Coil holds static and
+;;; live leaves as written: a `defn*`, a macro (`macro-form?`), or a `defn`
+;;; whose options (keywords and their values, after its name) give it a `:cc`.
+(defn bound-form? [(head (slice u8)) (x (ptr reader/Sexp))] (-> bool)
+  (cond (= head "defn*") true
+        (and (= head "defn") (macro-form? x)) true
+        (= head "defn")
+          (let [(mut at) 2
+                (mut found) false]
+            (loop
+              (if (and (< (+ (load at) 1) (reader/sexp-count x))
+                       (reader/sexp-kw? (reader/sexp-nth x (load at))))
+                  (do
+                    (when (= (reader/sexp-kw (reader/sexp-nth x (load at))) "cc")
+                      (set! found true)
+                      0)
+                    (set! at (+ (load at) 2)))
+                  (break)))
+            (load found))
+        :else false))
+
+;;; X, a form Coil's reader read from TEXT, as the reader sees it: its atoms
+;;; and lists, one space between, so two spellings of one form (spacing, line
+;;; breaks, comments) have one shape. A string is its length and bytes.
+(defn push-shape! [(out (ptr StrBuf)) (text (slice u8)) (x (ptr reader/Sexp))] (-> i64)
+  (cond (reader/sexp-list? x)
+          (do
+            (push-str! out "(")
+            (for [i 0 (reader/sexp-count x)]
+              (when (> i 0) (push-str! out " ") 0)
+              (push-shape! out text (reader/sexp-nth x i)))
+            (push-str! out ")")
+            0)
+        (reader/sexp-vec? x)
+          (do
+            (push-str! out "[")
+            (for [i 0 (reader/sexp-count x)]
+              (when (> i 0) (push-str! out " ") 0)
+              (push-shape! out text (reader/sexp-nth x i)))
+            (push-str! out "]")
+            0)
+        :else
+          (match (.kind x)
+            (reader/KInt [v] (do (push-i64! out v) 0))
+            (reader/KFloat [bits] (do (push-str! out "#f") (push-i64! out bits) 0))
+            (reader/KSym [s] (do (push-str! out s) 0))
+            (reader/KKw [s] (do (push-str! out ":") (push-str! out s) 0))
+            (reader/KStr [s] (do (push-str! out "\"") (push-i64! out (len s)) (push-str! out ":")
+                                 (push-str! out s) 0))
+            (reader/KCStr [s] (do (push-str! out "c\"") (push-i64! out (len s)) (push-str! out ":")
+                                  (push-str! out s) 0))
+            (_ (do (push-str! out (subslice text (.lo x) (.hi x))) 0)))))
+
+(defn shape-of [(a (dyn Allocator)) (text (slice u8)) (x (ptr reader/Sexp))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (push-shape! (mut out) text x)
+    (finish! (mut out))))
+
+(defn form-of [(a (dyn Allocator)) (text (slice u8)) (x (ptr reader/Sexp))
+               (line i64) (column i64)] (-> Form)
+  (let [(mut f) (form-kind-of a text x line column)]
+    (set! (.shape f) (shape-of a text x))
+    (load f)))
+
+(defn form-kind-of [(a (dyn Allocator)) (text (slice u8)) (x (ptr reader/Sexp))
+                    (line i64) (column i64)] (-> Form)
+  (let [head (if (and (reader/sexp-list? x)
+                      (> (reader/sexp-count x) 0)
+                      (reader/sexp-sym? (reader/sexp-nth x 0)))
+                 (reader/sexp-sym (reader/sexp-nth x 0))
+                 "")
+        named (and (> (reader/sexp-count x) 1)
+                   (reader/sexp-sym? (reader/sexp-nth x 1)))]
+    (cond (and (= head "module") named)
+            (Form :lo (.lo x) :hi (.hi x) :line line :column column :kind (Module)
+                  :key (copy a (reader/sexp-sym (reader/sexp-nth x 1))) :bound false)
+          (and (= head "import") (> (reader/sexp-count x) 1) (reader/sexp-str? (reader/sexp-nth x 1)))
+            (Form :lo (.lo x) :hi (.hi x) :line line :column column :kind (Import)
+                  :key (copy a (reader/sexp-str (reader/sexp-nth x 1))) :bound false)
+          (or (= head "import") (= head "export"))
+            (Form :lo (.lo x) :hi (.hi x) :line line :column column :kind (Import)
+                  :key (copy a "") :bound false)
+          (and (named-head? head) named)
+            (Form :lo (.lo x) :hi (.hi x) :line line :column column :kind (Named)
+                  :key (copy a (reader/sexp-sym (reader/sexp-nth x 1)))
+                  :bound (bound-form? head x))
+          (and (= head "impl") (> (reader/sexp-count x) 1))
+            (Form :lo (.lo x) :hi (.hi x) :line line :column column :kind (Impl)
+                  :key (impl-key a text x) :bound false)
+          :else
+            (Form :lo (.lo x) :hi (.hi x) :line line :column column :kind (Other)
+                  :key (if (reader/sexp-list? x) (other-key a text x) (copy a (text-of text x)))
+                  :bound false))))
+
+;;; Read TEXT, a file, with Coil's reader: its top-level forms in order, each
+;;; with where it is and what it defines. The forms' keys belong to A
+;;; (`free-forms!`).
+(defn read-forms [(a (dyn Allocator)) (text (slice u8))] (-> Read)
+  ; the reader's tree is needed only while the forms are taken from it
+  (let [arena (primitive/alloc-stack ScratchArena)
+        scratch (ScratchArena::allocator (ScratchArena::init arena a))]
+    (let [result
+            (match (reader/read-all scratch text 0)
+              (Err [d]
+                   (let [at (if (< (.lo d) 0) 0 (.lo d))
+                         (mut line) 1
+                         (mut start) 0]
+                     (for [i 0 (if (> at (len text)) (len text) at)]
+                       (when (= (cast i64 (get text i)) 10)
+                         (set! line (+ (load line) 1))
+                         (set! start (+ i 1))
+                         0))
+                     (Unreadable (copy a (.msg d)) (load line) (+ (- at (load start)) 1))))
+              (Ok [items]
+                  (let [(mut forms) (ArrayList::new [Form] a)
+                        (mut line) 1
+                        (mut start) 0
+                        (mut at) 0]
+                    (for [k 0 (len (load items))]
+                      (let [x (elem items k)]
+                        ; count the lines up to where X begins
+                        (for [i (load at) (.lo x)]
+                          (when (= (cast i64 (get text i)) 10)
+                            (set! line (+ (load line) 1))
+                            (set! start (+ i 1))
+                            0))
+                        (set! at (.lo x))
+                        (push! (mut forms)
+                               (form-of a text x (load line) (+ (- (.lo x) (load start)) 1)))))
+                    (Readable (load forms)))))]
+      (ScratchArena::close! arena)
+      result)))
+
+(defn free-forms! [(a (dyn Allocator)) (forms (ptr (ArrayList Form)))] (-> i64)
+  (for [i 0 (len (load forms))]
+    (alloc/free a (.key (elem forms i)))
+    (alloc/free a (.shape (elem forms i))))
+  (free! forms)
+  0)
+
+; ---- what the program has of a file -----------------------------------------------
+
+;;; One top-level form the program has: its text, as the file had it when it
+;;; landed, its shape (`shape-of`), and what it defines. All of it is the
+;;; tracker's.
+(defstruct Had
+  [(text (slice u8))
+   (kind FormKind)
+   (key (slice u8))
+   (bound bool)
+   (shape (slice u8))])
+
+;;; A file of the program, as the program has it: PATH, the module the file
+;;; is, and the top-level forms of it the program has. Only `land!` changes it.
+(defstruct Tracked
+  [(path (slice u8))
+   (module (slice u8))
+   (had (ArrayList Had))])
+
+(defn had-of [(a (dyn Allocator)) (text (slice u8)) (f (ptr Form))] (-> Had)
+  (Had :text (copy a (subslice text (.lo f) (.hi f)))
+       :kind (.kind f)
+       :key (copy a (.key f))
+       :bound (.bound f)
+       :shape (copy a (.shape f))))
+
+(defn had-free! [(a (dyn Allocator)) (h (ptr Had))] (-> i64)
+  (alloc/free a (.text h))
+  (alloc/free a (.key h))
+  (alloc/free a (.shape h))
+  0)
+
+;;; The program has PATH as TEXT: the file was built into it as TEXT, or its
+;;; whole module was sent from TEXT. Answers the tracker, or why TEXT is not a
+;;; module's file.
+(defn tracked-new [(a (dyn Allocator)) (path (slice u8)) (text (slice u8))]
+  (-> (Result Tracked (slice u8)))
+  (match (read-forms a text)
+    (Unreadable [message line column]
+                (do (alloc/free a message)
+                    (Err "the file does not read")))
+    (Readable [read]
+              (let [(mut forms) read
+                    (mut had) (ArrayList::new [Had] a)
+                    (mut module) ""]
+                (for [i 0 (len forms)]
+                  (let [f (elem (mut forms) i)]
+                    (match (.kind f)
+                      (Module [] (when (= (len (load module)) 0)
+                                   (set! module (copy a (.key f)))
+                                   0))
+                      (_ 0))
+                    (push! (mut had) (had-of a text f))))
+                (free-forms! a (mut forms))
+                (if (= (len (load module)) 0)
+                    (do
+                      (for [i 0 (len had)] (had-free! a (elem (mut had) i)))
+                      (free! (mut had))
+                      (Err "the file has no (module …) form"))
+                    (Ok (Tracked :path (copy a path) :module (load module) :had (load had))))))))
+
+(defn tracked-free! [(a (dyn Allocator)) (t (ptr Tracked))] (-> i64)
+  (for [i 0 (len (.had t))] (had-free! a (elem (mut (.had t)) i)))
+  (free! (mut (.had t)))
+  (alloc/free a (.path t))
+  (alloc/free a (.module t))
+  0)
+
+(defn tracked-count [(t (ptr Tracked))] (-> i64)
+  (len (.had t)))
+
+(defn tracked-text [(t (ptr Tracked)) (i i64)] (-> (slice u8))
+  (.text (elem (mut (.had t)) i)))
+
+; ---- what a save touched ------------------------------------------------------------
+
+;;; What to send so the program has a file as its text is now.
+;;;
+;;; - TOUCHED: the forms of the text the program does not have, in the file's
+;;;   order (indexes into FORMS). Each is sent as it is written.
+;;; - DELETES: the names of definitions the program has from this file that the
+;;;   text no longer defines: each is a `(live/delete NAME)`.
+;;; - KEPT: what the program has from this file that the text does not, and
+;;;   that no edit can take away (an impl, a `derive`, a macro's call, a bound
+;;;   definition), as indexes into the tracker. The program keeps it until it
+;;;   is started again.
+;;; - RESTART: the forms of the text that change a bound definition the
+;;;   program has (a `defn*` such as `main`, a macro), as indexes into FORMS.
+;;;   They are not sent: the program keeps the one it has, and runs the new one
+;;;   once it is started again.
+;;; - MATCHED: for each form the program has, whether the text still has it.
+(defstruct Plan
+  [(forms (ArrayList Form))
+   (touched (ArrayList i64))
+   (deletes (ArrayList (slice u8)))
+   (kept (ArrayList i64))
+   (restart (ArrayList i64))
+   (matched (ArrayList bool))])
+
+(defsum PlanProblem
+  (Planned [(p Plan)])
+  ;; the text does not read: nothing can be sent until it does
+  (NotRead [(message (slice u8)) (line i64) (column i64)])
+  ;; the file's `module` form names another module than the program has it as
+  (ModuleChanged [(was (slice u8)) (now (slice u8))])
+  ;; the text has no `module` form
+  (NoModule []))
+
+(defn key-touched? [(text (slice u8)) (p (ptr Plan)) (key (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (len (.touched p))]
+      (when (= (.key (elem (mut (.forms p)) (get (.touched p) i))) key)
+        (set! found true)
+        0))
+    (load found)))
+
+;;; Whether P's text imports the module MODULE: an edit of the module the file
+;;; is comes after one of MODULE in a submission, as the file is read after it.
+(defn imports? [(p (ptr Plan)) (module (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (len (.forms p))]
+      (let [f (elem (mut (.forms p)) i)]
+        (match (.kind f)
+          (Import [] (when (= (.key f) module) (set! found true) 0))
+          (_ 0))))
+    (load found)))
+
+;;; What to send so the program, which has T, has the file as TEXT now.
+(defn plan [(a (dyn Allocator)) (t (ptr Tracked)) (text (slice u8))] (-> PlanProblem)
+  (match (read-forms a text)
+    (Unreadable [message line column] (NotRead message line column))
+    (Readable [read]
+      (let [(mut forms) read
+            (mut module) ""
+            (mut matched) (ArrayList::new [bool] a)
+            (mut touched) (ArrayList::new [i64] a)]
+        (for [i 0 (len (.had t))] (push! (mut matched) false))
+        (for [i 0 (len forms)]
+          (let [f (elem (mut forms) i)
+                (mut found) -1]
+            (match (.kind f)
+              (Module [] (when (= (len (load module)) 0) (set! module (.key f)) 0))
+              (_ 0))
+            ; a form the program has as it is written now: one of the program's
+            ; forms that reads as this one does (its shape: spacing and
+            ; comments aside), not already the match of another
+            (for [k 0 (len (.had t))]
+              (when (and (< (load found) 0)
+                         (not (get matched k))
+                         (= (.shape (elem (mut (.had t)) k)) (.shape f)))
+                (set! found k)
+                0))
+            (if (>= (load found) 0)
+                (set! (mut matched) (load found) true)
+                (push! (mut touched) i))))
+        (cond (= (len (load module)) 0)
+                (do (free! (mut matched)) (free! (mut touched)) (free-forms! a (mut forms))
+                    (NoModule))
+              (!= (load module) (.module t))
+                (let [now (copy a (load module))]
+                  (free! (mut matched)) (free! (mut touched)) (free-forms! a (mut forms))
+                  (ModuleChanged (.module t) now))
+              :else
+                (let [(mut p) (Plan :forms (load forms)
+                                    :touched (ArrayList::new [i64] a)
+                                    :deletes (ArrayList::new [(slice u8)] a)
+                                    :kept (ArrayList::new [i64] a)
+                                    :restart (ArrayList::new [i64] a)
+                                    :matched (load matched))]
+                  ; a changed bound definition is not sent: live does not give
+                  ; the program another (`Form`), so it keeps the one it has
+                  (for [j 0 (len touched)]
+                    (let [i (get touched j)
+                          (mut had) -1]
+                      (match (.kind (elem (mut (.forms p)) i))
+                        (Named []
+                               (for [k 0 (len (.had t))]
+                                 (let [h (elem (mut (.had t)) k)]
+                                   (when (and (< (load had) 0)
+                                              (not (get (.matched p) k))
+                                              (= (.key h) (.key (elem (mut (.forms p)) i)))
+                                              (match (.kind h) (Named [] true) (_ false)))
+                                     (set! had k)
+                                     0))))
+                        (_ 0))
+                      (if (and (>= (load had) 0)
+                               (or (.bound (elem (mut (.forms p)) i))
+                                   (.bound (elem (mut (.had t)) (load had)))))
+                          (do (set! (mut (.matched p)) (load had) true)
+                              (push! (mut (.restart p)) i))
+                          (push! (mut (.touched p)) i))))
+                  (free! (mut touched))
+                  ; what the program has that the text has not
+                  (for [k 0 (len (.had t))]
+                    (when (not (get (.matched p) k))
+                      (let [h (elem (mut (.had t)) k)]
+                        (match (.kind h)
+                          ; a module form that is gone or moved: the module is
+                          ; the one the file says (checked above)
+                          (Module [] 0)
+                          ; an import stays in the program's module, and does
+                          ; no harm there
+                          (Import [] 0)
+                          (Named []
+                                 (cond (key-touched? text (mut p) (.key h)) 0
+                                       ; no edit can take a bound definition away
+                                       (.bound h) (do (push! (mut (.kept p)) k) 0)
+                                       (any-delete? (mut p) (.key h)) 0
+                                       :else (do (push! (mut (.deletes p)) (.key h)) 0)))
+                          (Impl []
+                                (when (not (key-touched? text (mut p) (.key h)))
+                                  (push! (mut (.kept p)) k)
+                                  0))
+                          (Other [] (do (push! (mut (.kept p)) k) 0))))
+                      0))
+                  (Planned (load p))))))))
+
+(defn any-delete? [(p (ptr Plan)) (name (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (len (.deletes p))]
+      (when (= (get (.deletes p) i) name) (set! found true) 0))
+    (load found)))
+
+(defn plan-free! [(a (dyn Allocator)) (p (ptr Plan))] (-> i64)
+  (free-forms! a (mut (.forms p)))
+  (free! (mut (.touched p)))
+  ; the names are the tracker's
+  (free! (mut (.deletes p)))
+  (free! (mut (.kept p)))
+  (free! (mut (.restart p)))
+  (free! (mut (.matched p)))
+  0)
+
+; ---- what landed ----------------------------------------------------------------------
+
+;;; Take out of T each form it has, that P did not match, and whose key is KEY:
+;;; a definition the program now has another way, or no longer has.
+(defn drop-key! [(a (dyn Allocator)) (t (ptr Tracked)) (p (ptr Plan)) (key (slice u8))]
+  (-> i64)
+  (let [(mut k) 0]
+    (loop
+      (when (>= (load k) (len (.had t))) (break))
+      (let [h (elem (mut (.had t)) (load k))]
+        (if (and (not (get (.matched p) (load k)))
+                 (> (len (.key h)) 0)
+                 (= (.key h) key)
+                 (match (.kind h) (Named [] true) (Impl [] true) (_ false)))
+            ; swap the last into its place: the tracker is a set of forms
+            (let [last (- (len (.had t)) 1)]
+              (had-free! a h)
+              (set! (mut (.had t)) (load k) (get (.had t) last))
+              (set! (mut (.matched p)) (load k) (get (.matched p) last))
+              (pop! (mut (.had t)))
+              (pop! (mut (.matched p)))
+              0)
+            (set! k (+ (load k) 1)))))
+    0))
+
+;;; The program now has the touched forms of P that LANDED says (one flag per
+;;; touched form, in P's order) and has deleted the names DELETED says (one
+;;; flag per delete), from the file whose text is TEXT. Changes T to say so.
+(defn land! [(a (dyn Allocator))
+             (t (ptr Tracked))
+             (text (slice u8))
+             (p (ptr Plan))
+             (landed (slice bool))
+             (deleted (slice bool))] (-> i64)
+  (for [i 0 (len (.touched p))]
+    (when (get landed i)
+      (let [f (elem (mut (.forms p)) (get (.touched p) i))]
+        (match (.kind f)
+          (Named [] (drop-key! a t p (.key f)))
+          (Impl [] (drop-key! a t p (.key f)))
+          (_ 0))
+        (push! (mut (.had t)) (had-of a text f))
+        (push! (mut (.matched p)) true))
+      0))
+  (for [i 0 (len (.deletes p))]
+    (when (get deleted i)
+      (drop-key! a t p (get (.deletes p) i))
+      0))
+  0)

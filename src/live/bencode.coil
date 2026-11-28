@@ -1,6 +1,8 @@
 ;;; The part of bencode nREPL uses (SPEC.md A3). A request is a dictionary whose
-;;; keys and values are byte strings; a reply is a dictionary of strings and one
-;;; list of strings, its status.
+;;; keys are byte strings and whose values are any bencode: a byte string, an
+;;; integer (an `eval`'s `line` and `column`), or a list or dictionary, which
+;;; this server reads past. A reply is a dictionary of strings and one list of
+;;; strings, its status.
 (module live.bencode)
 (import "coil.alloc" :use [Allocator])
 (import "coil.primitive" :as primitive)
@@ -17,16 +19,24 @@
         reply-ops!
         reply-finish!)
 
-;;; The keys of a request this server reads. A key it does not read is skipped.
+;;; The keys of a request this server reads. A key it does not read is skipped,
+;;; whatever its value. `file`, `line` and `column` say where an `eval`'s code
+;;; is written; a `line` or `column` the request does not give is 0.
+;;; `print-length` is how many elements of a list an `eval`'s value prints
+;;; (-1 all of them), when the request says.
 (defstruct Request
   [(id (slice u8))
    (session (slice u8))
    (op (slice u8))
    (code (slice u8))
-   (ns (slice u8))])
+   (ns (slice u8))
+   (file (slice u8))
+   (line i64)
+   (column i64)
+   (print-length (Option i64))])
 
 (defn request-empty [] (-> Request)
-  (Request :id "" :session "" :op "" :code "" :ns ""))
+  (Request :id "" :session "" :op "" :code "" :ns "" :file "" :line 0 :column 0 :print-length (None)))
 
 ; What reading a string left in the cursor when it could not: the input stops
 ; before the string ends, or is not bencode.
@@ -80,8 +90,88 @@
         (= key "op") (set! (.op request) value)
         (= key "code") (set! (.code request) value)
         (= key "ns") (set! (.ns request) value)
+        (= key "file") (set! (.file request) value)
         :else 0)
   0)
+
+(defn request-set-integer! [(request (ptr Request)) (key (slice u8)) (value i64)]
+  (-> i64)
+  (cond (= key "line") (set! (.line request) value)
+        (= key "column") (set! (.column request) value)
+        (= key "print-length") (set! (.print-length request) (Some value))
+        :else 0)
+  0)
+
+;;; The integer at CURSOR (`iNUMBERe`, NUMBER perhaps negative), which is moved
+;;; past it. When it cannot be read the cursor is INCOMPLETE or MALFORMED and
+;;; the answer is 0. `-0` and a number that does not fit are not bencode.
+(defn decode-integer [(input (slice u8)) (cursor (ptr i64))] (-> i64)
+  (store! cursor (+ (load cursor) 1))
+  (let [negative (and (< (load cursor) (len input))
+                      (= (cast i64 (get input (load cursor))) 45))]
+    (when negative (store! cursor (+ (load cursor) 1)) 0)
+    (let [start (load cursor)
+          n (decimal input cursor)]
+      (cond (and (< n 0) (>= (load cursor) (len input))) (do (store! cursor INCOMPLETE) 0)
+            (< n 0) (do (store! cursor MALFORMED) 0)
+            (>= (load cursor) (len input)) (do (store! cursor INCOMPLETE) 0)
+            (!= (cast i64 (get input (load cursor))) 101) (do (store! cursor MALFORMED) 0)
+            (and negative (= n 0)) (do (store! cursor MALFORMED) 0)
+            :else
+              (do
+                (store! cursor (+ (load cursor) 1))
+                (if negative (- 0 n) n))))))
+
+;;; How deep a value of a request may nest lists and dictionaries. A request is
+;;; read on the server's stack; one nested deeper is not served.
+(const DEEPEST 32)
+
+;;; Move CURSOR past the value at it, of any kind. When it cannot be read the
+;;; cursor is INCOMPLETE or MALFORMED.
+(defn skip-value [(input (slice u8)) (cursor (ptr i64)) (depth i64)] (-> i64)
+  (if (>= (load cursor) (len input))
+      (do (store! cursor INCOMPLETE) 0)
+      (let [head (cast i64 (get input (load cursor)))]
+        (cond (= head 105) (do (decode-integer input cursor) 0)
+              (and (>= head 48) (<= head 57)) (do (decode-string input cursor) 0)
+              (or (= head 108) (= head 100))
+                (if (>= depth DEEPEST)
+                    (do (store! cursor MALFORMED) 0)
+                    (do
+                      (store! cursor (+ (load cursor) 1))
+                      (loop
+                        (cond (>= (load cursor) (len input))
+                                (do (store! cursor INCOMPLETE) (break))
+                              (= (cast i64 (get input (load cursor))) 101)
+                                (do (store! cursor (+ (load cursor) 1)) (break))
+                              :else
+                                (do
+                                  ; a dictionary's key is a byte string
+                                  (when (= head 100)
+                                    (decode-string input cursor)
+                                    0)
+                                  (when (>= (load cursor) 0)
+                                    (skip-value input cursor (+ depth 1))
+                                    0)
+                                  (when (< (load cursor) 0) (break))
+                                  0)))
+                      0))
+              :else (do (store! cursor MALFORMED) 0)))))
+
+;;; Read the value at CURSOR into REQUEST under KEY: a byte string or an
+;;; integer the request has a place for, and anything else read past.
+(defn decode-value! [(input (slice u8)) (cursor (ptr i64)) (request (ptr Request))
+                     (key (slice u8))] (-> i64)
+  (let [head (if (< (load cursor) (len input)) (cast i64 (get input (load cursor))) -1)]
+    (cond (and (>= head 48) (<= head 57))
+            (let [value (decode-string input cursor)]
+              (when (>= (load cursor) 0) (request-set! request key value) 0)
+              0)
+          (= head 105)
+            (let [value (decode-integer input cursor)]
+              (when (>= (load cursor) 0) (request-set-integer! request key value) 0)
+              0)
+          :else (skip-value input cursor 0))))
 
 ;;; Read one request from the start of INPUT into REQUEST. Answers how many
 ;;; bytes it took, 0 when INPUT does not hold a whole request yet, or -1 when
@@ -101,11 +191,11 @@
                         (let [key (decode-string input (mut cursor))]
                           (when (< (load cursor) 0)
                             (break :result (if (= (load cursor) INCOMPLETE) 0 -1)))
-                          (let [value (decode-string input (mut cursor))]
-                            (when (< (load cursor) 0)
-                              (break :result
-                                     (if (= (load cursor) INCOMPLETE) 0 -1)))
-                            (request-set! request key value)))))
+                          (decode-value! input (mut cursor) request key)
+                          (when (< (load cursor) 0)
+                            (break :result
+                                   (if (= (load cursor) INCOMPLETE) 0 -1)))
+                          0)))
               0))))
 
 ;;; A reply being written: a dictionary, open until `reply-finish!`.

@@ -2,3 +2,5 @@
 build/
 .nrepl-port
 __pycache__/
+.live/
+.dogfood/

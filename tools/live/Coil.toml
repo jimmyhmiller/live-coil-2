@@ -1,0 +1,4 @@
+[package]
+name = "live"
+entry = "src/live_cli.coil"
+source-roots = ["src"]

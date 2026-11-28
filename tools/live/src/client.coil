@@ -1,0 +1,315 @@
+;;; A client of a live program's nREPL server: what `live` asks it.
+;;;
+;;; A request is a dictionary of strings and integers; a reply is a dictionary
+;;; whose values are strings, integers, lists and dictionaries. A request is
+;;; answered by every reply with its `id` until one says `done`; the ones
+;;; before it may carry `err`, what the program said meanwhile (an edit that
+;;; waits for the program's threads says so that way).
+(module live-cli.client)
+(import "coil.alloc" :as alloc :use [Allocator malloc-allocator])
+(import "coil.primitive" :as primitive)
+(import "coil.slice" :use *)
+(import "coil.str" :use *)
+(import "coil.arraylist" :use *)
+(import "coil.fs" :as fs)
+(import "coil.socket" :as socket)
+
+(export Reply
+        Asked
+        Answered
+        Unreachable
+        ask
+        ask-with-integers
+        port-near)
+
+;;; What a request was answered: its value, its error and category when it was
+;;; refused, its statuses, and what was said before it was done.
+(defstruct Reply
+  [(value (slice u8))
+   (err (slice u8))
+   (ex (slice u8))
+   (status (ArrayList (slice u8)))
+   (notes (slice u8))])
+
+(defsum Asked
+  (Answered [(reply Reply)])
+  ;; nothing answered at the port, or it stopped answering: why
+  (Unreachable [(why (slice u8))]))
+
+; ---- bencode ---------------------------------------------------------------------
+
+(defn push-string! [(out (ptr StrBuf)) (text (slice u8))] (-> i64)
+  (push-i64! out (len text))
+  (push-str! out ":")
+  (push-str! out text)
+  0)
+
+;;; One request: KEYS and VALUES alternately in KV, keys in sorted order.
+(defn encode [(a (dyn Allocator)) (kv (slice (slice u8)))] (-> (slice u8))
+  (encode-with-integers a kv []))
+
+;;; Whether the byte string X sorts before Y.
+(defn before? [(x (slice u8)) (y (slice u8))] (-> bool)
+  (block :order
+    (for [i 0 (if (< (len x) (len y)) (len x) (len y))]
+      (let [p (cast i64 (get x i))
+            q (cast i64 (get y i))]
+        (when (!= p q) (break :order (< p q)))))
+    (< (len x) (len y))))
+
+;;; One request: the string entries of KV and the integer entries of INTS, each
+;;; keys and values alternately with keys in sorted order, and an integer's
+;;; value its decimal text (`-1`, `20`), which the caller has checked.
+(defn encode-with-integers [(a (dyn Allocator)) (kv (slice (slice u8))) (ints (slice (slice u8)))]
+  (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)
+        (mut i) 0
+        (mut j) 0]
+    (push-str! (mut out) "d")
+    (loop
+      (cond (and (>= (load i) (len kv)) (>= (load j) (len ints))) (break)
+            (or (>= (load j) (len ints))
+                (and (< (load i) (len kv)) (before? (get kv (load i)) (get ints (load j)))))
+              (do (push-string! (mut out) (get kv (load i)))
+                  (push-string! (mut out) (get kv (+ (load i) 1)))
+                  (set! i (+ (load i) 2)))
+            :else
+              (do (push-string! (mut out) (get ints (load j)))
+                  (push-str! (mut out) "i")
+                  (push-str! (mut out) (get ints (+ (load j) 1)))
+                  (push-str! (mut out) "e")
+                  (set! j (+ (load j) 2)))))
+    (push-str! (mut out) "e")
+    (finish! (mut out))))
+
+; What reading a value left in the cursor when it could not.
+(const INCOMPLETE -2)
+(const MALFORMED -1)
+
+(defn decimal [(input (slice u8)) (cursor (ptr i64))] (-> i64)
+  (let [(mut n) 0
+        (mut digits) 0]
+    (loop
+      (when (>= (load cursor) (len input)) (break))
+      (let [c (cast i64 (get input (load cursor)))]
+        (when (or (< c 48) (> c 57)) (break))
+        (set! n (+ (* (load n) 10) (- c 48)))
+        (set! digits (+ (load digits) 1))
+        (store! cursor (+ (load cursor) 1))))
+    (if (= (load digits) 0) -1 (load n))))
+
+(defn decode-string [(input (slice u8)) (cursor (ptr i64))] (-> (slice u8))
+  (let [n (decimal input cursor)]
+    (cond (< n 0) (do (store! cursor (if (>= (load cursor) (len input)) INCOMPLETE MALFORMED)) "")
+          (>= (load cursor) (len input)) (do (store! cursor INCOMPLETE) "")
+          (!= (cast i64 (get input (load cursor))) 58) (do (store! cursor MALFORMED) "")
+          (> (+ (load cursor) 1 n) (len input)) (do (store! cursor INCOMPLETE) "")
+          :else (let [start (+ (load cursor) 1)]
+                  (store! cursor (+ start n))
+                  (subslice input start (+ start n))))))
+
+;;; Move CURSOR past the value at it; when the value is a list of strings, add
+;;; them to INTO (when it is not null).
+(defn skip [(input (slice u8)) (cursor (ptr i64)) (into (ptr (ArrayList (slice u8))))] (-> i64)
+  (if (>= (load cursor) (len input))
+      (do (store! cursor INCOMPLETE) 0)
+      (let [head (cast i64 (get input (load cursor)))]
+        (cond (= head 105)
+                (do
+                  (loop
+                    (when (>= (load cursor) (len input)) (store! cursor INCOMPLETE) (break))
+                    (when (= (cast i64 (get input (load cursor))) 101)
+                      (store! cursor (+ (load cursor) 1))
+                      (break))
+                    (store! cursor (+ (load cursor) 1)))
+                  0)
+              (and (>= head 48) (<= head 57)) (do (decode-string input cursor) 0)
+              (or (= head 108) (= head 100))
+                (do
+                  (store! cursor (+ (load cursor) 1))
+                  (loop
+                    (when (>= (load cursor) (len input)) (store! cursor INCOMPLETE) (break))
+                    (when (= (cast i64 (get input (load cursor))) 101)
+                      (store! cursor (+ (load cursor) 1))
+                      (break))
+                    (when (= head 100) (decode-string input cursor) 0)
+                    (when (< (load cursor) 0) (break))
+                    (let [at (load cursor)]
+                      (if (and (= head 108)
+                               (!= (primitive/cast i64 into) 0)
+                               (< at (len input))
+                               (>= (cast i64 (get input at)) 48)
+                               (<= (cast i64 (get input at)) 57))
+                          (let [item (decode-string input cursor)]
+                            (when (>= (load cursor) 0) (push! into item) 0)
+                            0)
+                          (skip input cursor (primitive/cast (ptr (ArrayList (slice u8))) 0))))
+                    (when (< (load cursor) 0) (break)))
+                  0)
+              :else (do (store! cursor MALFORMED) 0)))))
+
+;;; One reply from the start of INPUT: how many bytes it took (0 when INPUT
+;;; does not hold a whole one yet, -1 when it is not bencode), with its id,
+;;; value, err, ex and statuses. The strings are views of INPUT.
+(defstruct Message
+  [(id (slice u8))
+   (value (slice u8))
+   (err (slice u8))
+   (ex (slice u8))
+   (status (ArrayList (slice u8)))])
+
+(defn decode [(a (dyn Allocator)) (input (slice u8)) (out (ptr Message))] (-> i64)
+  (if (or (= (len input) 0) (!= (cast i64 (get input 0)) 100))
+      (if (= (len input) 0) 0 -1)
+      (let [(mut cursor) 1]
+        (store! out (Message :id "" :value "" :err "" :ex ""
+                             :status (ArrayList::new [(slice u8)] a)))
+        (block :done
+          (loop
+            (when (>= (load cursor) (len input)) (break :done 0))
+            (when (= (cast i64 (get input (load cursor))) 101)
+              (break :done (+ (load cursor) 1)))
+            (let [key (decode-string input (mut cursor))]
+              (when (< (load cursor) 0) (break :done (if (= (load cursor) INCOMPLETE) 0 -1)))
+              (let [at (load cursor)
+                    string? (and (< at (len input))
+                                 (>= (cast i64 (get input at)) 48)
+                                 (<= (cast i64 (get input at)) 57))]
+                (if string?
+                    (let [value (decode-string input (mut cursor))]
+                      (cond (= key "id") (set! (.id out) value)
+                            (= key "value") (set! (.value out) value)
+                            (= key "err") (set! (.err out) value)
+                            (= key "ex") (set! (.ex out) value)
+                            :else 0)
+                      0)
+                    (skip input (mut cursor)
+                          (if (= key "status")
+                              (field out status)
+                              (primitive/cast (ptr (ArrayList (slice u8))) 0))))
+                (when (< (load cursor) 0)
+                  (break :done (if (= (load cursor) INCOMPLETE) 0 -1))))))
+          0))))
+
+(defn copy [(a (dyn Allocator)) (text (slice u8))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (push-str! (mut out) text)
+    (finish! (mut out))))
+
+;;; Ask the program at PORT on the loopback the request KV (keys and values
+;;; alternately, keys sorted, with an `id`), and wait for its answer. SECONDS
+;;; is how long it may take; an edit that waits for the program's threads can
+;;; take long.
+(defn ask [(a (dyn Allocator)) (port i64) (kv (slice (slice u8))) (id (slice u8))] (-> Asked)
+  (ask-with-integers a port kv [] id))
+
+;;; `ask`, with integer entries INTS as well (`encode-with-integers`).
+(defn ask-with-integers [(a (dyn Allocator))
+                         (port i64)
+                         (kv (slice (slice u8)))
+                         (ints (slice (slice u8)))
+                         (id (slice u8))] (-> Asked)
+  (let [(mut connection) (primitive/zeroed socket/TcpConnection)]
+    (match (socket/TcpConnection::connect a (mut connection) "127.0.0.1" port)
+      (Err [_] (Unreachable (copy a "nothing answers at the port .nrepl-port names: the program is not running")))
+      (Ok [_]
+        (let [request (encode-with-integers a kv ints)
+              (mut sent) 0]
+          (loop
+            (when (>= (load sent) (len request)) (break))
+            (match (socket/TcpConnection::write (mut connection)
+                                                (primitive/cast (ptr i8) (primitive/index (data request) (load sent)))
+                                                (- (len request) (load sent)))
+              (Ok [n] (set! sent (+ (load sent) n)))
+              (Err [_] (break))))
+          (alloc/free a request)
+          (let [(mut buffer) (StrBuf::new a)
+                (mut notes) (StrBuf::new a)
+                chunk (match (alloc/alloc-bytes a 65536 1)
+                        (Some [m] m)
+                        (None [] (panic "live: out of memory")))
+                answer
+                  (block :answer
+                    (loop
+                      (match (socket/TcpConnection::read (mut connection)
+                                                         (primitive/cast (ptr i8) (data chunk))
+                                                         (len chunk))
+                        (Err [_] (break :answer (Unreachable (copy a "the program stopped answering"))))
+                        (Ok [n]
+                          (do
+                            (when (= n 0)
+                              (break :answer (Unreachable (copy a "the program closed the connection before it answered"))))
+                            (push-str! (mut buffer) (subslice chunk 0 n))
+                            ; every whole reply received so far
+                            (loop
+                              (let [(mut m) (primitive/zeroed Message)
+                                    text (str (load buffer))
+                                    took (decode a text (mut m))]
+                                (cond (< took 0)
+                                        (break :answer (Unreachable (copy a "the program's reply is not bencode")))
+                                      (= took 0) (break)
+                                      :else
+                                        (let [(mut done) false]
+                                          (for [i 0 (len (.status m))]
+                                            (when (= (get (.status m) i) "done") (set! done true) 0))
+                                          (when (and (= (.id m) id) (> (len (.err m)) 0) (not (load done)))
+                                            (push-str! (mut notes) (.err m))
+                                            0)
+                                          (when (and (= (.id m) id) (load done))
+                                            (let [(mut status) (ArrayList::new [(slice u8)] a)]
+                                              (for [i 0 (len (.status m))]
+                                                (push! (mut status) (copy a (get (.status m) i))))
+                                              (break :answer
+                                                     (Answered (Reply :value (copy a (.value m))
+                                                                      :err (copy a (.err m))
+                                                                      :ex (copy a (.ex m))
+                                                                      :status (load status)
+                                                                      :notes (copy a (str (load notes))))))))
+                                          (free! (mut (.status m)))
+                                          ; drop the reply: what follows it moves to the front
+                                          (let [rest (copy a (subslice text took (len text)))]
+                                            (free! (mut buffer))
+                                            (set! buffer (StrBuf::new a))
+                                            (push-str! (mut buffer) rest)
+                                            (alloc/free a rest))))))
+                            0)))))]
+            (alloc/free a chunk)
+            (free! (mut buffer))
+            (free! (mut notes))
+            (socket/TcpConnection::close! (mut connection))
+            answer))))))
+
+;;; The port of the live program that serves the directory DIR or one of the
+;;; directories above it: what the nearest `.nrepl-port` says, or -1.
+(defn port-near [(a (dyn Allocator)) (dir (slice u8))] (-> i64)
+  (let [(mut at) (copy a dir)
+        (mut port) -1]
+    (loop
+      (let [(mut name) (StrBuf::new a)]
+        (push-str! (mut name) (load at))
+        (push-str! (mut name) "/.nrepl-port")
+        (match (fs/read-file a (str (load name)))
+          (Ok [text]
+              (let [(mut end) 0]
+                (loop
+                  (when (or (>= (load end) (len text))
+                            (< (cast i64 (get text (load end))) 48)
+                            (> (cast i64 (get text (load end))) 57))
+                    (break))
+                  (set! end (+ (load end) 1)))
+                (match (parse-int (subslice text 0 (load end)))
+                  (Some [n] (set! port n))
+                  (None [] 0))
+                (alloc/free a text)
+                0))
+          (Err [_] 0))
+        (free! (mut name)))
+      (when (>= (load port) 0) (break))
+      ; the directory above
+      (let [text (load at)
+            (mut slash) -1]
+        (for [i 0 (len text)]
+          (when (= (cast i64 (get text i)) 47) (set! slash i) 0))
+        (when (<= (load slash) 0) (break))
+        (set! at (subslice text 0 (load slash)))))
+    (load port)))

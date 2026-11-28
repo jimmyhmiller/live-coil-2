@@ -1,0 +1,29 @@
+;;@ scenario edit.modules.two-writers: two modules of one edit each change a type a third module uses
+; `a` and `b` each change a struct in one edit, and `app` holds a function of
+; each type. What each of them compiles again of `app` is published by a
+; function of `app`, which each names: the two must not be one name. A dogfood
+; run held such an edit and had it refused, as two definitions of one name,
+; until 2026-11-24.
+;;@ module a
+(module a) (import "live")
+(defstruct P [(x i64)])
+(defn make-p [] (-> P) (P :x 1))
+;;@ module b
+(module b) (import "live")
+(defstruct Q [(y i64)])
+(defn make-q [] (-> Q) (Q :y 2))
+;;@ edit
+(module app) (import "live")
+(import "a" :as a)
+(import "b" :as b)
+(defn px [] (-> i64) (.x (a/make-p)))
+(defn qy [] (-> i64) (.y (b/make-q)))
+;;@ expect (+ (px) (qy)) = 3
+;;@ edit
+(module a)
+(defstruct P [(x i64) (x2 i64 :default 5)])
+(defn make-p [] (-> P) (P :x 10))
+(module b)
+(defstruct Q [(y i64) (y2 i64 :default 7)])
+(defn make-q [] (-> Q) (Q :y 20))
+;;@ expect (+ (px) (qy)) = 30

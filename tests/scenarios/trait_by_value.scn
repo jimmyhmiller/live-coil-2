@@ -1,0 +1,26 @@
+;;@ scenario trait.by-value: a trait whose methods take Self by value is live (RULES.md 4)
+; The Coil guide's own `Area`: its method takes `Self` by value, so it has no
+; trait objects (`(dyn Area)` is no type), and live gives it no method to
+; make them again. Its impls are live as any are, and so is the type it is
+; for. Asked of Coil (`code-deftrait-dyn?`); until 2026-11-22 a live build of
+; such a program did not compile.
+;;@ edit
+(module app) (import "live")
+(defstruct Vec2 [(x i64) (y i64)])
+(deftrait Area [Self]
+  (area [(self Self)] (-> i64)))
+(impl Area Vec2
+  (area [(v Vec2)] (-> i64) (* (.x v) (.y v))))
+(defn total [] (-> i64) (area (Vec2 :x 2 :y 3)))
+;;@ expect (total) = 6
+;;@ edit
+(module app)
+(impl Area Vec2
+  (area [(v Vec2)] (-> i64) (+ (.x v) (.y v))))
+;;@ expect (total) = 5
+;;@ edit
+(module app)
+(defstruct Vec2 [(x i64) (y i64) (z i64 :default 10)])
+(impl Area Vec2
+  (area [(v Vec2)] (-> i64) (+ (.z v) (+ (.x v) (.y v)))))
+;;@ expect (total) = 15

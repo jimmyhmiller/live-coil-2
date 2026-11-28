@@ -1,0 +1,33 @@
+;;@ scenario struct.init.unused: a live/init the edit does not use is refused, not dropped (RULES.md 7)
+; A migration says how a field the edit adds or retypes is built. One for a
+; field the edit leaves as it is would do nothing, and dropping it would lose
+; what its author meant: the edit is refused at it, and changes nothing.
+;;@ edit
+(module app) (import "live")
+(import "coil.var" :use [Var var-static])
+(defstruct Box [(w i64) (h i64)])
+(def kept (var-static Box (Box :w 3 :h 4)))
+(defn width [] (-> i64) (.w (.cell kept)))
+;;@ expect (width) = 3
+;;@ reject this live/init is for nothing it does
+(module app)
+(defn width [] (-> i64) (* 2 (.w (.cell kept))))
+(live/init Box h 5)
+;;@ expect (width) = 3
+;;@ reject this live/init is for nothing it does
+(module app)
+(defstruct Box [(w i64) (h i64)])
+(live/init Box h 5)
+;;@ reject does not add `h` to `Box`
+(module app)
+(defstruct Box [(w i64) (h i64) (d i64)])
+(def kept (var-static Box (Box :w 3 :h 4 :d 0)))
+(live/init Box d (+ (.w old) 7))
+(live/init Box h 5)
+;;@ edit
+(module app)
+(defstruct Box [(w i64) (h i64) (d i64)])
+(def kept (var-static Box (Box :w 3 :h 4 :d 0)))
+(live/init Box d (+ (.w old) 7))
+;;@ expect (.d (.cell kept)) = 10
+;;@ expect (.h (.cell kept)) = 4

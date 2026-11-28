@@ -22,11 +22,22 @@
 (import "coil.thread" :as thread)
 (import "coil.sync" :as sync)
 (import "coil.jit" :as jit)
+(import "coil.time" :as time)
 (import "live.bencode" :use *)
 (import "live.rt" :as rt)
 (import "live.edit" :as edit)
+(import "live.sync" :as files)
 
-(export start!)
+(export start! start-default!)
+
+;;; A thread of the server that compiles (a client's reader, the watcher, and
+;;; the thread that compiles what edits leave for later) runs Coil's compiler,
+;;; whose loader and checker recurse as deep as the program is: reading a
+;;; program's whole source graph takes more than a thread's 512 KB default.
+;;; It has the stack a compiler's thread has. The memory is reserved, and
+;;; used only as deep as a compile goes.
+(defn compiling-thread [] (-> thread/ThreadConfig)
+  (thread/ThreadConfig::new (* 64 (* 1024 1024)) 0))
 
 ;;; The one server of the process.
 (defstruct Server
@@ -55,7 +66,33 @@
    ; the expressions that have run and whose functions are still defined, as
    ; their module and name alternately: the next submission to a module
    ; retires its own
-   (finished (ArrayList (slice u8)))])
+   (finished (ArrayList (slice u8)))
+   ; the port the server listens on, once it does; 0 before
+   (bound i64)
+   ; the program's files and what it has of each (`live.sync`), once the
+   ; session has the program's state
+   (files (ArrayList File))
+   ; what `eval` defined that no file of the program says: a definition sent
+   ; as a form, which a restart, built from the files, would not have
+   (drift (ArrayList Drift))
+   ; the migrations that waited after the last sync, as `.live/status` says
+   ; them
+   (waiting (slice u8))
+   ; whether the program's files are held (`hold`): a sync checks what the
+   ; files say against the program and lands none of it, so a change that
+   ; spans several saves lands as one edit when it is let go (`land`)
+   (held bool)
+   ; how many elements of a list an expression's value prints when its
+   ; request does not say (`LIVE_PRINT_LENGTH`, else 100); -1 all of them
+   (print-length i64)])
+
+;;; A definition an `eval` gave the program: its module, what it defines (a
+;;; name, or an impl's header), and its text. It is drift until a file of the
+;;; program says it.
+(defstruct Drift
+  [(module (slice u8))
+   (key (slice u8))
+   (text (slice u8))])
 
 (defn server [] (-> (ptr Server))
   (primitive/alloc-static Server))
@@ -149,7 +186,7 @@
                     (set! (.session s) (jit/jit-session-new a))
                     (jit/jit-session-set-quiet! (field s session) true)
                     (if (= (jit/jit-session-adopt! (field s session) bytes) 0)
-                        (do (set! (.adopted s) true) true)
+                        (do (set! (.adopted s) true) (know-files! s) true)
                         (do
                           (set! (.unavailable s)
                                 (text3 a
@@ -267,6 +304,22 @@
             (alloc/free a bytes)
             1)))))
 
+;;; Tell the client of the request ID, before its answer, TEXT, as what the
+;;; request wrote to standard error.
+(defn note! [(c (ptr Connection))
+             (id (slice u8))
+             (session (slice u8))
+             (text (slice u8))] (-> i64)
+  (let [a (alloc/malloc-allocator)
+        (mut reply) (reply-new a)]
+    (reply-string! (mut reply) "err" text)
+    (when (> (len id) 0) (reply-string! (mut reply) "id" id) 0)
+    (reply-session! (mut reply) session)
+    (let [bytes (reply-finish! (mut reply))]
+      (send! c bytes)
+      (alloc/free a bytes)
+      0)))
+
 ; ---- eval ----------------------------------------------------------------------------
 
 ;;; The head of FORM, the text of one form: what follows its `(` up to the
@@ -326,6 +379,46 @@
                                                             (or (= head "live/becomes")
                                                                 (= head "live/eager"))))))))))))))))))
 
+;;; Code an eval sends as imports and then one expression: AT is where the
+;;; expression begins in the code, and LINE and COLUMN where that is (from 1).
+;;; The imports are the code before AT.
+(defstruct Leading [(at i64) (line i64) (column i64)])
+
+;;; CODE as `import` forms and then one expression to run, the imports for the
+;;; expression's own use; or none, when CODE is one form, or its forms are
+;;; anything else.
+(defn leading-imports [(a (dyn Allocator)) (code (slice u8))] (-> (Option Leading))
+  (match (files/read-forms a code)
+    (files/Unreadable [message line column] (do (alloc/free a message) (None)))
+    (files/Readable [read]
+      (let [(mut forms) read
+            n (len forms)
+            (mut imports) (> n 1)]
+        (for [i 0 (if (> n 0) (- n 1) 0)]
+          (let [f (get forms i)]
+            (when (not (and (match (.kind f) (files/Import [] true) (_ false))
+                            (= (head-of (subslice code (.lo f) (.hi f))) "import")))
+              (set! imports false)
+              0)))
+        (let [answer
+                (if (load imports)
+                    (let [last (get forms (- n 1))]
+                      (if (definition? (subslice code (.lo last) (.hi last)))
+                          (None)
+                          (Some (Leading :at (.lo last) :line (.line last) :column (.column last)))))
+                    (None))]
+          (files/free-forms! a (mut forms))
+          answer)))))
+
+;;; ORIGIN, where some code is written, moved on to where its byte at LINE and
+;;; COLUMN (from 1, within the code) is.
+(defn origin-at [(origin Origin) (line i64) (column i64)] (-> Origin)
+  (Origin :file (.file origin)
+          :line (+ (.line origin) (- line 1))
+          :column (if (= line 1)
+                      (+ (if (= (.column origin) 0) 1 (.column origin)) (- column 1))
+                      column)))
+
 ;;; An expression that was compiled and is to run: on a thread of its own, so
 ;;; one that waits (a call of a paused function parks, SPEC.md A1) holds
 ;;; neither the session nor the client's other requests.
@@ -361,20 +454,31 @@
     (primitive/cast (ptr i8) 0)))
 
 ;;; `(retire-defn NAME)` for each expression that has run in the module NS,
-;;; which the submission that carries them makes no longer defined; they are
-;;; taken off the list. Called with the server's lock held.
-(defn retirements! [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8))]
+;;; which a submission carries so they are no longer defined. They stay on the
+;;; list until a submission that carries them is accepted (`retired!`): one
+;;; that fails, or is only checked, retires nothing. Called with the server's
+;;; lock held.
+(defn retirements [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8))]
   (-> (slice u8))
-  (let [(mut forms) (StrBuf::new a)
-        (mut kept) 0]
+  (let [(mut forms) (StrBuf::new a)]
+    (for [i 0 (/ (len (.finished s)) 2)]
+      (when (= (get (.finished s) (* i 2)) ns)
+        (push-str! (mut forms) "(retire-defn ")
+        (push-str! (mut forms) (get (.finished s) (+ (* i 2) 1)))
+        (push-str! (mut forms) ")\n")
+        0))
+    (finish! (mut forms))))
+
+;;; Take the expressions that have run in the module NS off the list: a
+;;; submission that carried their `retirements` was accepted. Called with the
+;;; server's lock held.
+(defn retired! [(s (ptr Server)) (ns (slice u8))] (-> i64)
+  (let [(mut kept) 0]
     (for [i 0 (/ (len (.finished s)) 2)]
       (let [module (get (.finished s) (* i 2))
             name (get (.finished s) (+ (* i 2) 1))]
         (if (= module ns)
             (do
-              (push-str! (mut forms) "(retire-defn ")
-              (push-str! (mut forms) name)
-              (push-str! (mut forms) ")\n")
               (alloc/free (alloc/malloc-allocator) module)
               (alloc/free (alloc/malloc-allocator) name)
               0)
@@ -386,7 +490,7 @@
     (loop (if (<= (len (.finished s)) (load kept))
               (break)
               (do (pop! (mut (.finished s))) 0)))
-    (finish! (mut forms))))
+    0))
 
 ;;; Which function the session loaded ADDRESS is in: 1, with where the
 ;;; function begins at START and a copy of its name, the caller's to free, at
@@ -415,6 +519,56 @@
           (unlock! (field s lock)))
     found))
 
+;;; Where the code a request sent is written, as nREPL's `eval` says: FILE, and
+;;; the LINE and COLUMN its first character is at. A request that does not say
+;;; has an empty FILE.
+(defstruct Origin
+  [(file (slice u8))
+   (line i64)
+   (column i64)])
+
+;;; Bytes START to END of a submission are FILE's from LINE and COLUMN on: a
+;;; form someone wrote there, which Coil reports a mistake in at its place in
+;;; the file (RULES.md 5).
+(defstruct Place
+  [(file (slice u8))
+   (line i64)
+   (column i64)
+   (start i64)
+   (end i64)])
+
+;;; The places of a submission whose code, from byte START to END, is written
+;;; where ORIGIN says: one place, or none when the request did not say (no
+;;; file, or no line). A request that leaves the column out starts at column 1.
+(defn places-of [(a (dyn Allocator)) (origin Origin) (start i64) (end i64)]
+  (-> (ArrayList Place))
+  (let [(mut out) (ArrayList::new [Place] a)]
+    (when (and (> (len (.file origin)) 0) (>= (.line origin) 1) (>= (.column origin) 0))
+      (push! (mut out)
+             (Place :file (.file origin)
+                    :line (.line origin)
+                    :column (if (= (.column origin) 0) 1 (.column origin))
+                    :start start
+                    :end end))
+      0)
+    (load out)))
+
+;;; Say, before a compile, where in their files the forms of the submission
+;;; are (PLACES). What no place covers is live's own, and is reported as the
+;;; submission itself. Called with the server's lock held, before each
+;;; compile: the places hold until they are said again.
+(defn place! [(s (ptr Server)) (places (ptr (ArrayList Place)))] (-> i64)
+  (jit/jit-session-clear-source-origins! (field s session))
+  (for [i 0 (len (load places))]
+    (let [p (get (load places) i)]
+      (jit/jit-session-add-source-origin! (field s session)
+                                          (.file p)
+                                          (.line p)
+                                          (.column p)
+                                          (.start p)
+                                          (.end p))))
+  0)
+
 ;;; Compile SOURCE, an edit, and write its cells. An edit that cannot have the
 ;;; program soon, because a thread stays inside a region, stands aside
 ;;; (`live.rt/publish-begin!`): this then waits for the program with the
@@ -422,9 +576,17 @@
 ;;; again once it has it. The program's threads are stopped for that second
 ;;; compile. Called with the server's lock and the edits' turn held, and
 ;;; answers with them held.
-(defn compile-edit! [(s (ptr Server)) (a (dyn Allocator)) (source (slice u8))]
+(defn compile-edit! [(s (ptr Server))
+                     (a (dyn Allocator))
+                     (source (slice u8))
+                     (places (ptr (ArrayList Place)))
+                     (whole bool)]
   (-> i64)
-  (let [status (edit/compile! (field s session) a source)]
+  (let [status (do
+                 (place! s places)
+                 (if whole
+                     (edit/compile-whole! (field s session) a source)
+                     (edit/compile! (field s session) a source)))]
     (if (and (!= status 0) (rt/stood-aside?))
         (do
           (must "live.nrepl: the session's lock could not be released"
@@ -432,36 +594,62 @@
           (rt/reserve! (primitive/cast (ptr i8) (primitive/fnptr-of locate)))
           (must "live.nrepl: the session's lock could not be taken"
                 (lock! (field s lock)))
-          (let [again (edit/compile! (field s session) a source)]
+          ; what was compiled while the lock was let go said origins of its own
+          (place! s places)
+          (let [again (if whole
+                          (edit/compile-whole! (field s session) a source)
+                          (edit/compile! (field s session) a source))]
             ; what was sent meanwhile may have left the edit not compiling
             (when (!= again 0) (rt/release-reserved!) 0)
             again))
         status)))
 
-;;; An edit: CODE, a definition, submitted to the module NS. Called with the
-;;; server's lock and the edits' turn held; answers with the lock held and the
-;;; turn let go.
+;;; `compile-edit!` does, with its transaction entry, but as a candidate that
+;;; is prepared and then thrown away (`jit-prepare-with-entry!`, whose entry
+;;; would run only when the candidate is committed, and `jit-abort-prepared!`).
+;;; Nothing of it is published, and nothing of it runs. Answers 0 when it
+;;; compiles, and leaves the session's diagnostics saying why it does not.
+(defn check-edit! [(s (ptr Server))
+                   (a (dyn Allocator))
+                   (source (slice u8))
+                   (places (ptr (ArrayList Place)))]
+  (-> i64)
+  (place! s places)
+  (let [status (jit/jit-prepare-with-entry! (field s session) source "(live/commit-whole)")]
+    (when (jit/jit-prepared? (field s session))
+      (jit/jit-abort-prepared! (field s session))
+      0)
+    status))
+
+;;; An edit: CODE, a definition, submitted to the module NS. ORIGIN is where
+;;; CODE is written. Called with the server's lock and the edits' turn held;
+;;; answers with the lock held and the turn let go.
 (defn edit! [(c (ptr Connection))
              (id (slice u8))
              (session (slice u8))
              (ns (slice u8))
-             (code (slice u8))] (-> i64)
+             (code (slice u8))
+             (origin Origin)] (-> i64)
   (let [s (server)
         a (alloc/malloc-allocator)
-        retired (retirements! s a ns)
+        retired (retirements s a ns)
         body (text3 a retired code "\n")
         ; the entry names `live`, which a module of a live program may not
         ; have imported itself
         rest (text3 a ")\n(import \"live\")\n" body "")
         source (text3 a "(module " ns rest)
+        ; CODE is all that follows live's own forms
+        offset (- (len source) (+ (len code) 1))
+        (mut places) (places-of a origin offset (+ offset (len code)))
         status
           (do
             (rt/forget-landing!)
             (set! (.editing s) c)
             (set! (.editing-id s) id)
             (set! (.editing-session s) session)
-            (let [status (compile-edit! s a source)]
+            (let [status (compile-edit! s a source (mut places) false)]
               (set! (.editing s) (primitive/cast (ptr Connection) 0))
+              (when (= status 0) (retired! s ns) 0)
               status))
         report (if (= status 0) (copy (rt/last-report)) (copy ""))
         kind (jit/jit-condition-kind (field s session))
@@ -480,10 +668,16 @@
     (when (and (= status 0) (rt/landed-clear?))
       (jit/jit-reclaim-retired! (field s session))
       0)
+    (free! (mut places))
     (alloc/free a source)
     (alloc/free a rest)
     (alloc/free a body)
     (alloc/free a retired)
+    ; what an eval defines, no file says: the status says so at once
+    (when (= status 0)
+      (drifted! s a ns code)
+      (when (.adopted s) (write-status! s a) 0)
+      0)
     (cond (= status 0) (answer! c id session ns report)
           ; the condition live's transform gives an edit of a kind it does not
           ; support yet (`live/not-implemented`)
@@ -522,45 +716,1423 @@
     (pthread_detach (.handle worker))
     0))
 
+;;; What compiling an expression's submission answered: what `jit-compile!`
+;;; answers, and, when it failed, whether an error of it is in the
+;;; expression's own code rather than in what live wrote around it.
+(defstruct Compiled [(status i64) (in-code bool)])
+
+;;; Compile, in the module NS, an expression's submission: IMPORTS, the
+;;; expression's own, then RETIRED, then HEAD, CODE and TAIL, each on lines of
+;;; their own, which make one form. IMPORTS-ORIGIN and ORIGIN are where IMPORTS
+;;; and CODE are written, so Coil's diagnostics name their file and line.
+;;; Called with the server's lock held.
+(defn compile-expression! [(s (ptr Server))
+                           (a (dyn Allocator))
+                           (ns (slice u8))
+                           (imports (slice u8))
+                           (imports-origin Origin)
+                           (retired (slice u8))
+                           (head (slice u8))
+                           (code (slice u8))
+                           (tail (slice u8))
+                           (origin Origin)] (-> Compiled)
+  (let [(mut source) (StrBuf::new a)]
+    (push-str! (mut source) "(module ")
+    (push-str! (mut source) ns)
+    (push-str! (mut source) ")\n(import \"live\")\n")
+    (let [imports-start (len (str (load source)))]
+    (push-str! (mut source) imports)
+    (let [imports-end (len (str (load source)))]
+    (when (> (len imports) 0) (push-str! (mut source) "\n") 0)
+    (push-str! (mut source) retired)
+    (push-str! (mut source) head)
+    (push-str! (mut source) "\n")
+    (let [start (len (str (load source)))]
+      (push-str! (mut source) code)
+      (let [end (len (str (load source)))
+            ; in order, as Coil takes them: the imports' place, then the code's
+            (mut places) (if (> (len imports) 0)
+                             (places-of a imports-origin imports-start imports-end)
+                             (ArrayList::new [Place] a))]
+        (let [(mut more) (places-of a origin start end)]
+          (for [i 0 (len more)] (push! (mut places) (get more i)))
+          (free! (mut more)))
+        (push-str! (mut source) "\n")
+        (push-str! (mut source) tail)
+        (push-str! (mut source) ")\n")
+        (let [status (do
+                       (place! s (mut places))
+                       (jit/jit-compile! (field s session) (str (load source))))
+              (mut in-code) false]
+          (when (!= status 0)
+            (for [d 0 (jit/jit-diagnostic-count (field s session))]
+              (when (jit/jit-diagnostic-error? (field s session) d)
+                (let [at (jit/jit-diagnostic-offset (field s session) d)]
+                  (when (or (and (>= at start) (< at end))
+                            (and (>= at imports-start) (< at imports-end)))
+                    (set! in-code true)
+                    0))
+                0))
+            0)
+          (free! (mut places))
+          (free! (mut source))
+          (Compiled :status status :in-code (load in-code)))))))))
+
+;;; The next expression's function name, owned by A.
+(defn expression-name! [(s (ptr Server)) (a (dyn Allocator))] (-> (slice u8))
+  (set! (.expressions s) (+ (.expressions s) 1))
+  (let [(mut name) (StrBuf::new a)]
+    (push-str! (mut name) "live--expression-")
+    (push-i64! (mut name) (.expressions s))
+    (finish! (mut name))))
+
+;;; Where the session put the expression NAME of the module NS.
+(defn expression-address [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8)) (name (slice u8))]
+  (-> (ptr i8))
+  (let [qualified (text3 a ns "." name)
+        address (jit/jit-symbol-address (field s session) qualified)]
+    (alloc/free a qualified)
+    (when (= (primitive/cast i64 address) 0)
+      (panic "live.nrepl: an expression the session compiled has no address"))
+    address))
+
+;;; What follows an expression's code when it runs with the printer PRINTER:
+;;; the list length it prints, PRINT-LENGTH, bound to `live--length`, and the
+;;; printer. Owned by A.
+(defn printer-tail! [(a (dyn Allocator)) (print-length i64) (printer (slice u8))] (-> (slice u8))
+  (let [(mut tail) (StrBuf::new a)]
+    (push-str! (mut tail) "live--length ")
+    (push-i64! (mut tail) print-length)
+    (push-str! (mut tail) "]\n(do ")
+    (push-str! (mut tail) printer)
+    (push-str! (mut tail) " 0))")
+    (finish! (mut tail))))
+
 ;;; An expression: CODE is compiled in the module NS as a function of its own,
-;;; which then runs. Called with the server's lock held.
+;;; which then runs and answers its value. ORIGIN is where CODE is written. The
+;;; value is written by a printer live makes from its type
+;;; (`live/expression-printer`): CODE is checked as the printer's subject,
+;;; never run, and the printer's source comes back; then CODE runs with it
+;;; (`live/expression-into`), and a list in the value prints at most
+;;; PRINT-LENGTH of its elements (-1 all of them). IMPORTS, written at
+;;; IMPORTS-ORIGIN, are `import` forms for CODE's own use, compiled with it;
+;;; Coil keeps a module's imports, so NS has them from then on, as the client
+;;; is told. Called with the server's lock held.
 (defn evaluate! [(c (ptr Connection))
                  (id (slice u8))
                  (session (slice u8))
                  (ns (slice u8))
-                 (code (slice u8))] (-> i64)
+                 (imports (slice u8))
+                 (imports-origin Origin)
+                 (code (slice u8))
+                 (origin Origin)
+                 (print-length i64)] (-> i64)
   (let [s (server)
         a (alloc/malloc-allocator)
-        (mut name) (StrBuf::new a)]
-    (set! (.expressions s) (+ (.expressions s) 1))
-    (push-str! (mut name) "live--expression-")
-    (push-i64! (mut name) (.expressions s))
-    (let [retired (retirements! s a ns)
-          source
-            (text3 a
-                      "(module "
-                      ns
-                      (text3 a
-                                (text3 a ")\n(import \"live\")\n" retired "(live/expression ")
-                                (str (load name))
-                                (text3 a "\n" code "\n)\n")))
-          status (jit/jit-compile! (field s session) source)
-          qualified (text3 a ns "." (str (load name)))]
-      (alloc/free a source)
-      (alloc/free a retired)
-      (if (!= status 0)
-          (refuse! c
-                   id
-                   session
-                   "does-not-compile"
-                   (jit/jit-diagnostic (field s session)))
-          (let [address (jit/jit-symbol-address (field s session) qualified)]
-            (when (= (primitive/cast i64 address) 0)
-              (panic "live.nrepl: an expression the session compiled has no address"))
-            (run! c id session ns (str (load name)) address)))
-      (alloc/free a qualified)
-      (free! (mut name))
-      0)))
+        retired (retirements s a ns)
+        subject (expression-name! s a)
+        head (text3 a "(live/expression-printer " subject "")
+        status (.status (compile-expression! s a ns imports imports-origin retired head code "" origin))]
+    (alloc/free a head)
+    (if (!= status 0)
+        (refuse! c id session "does-not-compile" (jit/jit-diagnostic (field s session)))
+        (let [(mut printer) (StrBuf::new a)]
+          (retired! s ns)
+          (when (> (len imports) 0)
+            (let [said (text3 a "live: the module " ns
+                              " now has the imports this eval gave it, and keeps them (Coil keeps a module's imports); its files do not have them, so a restart, which builds from the files, does not\n")]
+              (note! c id session said)
+              (alloc/free a said))
+            0)
+          ; it only writes the printer's source: it reads nothing of the
+          ; program, so it runs here
+          (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr StrBuf)] i64)
+                                              (expression-address s a ns subject))
+                              (mut printer))
+          (push! (mut (.finished s)) (copy ns))
+          (push! (mut (.finished s)) (copy subject))
+          (let [printed (expression-name! s a)
+                head (text3 a "(live/expression-into " printed " live--out\n(let [live--v")
+                tail (printer-tail! a print-length (str (load printer)))
+                compiled (compile-expression! s a ns imports imports-origin "" head code tail origin)]
+            (alloc/free a head)
+            (alloc/free a tail)
+            (free! (mut printer))
+            (cond (and (!= (.status compiled) 0) (.in-code compiled))
+                    ; what Coil finds only after the check, in the expression
+                    ; itself, which the printer's subject was checked for and
+                    ; not compiled further: the expression's mistake
+                    (refuse! c id session "does-not-compile" (jit/jit-diagnostic (field s session)))
+                  (!= (.status compiled) 0)
+                    (let [why (text3 a "live: the printer live made for this value does not compile, which is live's mistake:\n"
+                                     (jit/jit-diagnostic (field s session)) "")]
+                      (refuse! c id session "does-not-compile" why)
+                      (alloc/free a why)
+                      0)
+                  :else (run! c id session ns printed (expression-address s a ns printed)))
+            (alloc/free a printed)
+            0)))
+    (alloc/free a subject)
+    (alloc/free a retired)
+    0))
+
+
+; ---- the program's files -------------------------------------------------------------
+;
+; A file the program is written in is a way to name forms (live.sync): `sync`
+; sends a running program the forms a save of its files touched, as one edit,
+; and it lands as one an editor sent would. What the program has of each file
+; starts as the text the build compiled, which the program's state keeps.
+
+(extern realpath :as "realpath" :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+;;; PATH as the file it names, absolute and with no links: two spellings of
+;;; one file are one. None when there is no such file.
+(defn canonical [(a (dyn Allocator)) (path (slice u8))] (-> (Option (slice u8)))
+  (let [(mut c) (bytes! a (+ (len path) 1))
+        buffer (bytes! a 4096)]
+    (mem/copy (data (load c)) (data path) (len path))
+    (set! (mut c) (len path) (: 0 u8))
+    (let [found (realpath (primitive/cast (ptr i8) (data (load c)))
+                          (primitive/cast (ptr i8) (data buffer)))
+          answer (if (= (primitive/cast i64 found) 0)
+                     (None)
+                     (Some (copy (from-cstr (primitive/cast (ptr i8) (data buffer))))))]
+      (alloc/free a (load c))
+      (alloc/free a buffer)
+      answer)))
+
+;;; A file of the program: where it is, what the program has of it, and the
+;;; forms of it that were sent and did not land, each as its text and Coil's
+;;; diagnostic, alternately.
+(defstruct File
+  [(path (slice u8))
+   (tracked files/Tracked)
+   (failed (ArrayList (slice u8)))
+   ; what the last sync of the file found, for `.live/status`: a hash of the
+   ; text it read (`text-hash`), and its records for the file, the server's
+   (seen i64)
+   (status (slice u8))
+   ; what a sync of every file (the watcher's, `live sync`) last took of this
+   ; file, as the records it said, and a hash of the text it took: an agent's
+   ; hook that asks for the file after the watcher took its save is told what
+   ; the save did, once. The server's; "" once told.
+   (took (slice u8))
+   (took-hash i64)])
+
+;;; Learn the program's files from the state the session adopted: each as the
+;;; build compiled it (`jit-env-source-text`: the bytes the compile read, read
+;;; right after the adoption, before any submission is a source too). A file that is not a module's (it has no `module` form)
+;;; is not one an edit can name. Called once, with the server's lock held,
+;;; when the session has the program's state.
+(defn know-files! [(s (ptr Server))] (-> i64)
+  (let [a (alloc/malloc-allocator)
+        env (jit/jit-env-current (field s session))
+        n (jit/jit-env-source-count (field s session) env)]
+    (set! (.files s) (ArrayList::new [File] a))
+    (for [i 0 n]
+      (let [named (jit/jit-env-source-path (field s session) env i)
+            text (jit/jit-env-source-text (field s session) env i)]
+        ; the library's, and text the compiler gave (named `<…>`), are no
+        ; files of the program
+        (when (and (not (jit/jit-env-source-library? (field s session) env i))
+                   (> (len named) 0)
+                   (!= (cast i64 (get named 0)) 60))
+          (match (files/tracked-new a named text)
+            (Err [_] 0)
+            (Ok [t0]
+              (let [(mut t) t0]
+                ; live's own modules are code the program is made live with,
+                ; not the program: no edit is sent to them (`live/own-module?`)
+                (if (or (= (.module t) "live") (starts-with (.module t) "live."))
+                    (do (files/tracked-free! a (mut t)) 0)
+                    ; where the file is from here: a path the build named
+                    ; whole is that file; one it named from where it ran is
+                    ; found as the build's loader finds the module
+                    (let [found (if (= (cast i64 (get named 0)) 47)
+                                    (canonical a named)
+                                    (let [f (jit/jit-env-namespace-file (field s session) env (.module t) a)
+                                          at (if (> (len (.path f)) 0) (canonical a (.path f)) (None))]
+                                      (when (> (len (.path f)) 0) (alloc/free a (.path f)) 0)
+                                      (when (> (len (.diagnostic f)) 0) (alloc/free a (.diagnostic f)) 0)
+                                      at))]
+                      (match found
+                        (None []
+                          (do
+                            (eprintln "live: the program's file {} (module {}) is not found from here: edits to it are not followed"
+                                      named (.module t))
+                            (files/tracked-free! a (mut t))
+                            0))
+                        (Some [at]
+                          (do
+                            (alloc/free a (.path t))
+                            (set! (.path t) (copy at))
+                            (push! (mut (.files s))
+                                   (File :path at
+                                         :tracked (load t)
+                                         :failed (ArrayList::new [(slice u8)] a)
+                                         :seen (text-hash text)
+                                         :status (copy "")
+                                         :took (copy "") :took-hash 0))
+                            0))))))))
+          0)))
+    ; what was read of it is copied: the hold `jit-env-current` took goes
+    (jit/jit-env-release! (field s session) env)
+    0))
+
+(defn file-at [(s (ptr Server)) (path (slice u8))] (-> i64)
+  (let [(mut at) -1]
+    (for [i 0 (len (.files s))]
+      (when (= (.path (elem (mut (.files s)) i)) path) (set! at i) 0))
+    (load at)))
+
+;;; TEXT as a Coil string literal.
+(defn push-quoted! [(out (ptr StrBuf)) (text (slice u8))] (-> i64)
+  (push-str! out "\"")
+  (for [i 0 (len text)]
+    (let [c (cast i64 (get text i))]
+      (cond (= c 34) (push-str! out "\\\"")
+            (= c 92) (push-str! out "\\\\")
+            (= c 10) (push-str! out "\\n")
+            :else (push-str! out (subslice text i (+ i 1))))))
+  (push-str! out "\"")
+  0)
+
+;;; A form of a batch: the file it is from (an index into the server's files),
+;;; the touched form of that file's plan it is (or -1), or the delete of it
+;;; (or -1), and its bytes in the submission.
+(defstruct Item
+  [(file i64)
+   (form i64)
+   (delete i64)
+   ; or a migration's forms, all of them: an index into the migrations
+   (migration i64)
+   (start i64)
+   (end i64)])
+
+;;; A migration waiting to be sent (`.live/migrations/NAME.coil`): code that
+;;; says how values the program holds become values of a type an edit changes
+;;; (`live/init`, `live/becomes`, `live/migrate`). It describes a change, not
+;;; the program, so it is in a file of its own beside the program's, sent with
+;;; the edit it is for, and put in `.live/migrations/applied/` once that edit
+;;; lands. PATH is where it is, NAME its file's name, MODULE the module its
+;;; `module` form names, and FORMS its other forms. OUT says it was left out of
+;;; the edit because it did not compile, for the reason WHY; SENT that the
+;;; edit being sent has it.
+(defstruct Migration
+  [(path (slice u8))
+   (name (slice u8))
+   (module (slice u8))
+   (text (slice u8))
+   (forms (ArrayList files/Form))
+   (out bool)
+   (why (slice u8))
+   (sent bool)])
+
+;;; Where migrations wait, beside the program: in the directory it runs in, as
+;;; `.nrepl-port` is.
+(defn migrations-dir [] (-> (slice u8))
+  ".live/migrations")
+
+;;; Whether X comes before or at Y, byte by byte.
+(defn not-after? [(x (slice u8)) (y (slice u8))] (-> bool)
+  (let [n (if (< (len x) (len y)) (len x) (len y))
+        (mut answer) (<= (len x) (len y))]
+    (block :found
+      (for [i 0 n]
+        (let [cx (cast i64 (get x i)) cy (cast i64 (get y i))]
+          (when (!= cx cy) (set! answer (< cx cy)) (break :found 0))))
+      0)
+    (load answer)))
+
+;;; The migrations waiting in `migrations-dir`, in the order of their names.
+;;; One that does not read, or names no module, is said in REPORT and left
+;;; where it is.
+(defn read-migrations! [(a (dyn Allocator)) (report (ptr StrBuf))] (-> (ArrayList Migration))
+  (let [(mut names) (ArrayList::new [(slice u8)] a)
+        (mut out) (ArrayList::new [Migration] a)]
+    (match (fs/Directory::open a (migrations-dir))
+      (Err [_] 0)
+      (Ok [d0]
+        (let [(mut d) d0]
+          (loop
+            (match (fs/Directory::next! (mut d))
+              (Ok [entry]
+                (match entry
+                  (Some [e]
+                    (let [name (.name e)]
+                      (when (and (> (len name) 5) (= (subslice name (- (len name) 5) (len name)) ".coil"))
+                        (push! (mut names) (copy name))
+                        0)
+                      0))
+                  (None [] (break))))
+              (Err [_] (break))))
+          (fs/Directory::close! (mut d))
+          0)))
+    ; in the order of their names: a later one is written after an earlier
+    (for [i 1 (len names)]
+      (let [(mut k) i]
+        (loop
+          (when (or (= (load k) 0) (not-after? (get names (- (load k) 1)) (get names (load k))))
+            (break))
+          (let [t (get names (load k))]
+            (set! (mut names) (load k) (get names (- (load k) 1)))
+            (set! (mut names) (- (load k) 1) t)
+            (set! k (- (load k) 1))))))
+    (for [i 0 (len names)]
+      (let [name (get names i)
+            relative (text3 a (migrations-dir) "/" name)
+            path (match (canonical a relative) (Some [c] c) (None [] (copy relative)))]
+        (alloc/free a relative)
+        (match (fs/read-file a path)
+          (Err [_] (do (alloc/free a path) (alloc/free a name) 0))
+          (Ok [text]
+            (match (files/read-forms a text)
+              (files/Unreadable [message line column]
+                (do (open-record! report "(unreadable ")
+                    (push-quoted! report path)
+                    (push-str! report " ") (push-i64! report line)
+                    (push-str! report " ") (push-i64! report column)
+                    (push-str! report " ") (push-quoted! report message)
+                    (push-str! report ")")
+                    (alloc/free a message) (alloc/free a text) (alloc/free a path) (alloc/free a name)
+                    0))
+              (files/Readable [read]
+                (let [(mut all) read
+                      (mut forms) (ArrayList::new [files/Form] a)
+                      (mut module) ""]
+                  (for [k 0 (len all)]
+                    (let [f (get all k)]
+                      (match (.kind f)
+                        (files/Module [] (when (= (len (load module)) 0) (set! module (copy (.key f))) 0))
+                        (_ (do (push! (mut forms) f) 0)))))
+                  (if (= (len (load module)) 0)
+                      (do (open-record! report "(no-module ")
+                          (push-quoted! report path)
+                          (push-str! report ")")
+                          (files/free-forms! a (mut all)) (free! (mut forms))
+                          (alloc/free a text) (alloc/free a path) (alloc/free a name)
+                          0)
+                      (do
+                        ; the forms' keys are the forms list's now
+                        (free! (mut all))
+                        (push! (mut out) (Migration :path path :name name :module (load module)
+                                                    :text text :forms (load forms) :out false
+                                                    :why "" :sent false))
+                        0))))))))
+      0)
+    (free! (mut names))
+    (load out)))
+
+;;; M has landed: it goes to `applied/`, beside where it waited, so it is not
+;;; sent again, and is kept for whoever wants to read what was done.
+(defn applied! [(a (dyn Allocator)) (m (ptr Migration))] (-> i64)
+  (let [dir (text3 a (migrations-dir) "/applied" "")]
+    (match (fs/exists? a dir)
+      (Ok [there] (when (not there) (fs/create-dir a dir 493) 0))
+      (Err [_] 0))
+    (let [to (text3 a dir "/" (.name m))]
+      (match (fs/rename-file a (.path m) to)
+        (Ok [_] 0)
+        (Err [_] (panic "live.nrepl: a migration that landed could not be moved to .live/migrations/applied")))
+      (alloc/free a to))
+    (alloc/free a dir)
+    0))
+
+(defn migration-free! [(a (dyn Allocator)) (m (ptr Migration))] (-> i64)
+  (files/free-forms! a (field m forms))
+  (alloc/free a (.path m))
+  (alloc/free a (.name m))
+  (alloc/free a (.module m))
+  (alloc/free a (.text m))
+  (when (> (len (.why m)) 0) (alloc/free a (.why m)) 0)
+  0)
+
+;;; One file's part in a sync: its plan, and which of its touched forms and
+;;; deletes are left out of the batch because they did not compile.
+(defstruct Part
+  [(file i64)
+   (plan files/Plan)
+   (out (ArrayList bool))
+   (out-deletes (ArrayList bool))
+   ; for each touched form left out, whether it was left out with the rest of
+   ; a submission that did not compile, with no diagnostic of its own
+   (with-rest (ArrayList bool))])
+
+(defn part-free! [(a (dyn Allocator)) (p (ptr Part))] (-> i64)
+  (files/plan-free! a (field p plan))
+  (free! (field p out))
+  (free! (field p out-deletes))
+  (free! (field p with-rest))
+  0)
+
+;;; What the forms of the file F that were sent and did not land are now:
+;;; those of PART's plan left out, each with WHYS's diagnostic for it.
+(defn record-failed! [(a (dyn Allocator)) (f (ptr File)) (text (slice u8))
+                      (part (ptr Part)) (whys (ptr (ArrayList (slice u8))))] (-> i64)
+  (for [i 0 (len (.failed f))] (alloc/free a (get (.failed f) i)))
+  (clear! (field f failed))
+  (for [i 0 (len (.touched (.plan part)))]
+    (when (get (.out part) i)
+      (let [form (get (.forms (.plan part)) (get (.touched (.plan part)) i))]
+        (push! (field f failed) (copy (subslice text (.lo form) (.hi form))))
+        (push! (field f failed) (copy (get (load whys) i))))
+      0))
+  0)
+
+;;; Begin a record of OUT, a list being written, with TEXT: after a space when
+;;; another record is before it.
+(defn open-record! [(out (ptr StrBuf)) (text (slice u8))] (-> i64)
+  (when (> (len (str (load out))) 1) (push-str! out " ") 0)
+  (push-str! out text)
+  0)
+
+;;; The records of LIST, the text of a list of records as an edit's report is
+;;; (`live/last-report`), among those OUT holds.
+(defn push-records! [(out (ptr StrBuf)) (list (slice u8))] (-> i64)
+  (if (and (>= (len list) 2)
+           (= (cast i64 (get list 0)) 40)
+           (= (cast i64 (get list (- (len list) 1))) 41))
+      (when (> (len list) 2) (open-record! out (subslice list 1 (- (len list) 1))) 0)
+      (panic "live.nrepl: an edit's report is not a list"))
+  0)
+
+;;; Coil's diagnostic WHY is now why the touched form FORM of the part PART
+;;; did not land.
+(defn set-why! [(a (dyn Allocator))
+                (whys (ptr (ArrayList (ArrayList (slice u8)))))
+                (part i64)
+                (form i64)
+                (why (slice u8))] (-> i64)
+  (let [w (elem whys part)
+        old (get (load w) form)]
+    (when (> (len old) 0) (alloc/free a old) 0)
+    (set! w form (copy why))
+    0))
+
+
+;;; Whether MODULE is a module the program has a file of.
+(defn tracked-module? [(s (ptr Server)) (module (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (len (.files s))]
+      (when (= (.module (.tracked (elem (mut (.files s)) i))) module) (set! found true) 0))
+    (load found)))
+
+;;; Whether PATH, as a file of the program, is followed already.
+(defn tracked-path? [(s (ptr Server)) (path (slice u8))] (-> bool)
+  (>= (file-at s path) 0))
+
+;;; The file at PATH, of the module MODULE, joins the program's files with
+;;; nothing of it in the program yet (its baseline is its `module` form alone),
+;;; so this sync sends all of it: its part is added to PARTS, TEXTS and WHYS.
+(defn adopt-file! [(s (ptr Server))
+                   (a (dyn Allocator))
+                   (parts (ptr (ArrayList Part)))
+                   (texts (ptr (ArrayList (slice u8))))
+                   (whys (ptr (ArrayList (ArrayList (slice u8)))))
+                   (path (slice u8))
+                   (module (slice u8))] (-> i64)
+  (match (canonical a path)
+    (None [] 0)
+    (Some [at]
+      (if (tracked-path? s at)
+          (do (alloc/free a at) 0)
+          (let [baseline (text3 a "(module " module ")")]
+            (match (files/tracked-new a at baseline)
+              (Err [_] (do (alloc/free a at) 0))
+              (Ok [t]
+                (match (fs/read-file a at)
+                  (Err [_] (do (alloc/free a at) 0))
+                  (Ok [text]
+                    (do
+                      (push! (mut (.files s))
+                             (File :path at :tracked t
+                                   :failed (ArrayList::new [(slice u8)] a)
+                                   :seen 0 :status (copy "")
+                                   :took (copy "") :took-hash 0))
+                      (let [fi (- (len (.files s)) 1)]
+                        (match (files/plan a (field (elem (mut (.files s)) fi) tracked) text)
+                          (files/Planned [p]
+                            (let [(mut out) (ArrayList::new [bool] a)
+                                  (mut out-deletes) (ArrayList::new [bool] a)
+                                  (mut with-rest) (ArrayList::new [bool] a)
+                                  (mut why) (ArrayList::new [(slice u8)] a)]
+                              (for [x 0 (len (.touched p))]
+                                (push! (mut out) false) (push! (mut with-rest) false) (push! (mut why) ""))
+                              (for [x 0 (len (.deletes p))] (push! (mut out-deletes) false))
+                              (push! parts (Part :file fi :plan p :out (load out)
+                                                 :out-deletes (load out-deletes)
+                                                 :with-rest (load with-rest)))
+                              (push! texts text)
+                              (push! whys (load why))
+                              0))
+                          ; it reads as the module it is when the loader found it
+                          ; so: anything else is said by the sync of its importer
+                          (files/NotRead [m l c] (do (alloc/free a m) (alloc/free a text) 0))
+                          (files/ModuleChanged [was now] (do (alloc/free a now) (alloc/free a text) 0))
+                          (files/NoModule [] (do (alloc/free a text) 0))))
+                      0)))))
+            (alloc/free a baseline)
+            0)))))
+
+;;; A save that imports a module the program has no file of brings that
+;;; module's file into the program. Which file that is, Coil's loader says, as
+;;; the build would have found it (`jit-env-namespace-file`, from the roots the
+;;; build scanned, so a file added since is found). Each such file is followed
+;;; from now on and sent whole by this sync, and what it imports in turn is
+;;; looked for the same way. A module the library provides is not the
+;;; program's, and neither are live's own; a name the loader cannot find gets
+;;; Coil's own diagnostic when the import is compiled. Called with the
+;;; server's lock held.
+(defn adopt-new-modules! [(s (ptr Server))
+                          (a (dyn Allocator))
+                          (parts (ptr (ArrayList Part)))
+                          (texts (ptr (ArrayList (slice u8))))
+                          (whys (ptr (ArrayList (ArrayList (slice u8)))))] (-> i64)
+  (let [env (jit/jit-env-current (field s session))
+        (mut k) 0]
+    ; the parts this adds are looked at too: a new module's own new imports
+    (loop
+      (when (>= (load k) (len (load parts))) (break))
+      (let [(mut wanted) (ArrayList::new [(slice u8)] a)]
+        (let [plan (field (elem parts (load k)) plan)]
+          (for [i 0 (len (.touched plan))]
+            (let [f (get (.forms plan) (get (.touched plan) i))]
+              (match (.kind f)
+                (files/Import []
+                  (when (and (> (len (.key f)) 0)
+                             (not (= (.key f) "live"))
+                             (not (starts-with (.key f) "live."))
+                             (not (tracked-module? s (.key f))))
+                    (push! (mut wanted) (copy (.key f)))
+                    0))
+                (_ 0)))))
+        (for [w 0 (len wanted)]
+          (let [name (get wanted w)]
+            (when (not (tracked-module? s name))
+              (let [found (jit/jit-env-namespace-file (field s session) env name a)]
+                (when (and (not (.library found)) (> (len (.path found)) 0))
+                  (adopt-file! s a parts texts whys (.path found) name)
+                  0)
+                (when (> (len (.path found)) 0) (alloc/free a (.path found)) 0)
+                (when (> (len (.diagnostic found)) 0) (alloc/free a (.diagnostic found)) 0)
+                0))
+            (alloc/free a name)))
+        (free! (mut wanted))
+        (set! k (+ (load k) 1))))
+    (jit/jit-env-release! (field s session) env)
+    0))
+
+;;; Put PARTS, and TEXTS and WHYS with them, in an order where a file comes
+;;; after each file among them whose module it imports. Files that import each
+;;; other, which Coil does not allow, keep the order they had.
+(defn order-parts! [(s (ptr Server))
+                    (a (dyn Allocator))
+                    (parts (ptr (ArrayList Part)))
+                    (texts (ptr (ArrayList (slice u8))))
+                    (whys (ptr (ArrayList (ArrayList (slice u8)))))] (-> i64)
+  (let [n (len (load parts))
+        (mut placed) (ArrayList::new [bool] a)
+        (mut order) (ArrayList::new [i64] a)]
+    (for [i 0 n] (push! (mut placed) false))
+    (loop
+      (when (>= (len order) n) (break))
+      (let [(mut next) -1]
+        ; the first file not placed whose imports among PARTS are placed
+        (for [i 0 n]
+          (when (and (< (load next) 0) (not (get placed i)))
+            (let [(mut ready) true]
+              (for [j 0 n]
+                (when (and (!= i j) (not (get placed j)))
+                  (let [module (.module (.tracked (elem (mut (.files s)) (.file (elem parts j)))))]
+                    (when (files/imports? (field (elem parts i) plan) module)
+                      (set! ready false)
+                      0))
+                  0))
+              (when (load ready) (set! next i) 0))
+            0))
+        ; a cycle: the first not placed
+        (when (< (load next) 0)
+          (for [i 0 n]
+            (when (and (< (load next) 0) (not (get placed i))) (set! next i) 0)))
+        (set! (mut placed) (load next) true)
+        (push! (mut order) (load next))))
+    (let [(mut p2) (ArrayList::new [Part] a)
+          (mut t2) (ArrayList::new [(slice u8)] a)
+          (mut w2) (ArrayList::new [(ArrayList (slice u8))] a)]
+      (for [k 0 n]
+        (let [i (get order k)]
+          (push! (mut p2) (get (load parts) i))
+          (push! (mut t2) (get (load texts) i))
+          (push! (mut w2) (get (load whys) i))))
+      ; the elements moved to the new lists: the old ones give back their
+      ; storage, which is all they own
+      (free! parts)
+      (free! texts)
+      (free! whys)
+      (store! parts (load p2))
+      (store! texts (load t2))
+      (store! whys (load w2)))
+    (free! (mut placed))
+    (free! (mut order))
+    0))
+
+
+;;; CODE, an edit of the module NS sent as forms, has landed: each definition
+;;; of it is drift until a file says it (an import, and a migration, which
+;;; describes a change and is no definition, are not).
+(defn drifted! [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8)) (code (slice u8))] (-> i64)
+  (match (files/read-forms a code)
+    (files/Unreadable [message line column] (do (alloc/free a message) 0))
+    (files/Readable [read]
+      (let [(mut forms) read]
+        (for [i 0 (len forms)]
+          (let [f (get forms i)
+                text (subslice code (.lo f) (.hi f))
+                definition (match (.kind f)
+                             (files/Named [] true)
+                             (files/Impl [] true)
+                             (files/Other [] (not (starts-with text "(live/")))
+                             (_ false))]
+            (when definition
+              ; a definition sent again replaces what was sent of it before
+              (when (> (len (.key f)) 0) (undrift! s a ns (.key f)) 0)
+              (push! (mut (.drift s)) (Drift :module (copy ns) :key (copy (.key f)) :text (copy text)))
+              0)))
+        (files/free-forms! a (mut forms))
+        0))))
+
+;;; The definition KEY of MODULE is a file's again: it is not drift.
+(defn undrift! [(s (ptr Server)) (a (dyn Allocator)) (module (slice u8)) (key (slice u8))] (-> i64)
+  (let [(mut k) 0]
+    (loop
+      (when (>= (load k) (len (.drift s))) (break))
+      (let [d (get (.drift s) (load k))]
+        (if (and (= (.module d) module) (= (.key d) key))
+            (let [last (- (len (.drift s)) 1)]
+              (alloc/free a (.module d))
+              (alloc/free a (.key d))
+              (alloc/free a (.text d))
+              (set! (mut (.drift s)) (load k) (get (.drift s) last))
+              (pop! (mut (.drift s)))
+              0)
+            (set! k (+ (load k) 1)))))
+    0))
+
+;;; Say in REPORT what is drift still: each definition `eval` gave the program
+;;; that no file of the program has as it is now. One a file has, as it was
+;;; sent (an editor sent a saved form), is not drift any more.
+(defn report-drift! [(s (ptr Server)) (a (dyn Allocator)) (report (ptr StrBuf))] (-> i64)
+  (let [(mut k) 0]
+    (loop
+      (when (>= (load k) (len (.drift s))) (break))
+      (let [d (get (.drift s) (load k))
+            (mut said) false]
+        (for [i 0 (len (.files s))]
+          (let [f (elem (mut (.files s)) i)]
+            (when (and (not (load said)) (= (.module (.tracked f)) (.module d)))
+              (match (fs/read-file a (.path f))
+                (Err [_] 0)
+                (Ok [text]
+                  (do
+                    (match (files/read-forms a text)
+                      (files/Unreadable [message line column] (do (alloc/free a message) 0))
+                      (files/Readable [read]
+                        (let [(mut forms) read]
+                          (for [j 0 (len forms)]
+                            (let [g (get forms j)]
+                              (when (= (subslice text (.lo g) (.hi g)) (.text d)) (set! said true) 0)))
+                          (files/free-forms! a (mut forms))
+                          0)))
+                    (alloc/free a text)
+                    0)))
+              0)))
+        (if (load said)
+            (do (undrift! s a (.module d) (.key d)) 0)
+            (do
+              (open-record! report "(drift ")
+              (push-quoted! report (.module d))
+              (push-str! report " ")
+              (push-quoted! report (if (> (len (.key d)) 0) (.key d) (.text d)))
+              (push-str! report ")")
+              (set! k (+ (load k) 1))
+              0))))
+    0))
+
+
+;;; A hash of TEXT (64-bit FNV-1a), which says in `.live/status` which save of
+;;; a file the status is about, so that a reader can tell a status about the
+;;; file as it is from one about an earlier save. It decides nothing about what
+;;; to send.
+(defn text-hash [(text (slice u8))] (-> i64)
+  (let [(mut h) (primitive/cast i64 -3750763034362895579)]
+    (for [i 0 (len text)]
+      (set! h (primitive/imul (primitive/ixor (load h) (cast i64 (get text i)))
+                              1099511628211)))
+    (load h)))
+
+(extern getpid :as "getpid" :cc (cc/C) [] (-> i32))
+
+;;; Where the program says what it lacks of its files, beside `.nrepl-port`:
+;;; read by `coil check` with the live profile (`live.check`).
+(defn status-path [] (-> (slice u8))
+  ".live/status")
+
+;;; Write `.live/status`: the program's process, then for each file the save
+;;; its last sync read and what that sync left (`(pending LINE NAME
+;;; DIAGNOSTIC)`, `(kept FORM)`), then what the program runs that no file says
+;;; (`(drift MODULE NAME)`) and the migrations that wait (`(pending-migration
+;;; FILE MODULE DIAGNOSTIC)`, as the last sync left them). Written whole and then moved in,
+;;; so a reader never sees half of it.
+(defn write-status! [(s (ptr Server)) (a (dyn Allocator))] (-> i64)
+  (let [(mut out) (StrBuf::new a)]
+    (push-str! (mut out) "(live-status\n  (pid ")
+    (push-i64! (mut out) (primitive/cast i64 (getpid)))
+    (push-str! (mut out) ")")
+    (for [i 0 (len (.files s))]
+      (let [f (elem (mut (.files s)) i)]
+        (push-str! (mut out) "\n  (file ")
+        (push-quoted! (mut out) (.path f))
+        (push-str! (mut out) " ")
+        (push-i64! (mut out) (.seen f))
+        (push-str! (mut out) (.status f))
+        (push-str! (mut out) ")")))
+    (for [i 0 (len (.drift s))]
+      (let [d (get (.drift s) i)]
+        (push-str! (mut out) "\n  (drift ")
+        (push-quoted! (mut out) (.module d))
+        (push-str! (mut out) " ")
+        (push-quoted! (mut out) (if (> (len (.key d)) 0) (.key d) (.text d)))
+        (push-str! (mut out) ")")))
+    (push-str! (mut out) (.waiting s))
+    (when (.held s) (push-str! (mut out) "\n  (held)") 0)
+    (push-str! (mut out) ")\n")
+    (match (fs/exists? a ".live")
+      (Ok [there] (when (not there) (fs/create-dir a ".live" 493) 0))
+      (Err [_] 0))
+    (let [temporary (text3 a (status-path) ".new" "")]
+      (match (fs/write-file a temporary (str (load out)))
+        (Ok [_] (match (fs/rename-file a temporary (status-path))
+                  (Ok [_] 0)
+                  (Err [_] (eprintln "live: .live/status could not be written") 0)))
+        (Err [_] (eprintln "live: .live/status could not be written") 0))
+      (alloc/free a temporary))
+    (free! (mut out))
+    0))
+
+;;; Send the program the forms of its files it does not have, read from disk
+;;; now: the files whose paths ONLY names, or every file when ONLY is empty.
+;;; A form that does not compile is left out and the rest are sent again,
+;;; until what is left lands or nothing is left; but when WHOLE, all of it
+;;; lands or none of it does (`live/commit-whole`: a function it would pause
+;;; is its error), and when none does the files are held again, as `(holding)`
+;;; at the end says. Answers what was done, as a list of records (`sync`'s
+;;; reply). Called with the edits' turn and the
+;;; server's lock held; answers with the lock held and the turn let go.
+(defn converge! [(s (ptr Server)) (a (dyn Allocator)) (only (slice u8)) (whole bool)] (-> (slice u8))
+  (let [(mut report) (StrBuf::new a)
+        ; whether what WHOLE sends did not land, and the files are held again
+        (mut unlanded) false
+        (mut parts) (ArrayList::new [Part] a)
+        (mut texts) (ArrayList::new [(slice u8)] a)
+        (mut whys) (ArrayList::new [(ArrayList (slice u8))] a)
+        (mut migrations) (ArrayList::new [Migration] a)
+        ; why what was left of the submission did not compile, when no one
+        ; form of it was to blame: its category and Coil's diagnostic, said
+        ; after the forms left out for diagnostics of their own
+        (mut rejected-kind) ""
+        (mut rejected-why) ""
+        (mut wanted) -1
+        ; whether this sync sent an edit, where the records of the one that
+        ; landed begin in REPORT, and the parts (indexes) it took something of
+        (mut sent) false
+        (mut landed-from) 0
+        (mut took) (ArrayList::new [i64] a)]
+    (push-str! (mut report) "(")
+    ; while the files are held, every answer says so first; and what they
+    ; say is one change, so a sync that names one file checks all of them
+    ; together, as they will land
+    (when (.held s) (open-record! (mut report) "(holding)") 0)
+    ; which files
+    (when (> (len only) 0)
+      (match (canonical a only)
+        (None [] (do (open-record! (mut report) "(gone ") (push-quoted! (mut report) only)
+                     (push-str! (mut report) ")") (set! wanted -2) 0))
+        (Some [at]
+              (do
+                (set! wanted (file-at s at))
+                (when (< (load wanted) 0)
+                  (open-record! (mut report) "(not-in-program ")
+                  (push-quoted! (mut report) only)
+                  (push-str! (mut report) ")")
+                  (set! wanted -2)
+                  0)
+                (alloc/free a at)
+                0))))
+    (when (and (.held s) (>= (load wanted) 0))
+      (let [f (elem (mut (.files s)) (load wanted))]
+        (open-record! (mut report) "(asked ")
+        (push-quoted! (mut report) (.path f))
+        (push-str! (mut report) ")"))
+      (set! wanted -1)
+      0)
+    ; what each file asks for
+    (when (!= (load wanted) -2)
+      (for [i 0 (len (.files s))]
+        (when (or (< (load wanted) 0) (= i (load wanted)))
+          (let [f (elem (mut (.files s)) i)]
+            (match (fs/read-file a (.path f))
+              (Err [_] (do (open-record! (mut report) "(gone ") (push-quoted! (mut report) (.path f))
+                           (push-str! (mut report) ")") 0))
+              (Ok [text]
+                (match (files/plan a (field f tracked) text)
+                  (files/NotRead [message line column]
+                    (do (open-record! (mut report) "(unreadable ")
+                        (push-quoted! (mut report) (.path f))
+                        (push-str! (mut report) " ") (push-i64! (mut report) line)
+                        (push-str! (mut report) " ") (push-i64! (mut report) column)
+                        (push-str! (mut report) " ") (push-quoted! (mut report) message)
+                        (push-str! (mut report) ")")
+                        (alloc/free a message) (alloc/free a text) 0))
+                  (files/ModuleChanged [was now]
+                    (do (open-record! (mut report) "(module-changed ")
+                        (push-quoted! (mut report) (.path f))
+                        (push-str! (mut report) " ") (push-quoted! (mut report) was)
+                        (push-str! (mut report) " ") (push-quoted! (mut report) now)
+                        (push-str! (mut report) ")")
+                        (alloc/free a now) (alloc/free a text) 0))
+                  (files/NoModule []
+                    (do (open-record! (mut report) "(no-module ")
+                        (push-quoted! (mut report) (.path f))
+                        (push-str! (mut report) ")")
+                        (alloc/free a text) 0))
+                  (files/Planned [plan]
+                    (let [(mut out) (ArrayList::new [bool] a)
+                          (mut out-deletes) (ArrayList::new [bool] a)
+                          (mut with-rest) (ArrayList::new [bool] a)
+                          (mut why) (ArrayList::new [(slice u8)] a)]
+                      (for [k 0 (len (.touched plan))]
+                        (push! (mut out) false) (push! (mut with-rest) false) (push! (mut why) ""))
+                      (for [k 0 (len (.deletes plan))] (push! (mut out-deletes) false))
+                      (push! (mut parts) (Part :file i :plan plan :out (load out)
+                                               :out-deletes (load out-deletes)
+                                               :with-rest (load with-rest)))
+                      (push! (mut texts) text)
+                      (push! (mut whys) (load why))
+                      0)))))))
+          0))
+    ; the migrations waiting to go with what is sent
+    (let [read (read-migrations! a (mut report))]
+      (set! migrations read))
+    ; a module a save now imports that has no file in the program yet joins it
+    (adopt-new-modules! s a (mut parts) (mut texts) (mut whys))
+    ; a module's forms after those of the modules it imports, the order the
+    ; build reads them in
+    (order-parts! s a (mut parts) (mut texts) (mut whys))
+    ; send what is left, until it lands or nothing is left
+    (let [(mut done) false
+          ; whether this sync holds the edits' turn: it is let go after each
+          ; edit, as an edit lets it go, and taken again to send what is left
+          (mut turn) true]
+      (loop
+        (when (load done) (break))
+        (for [m 0 (len migrations)] (set! (.sent (elem (mut migrations) m)) false))
+        (let [(mut source) (StrBuf::new a)
+              (mut places) (ArrayList::new [Place] a)
+              (mut items) (ArrayList::new [Item] a)
+              ; the modules whose expressions this submission retires
+              (mut retiring) (ArrayList::new [(slice u8)] a)]
+          (for [k 0 (len parts)]
+            (let [part (elem (mut parts) k)
+                  f (elem (mut (.files s)) (.file part))
+                  text (get texts k)
+                  (mut any) false]
+              (for [i 0 (len (.touched (.plan part)))]
+                (when (not (get (.out part) i)) (set! any true) 0))
+              (for [i 0 (len (.deletes (.plan part)))]
+                (when (not (get (.out-deletes part) i)) (set! any true) 0))
+              (when (load any)
+                (let [module (.module (.tracked f))
+                      retired (retirements s a module)]
+                  (push! (mut retiring) module)
+                  (push-str! (mut source) "(module ")
+                  (push-str! (mut source) module)
+                  (push-str! (mut source) ")\n(import \"live\")\n")
+                  (push-str! (mut source) retired)
+                  (alloc/free a retired)
+                  (for [i 0 (len (.touched (.plan part)))]
+                    (when (not (get (.out part) i))
+                      (let [form (get (.forms (.plan part)) (get (.touched (.plan part)) i))
+                            start (len (str (load source)))]
+                        (push-str! (mut source) (subslice text (.lo form) (.hi form)))
+                        (push! (mut items) (Item :file k :form i :delete -1 :migration -1 :start start
+                                                 :end (len (str (load source)))))
+                        (push! (mut places) (Place :file (.path f) :line (.line form)
+                                                   :column (.column form) :start start
+                                                   :end (len (str (load source)))))
+                        (push-str! (mut source) "\n"))
+                      0))
+                  ; the migrations of this module, after the definitions they
+                  ; are for: only with a definition that changes
+                  (let [(mut touching) false]
+                    (for [i 0 (len (.touched (.plan part)))]
+                      (when (not (get (.out part) i)) (set! touching true) 0))
+                    (when (load touching)
+                      (for [m 0 (len migrations)]
+                        (let [mig (elem (mut migrations) m)]
+                          (when (and (not (.out mig)) (= (.module mig) module))
+                            (let [start (len (str (load source)))]
+                              (for [i 0 (len (.forms mig))]
+                                (let [form (get (.forms mig) i)
+                                      at (len (str (load source)))]
+                                  (push-str! (mut source) (subslice (.text mig) (.lo form) (.hi form)))
+                                  (push! (mut places) (Place :file (.path mig) :line (.line form)
+                                                             :column (.column form) :start at
+                                                             :end (len (str (load source)))))
+                                  (push-str! (mut source) "\n")))
+                              (push! (mut items) (Item :file -1 :form -1 :delete -1 :migration m
+                                                       :start start :end (len (str (load source)))))
+                              (set! (.sent mig) true))
+                            0)))
+                      0))
+                  (for [i 0 (len (.deletes (.plan part)))]
+                    (when (not (get (.out-deletes part) i))
+                      (let [start (len (str (load source)))]
+                        (push-str! (mut source) "(live/delete ")
+                        (push-str! (mut source) (get (.deletes (.plan part)) i))
+                        (push-str! (mut source) ")")
+                        (push! (mut items) (Item :file k :form -1 :delete i :migration -1 :start start
+                                                 :end (len (str (load source)))))
+                        (push-str! (mut source) "\n"))
+                      0))
+                  0))))
+          (if (= (len items) 0)
+              (do (set! done true) 0)
+              (let [status (if (.held s)
+                               (check-edit! s a (str (load source)) (mut places))
+                               (do
+                                 (rt/forget-landing!)
+                                 (set! (.editing s) (primitive/cast (ptr Connection) 0))
+                                 (compile-edit! s a (str (load source)) (mut places) whole)))
+                    kind (jit/jit-condition-kind (field s session))]
+                (cond (and (= status 0) (.held s))
+                    ; it checks: what it would send is said, and the program
+                    ; and what it has of its files are as they were
+                    (do
+                      (for [k 0 (len parts)]
+                        (let [part (elem (mut parts) k)
+                              f (elem (mut (.files s)) (.file part))]
+                          (for [i 0 (len (.touched (.plan part)))]
+                            (when (not (get (.out part) i))
+                              (let [form (get (.forms (.plan part)) (get (.touched (.plan part)) i))]
+                                (open-record! (mut report) "(held ")
+                                (push-quoted! (mut report) (.path f))
+                                (push-str! (mut report) " ")
+                                (push-i64! (mut report) (.line form))
+                                (push-str! (mut report) " ")
+                                (push-quoted! (mut report) (.key form))
+                                (push-str! (mut report) ")"))
+                              0))
+                          (for [i 0 (len (.deletes (.plan part)))]
+                            (when (not (get (.out-deletes part) i))
+                              (open-record! (mut report) "(held ")
+                              (push-quoted! (mut report) (.path f))
+                              (push-str! (mut report) " 0 ")
+                              (push-quoted! (mut report) (get (.deletes (.plan part)) i))
+                              (push-str! (mut report) ")")
+                              0))))
+                      (set! done true)
+                      0)
+                  (= status 0)
+                    (do
+                      (set! sent true)
+                      (for [r 0 (len retiring)] (retired! s (get retiring r)))
+                      ; the edit's own records, then what each file now has
+                      (set! landed-from (len (str (load report))))
+                      (push-records! (mut report) (rt/last-report))
+                      (for [k 0 (len parts)]
+                        (let [part (elem (mut parts) k)
+                              f (elem (mut (.files s)) (.file part))
+                              (mut in) (ArrayList::new [bool] a)
+                              (mut in-deletes) (ArrayList::new [bool] a)]
+                          (for [i 0 (len (.out part))] (push! (mut in) (not (get (.out part) i))))
+                          (for [i 0 (len (.out-deletes part))]
+                            (push! (mut in-deletes) (not (get (.out-deletes part) i))))
+                          (for [i 0 (len (.touched (.plan part)))]
+                            (when (get in i)
+                              (let [form (get (.forms (.plan part)) (get (.touched (.plan part)) i))]
+                                (when (> (len (.key form)) 0)
+                                  (undrift! s a (.module (.tracked f)) (.key form))
+                                  0)
+                                ; an import, and a bound definition (new:
+                                ; a changed one is not sent), are compiled as
+                                ; written, and their edit has no records
+                                (match (.kind form)
+                                  (files/Import []
+                                    (do (open-record! (mut report) "(imported ")
+                                        (push-str! (mut report) (.key form))
+                                        (push-str! (mut report) ")")
+                                        0))
+                                  (files/Named []
+                                    (when (.bound form)
+                                      (open-record! (mut report) "(defined ")
+                                      (push-str! (mut report) (.key form))
+                                      (push-str! (mut report) ")")
+                                      0))
+                                  (_ 0)))
+                              0))
+                          (files/land! a (field f tracked) (get texts k) (field part plan)
+                                       (slice in) (slice in-deletes))
+                          (let [(mut any) false]
+                            (for [i 0 (len in)] (when (get in i) (set! any true) 0))
+                            (for [i 0 (len in-deletes)] (when (get in-deletes i) (set! any true) 0))
+                            (when (load any) (push! (mut took) k) 0))
+                          (free! (mut in))
+                          (free! (mut in-deletes))))
+                      ; what a sync of every file took, for a hook that asks
+                      ; about one of them after it
+                      (let [said (str (load report))
+                            records (subslice said (load landed-from) (len said))]
+                        (for [t 0 (len took)]
+                          (let [f (elem (mut (.files s)) (.file (elem (mut parts) (get took t))))]
+                            (alloc/free a (.took f))
+                            (if (= (len only) 0)
+                                (do (set! (.took f) (copy records))
+                                    (set! (.took-hash f) (text-hash (get texts (get took t))))
+                                    0)
+                                (do (set! (.took f) (copy "")) 0)))))
+                      (for [m 0 (len migrations)]
+                        (let [mig (elem (mut migrations) m)]
+                          (when (and (.sent mig) (not (.out mig)))
+                            (applied! a mig)
+                            (open-record! (mut report) "(migrated ")
+                            (push-quoted! (mut report) (.path mig))
+                            (push-str! (mut report) ")")
+                            0)))
+                      (set! done true)
+                      0)
+                  ; which forms the diagnostics are in
+                  :else
+                    (let [(mut blamed) 0
+                          count (jit/jit-diagnostic-count (field s session))]
+                      (when (!= kind 1)
+                        (for [d 0 count]
+                          (let [at (if (jit/jit-diagnostic-error? (field s session) d)
+                                       (jit/jit-diagnostic-offset (field s session) d)
+                                       -1)]
+                            (for [j 0 (len items)]
+                              (let [item (get items j)]
+                                (when (and (>= at (.start item)) (< at (.end item)))
+                                  (if (>= (.migration item) 0)
+                                    (let [mig (elem (mut migrations) (.migration item))]
+                                      (when (not (.out mig))
+                                        (set! blamed (+ (load blamed) 1))
+                                        (set! (.out mig) true)
+                                        (set! (.why mig) (copy (jit/jit-diagnostic-text (field s session) d)))
+                                        0)
+                                      0)
+                                  (let [part (elem (mut parts) (.file item))]
+                                    (if (>= (.form item) 0)
+                                        (do
+                                          (when (not (get (.out part) (.form item)))
+                                            (set! blamed (+ (load blamed) 1))
+                                            0)
+                                          (set! (field part out) (.form item) true)
+                                          (set-why! a (mut whys) (.file item) (.form item)
+                                                    (jit/jit-diagnostic-text (field s session) d))
+                                          0)
+                                        (do
+                                          (when (not (get (.out-deletes part) (.delete item)))
+                                            (set! blamed (+ (load blamed) 1))
+                                            0)
+                                          (set! (field part out-deletes) (.delete item) true)
+                                          0))))
+                                  0))))))
+                      (when (= (load blamed) 0)
+                        ; no one form to leave out: none of them lands
+                        (for [j 0 (len items)]
+                          (let [item (get items j)]
+                            (if (>= (.migration item) 0)
+                              (let [mig (elem (mut migrations) (.migration item))]
+                                (when (not (.out mig))
+                                  (set! (.out mig) true)
+                                  (set! (.why mig) (copy (jit/jit-diagnostic (field s session))))
+                                  0)
+                                0)
+                            (let [part (elem (mut parts) (.file item))]
+                            (if (>= (.form item) 0)
+                                (do
+                                  (set! (field part out) (.form item) true)
+                                  (set! (field part with-rest) (.form item) true)
+                                  (set-why! a (mut whys) (.file item) (.form item)
+                                            (jit/jit-diagnostic (field s session)))
+                                  0)
+                                (do (set! (field part out-deletes) (.delete item) true) 0))))))
+                        (set! rejected-kind (if (= kind 1) "not-implemented" "does-not-compile"))
+                        (set! rejected-why (copy (jit/jit-diagnostic (field s session))))
+                        (set! done true)
+                        0)
+                      ; what lands whole lands all of it or none: none of
+                      ; it is sent, and the files are held as they were
+                      (when whole
+                        (set! done true)
+                        (set! unlanded true)
+                        0)
+                      0))
+                ; as an edit does: the turn goes, migrations run, and what
+                ; earlier edits retired is given back
+                (must "live.nrepl: the session's lock could not be released" (unlock! (field s lock)))
+                (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
+                (set! turn false)
+                ; a check sent the program nothing to land
+                (when (not (.held s)) (rt/land! (= status 0)) 0)
+                ; to send what is left: the turn before the lock, as every
+                ; edit takes them
+                (when (not (load done))
+                  (must "live.nrepl: the edits' turn could not be taken" (lock! (field s turn)))
+                  (set! turn true)
+                  0)
+                (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+                (when (and (= status 0) (rt/landed-clear?))
+                  (jit/jit-reclaim-retired! (field s session))
+                  0)
+                0))
+          (free! (mut places))
+          (free! (mut items))
+          (free! (mut retiring))
+          (free! (mut source))))
+      (when (load turn)
+        (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
+        0))
+    ; what did not land, and what the program keeps that the files do not have:
+    ; the forms left out for diagnostics of their own first, then why the rest
+    ; did not compile, with the forms that went with it (`rest`)
+    (let [(mut rest) (StrBuf::new a)]
+    (for [k 0 (len parts)]
+      (let [part (elem (mut parts) k)
+            f (elem (mut (.files s)) (.file part))
+            text (get texts k)]
+        (record-failed! a f text part (elem (mut whys) k))
+        ; what this sync found of the file, for `.live/status`
+        (let [(mut st) (StrBuf::new a)]
+          (for [i 0 (len (.touched (.plan part)))]
+            (when (get (.out part) i)
+              (let [form (get (.forms (.plan part)) (get (.touched (.plan part)) i))]
+                (push-str! (mut st) " (pending ")
+                (push-i64! (mut st) (.line form))
+                (push-str! (mut st) " ")
+                (push-quoted! (mut st) (.key form))
+                (push-str! (mut st) " ")
+                (push-quoted! (mut st) (get (get whys k) i))
+                (push-str! (mut st) ")"))
+              0))
+          (for [i 0 (len (.kept (.plan part)))]
+            (push-str! (mut st) " (kept ")
+            (push-quoted! (mut st) (files/tracked-text (field f tracked) (get (.kept (.plan part)) i)))
+            (push-str! (mut st) ")"))
+          (for [i 0 (len (.restart (.plan part)))]
+            (let [form (get (.forms (.plan part)) (get (.restart (.plan part)) i))]
+              (push-str! (mut st) " (restart ")
+              (push-i64! (mut st) (.line form))
+              (push-str! (mut st) " ")
+              (push-quoted! (mut st) (.key form))
+              (push-str! (mut st) ")")))
+          (alloc/free a (.status f))
+          (set! (.status f) (finish! (mut st)))
+          (set! (.seen f) (text-hash text)))
+        (for [i 0 (len (.touched (.plan part)))]
+          (when (get (.out part) i)
+            (let [form (get (.forms (.plan part)) (get (.touched (.plan part)) i))]
+              (if (get (.with-rest part) i)
+                  ; said after the rejection it went with
+                  (do
+                    (open-record! (mut rest) "(with-rest ")
+                    (push-quoted! (mut rest) (.path f))
+                    (push-str! (mut rest) " ")
+                    (push-i64! (mut rest) (.line form))
+                    (push-str! (mut rest) " ")
+                    (push-quoted! (mut rest) (.key form))
+                    (push-str! (mut rest) ")")
+                    0)
+                  (do
+                    (open-record! (mut report) "(pending ")
+                    (push-quoted! (mut report) (.path f))
+                    (push-str! (mut report) " ")
+                    (push-i64! (mut report) (.line form))
+                    (push-str! (mut report) " ")
+                    (push-quoted! (mut report) (.key form))
+                    (push-str! (mut report) " ")
+                    (push-quoted! (mut report) (get (get whys k) i))
+                    (push-str! (mut report) ")")
+                    0)))
+            0))
+        (for [i 0 (len (.kept (.plan part)))]
+          (open-record! (mut report) "(kept ")
+          (push-quoted! (mut report) (.path f))
+          (push-str! (mut report) " ")
+          (push-quoted! (mut report) (files/tracked-text (field f tracked) (get (.kept (.plan part)) i)))
+          (push-str! (mut report) ")"))
+        (for [i 0 (len (.restart (.plan part)))]
+          (let [form (get (.forms (.plan part)) (get (.restart (.plan part)) i))]
+            (open-record! (mut report) "(restart ")
+            (push-quoted! (mut report) (.path f))
+            (push-str! (mut report) " ")
+            (push-i64! (mut report) (.line form))
+            (push-str! (mut report) " ")
+            (push-quoted! (mut report) (.key form))
+            (push-str! (mut report) ")")))
+        (part-free! a part)
+        (alloc/free a text)
+        (let [w (elem (mut whys) k)]
+          (for [i 0 (len (load w))]
+            (when (> (len (get (load w) i)) 0) (alloc/free a (get (load w) i)) 0))
+          (free! w))))
+    (when (> (len (load rejected-kind)) 0)
+      (open-record! (mut report) "(rejected ")
+      (push-quoted! (mut report) (load rejected-kind))
+      (push-str! (mut report) " ")
+      (push-quoted! (mut report) (load rejected-why))
+      (push-str! (mut report) ")")
+      (alloc/free a (load rejected-why))
+      0)
+    (let [said (str (load rest))]
+      (when (> (len said) 0)
+        (open-record! (mut report) (subslice said (if (= (cast i64 (get said 0)) 32) 1 0) (len said)))
+        0))
+    (free! (mut rest)))
+    ; a hook that asks about a file whose save a sync of every file (the
+    ; program's own watcher) already took is told what that sync took, once:
+    ; it would otherwise hear only that nothing was new
+    (when (and (> (len only) 0) (>= (load wanted) 0) (not (load sent)))
+      (let [f (elem (mut (.files s)) (load wanted))]
+        (when (and (> (len (.took f)) 0) (= (.took-hash f) (.seen f)))
+          (open-record! (mut report) "(taken-earlier ")
+          (push-quoted! (mut report) (.took f))
+          (push-str! (mut report) ")")
+          (alloc/free a (.took f))
+          (set! (.took f) (copy ""))
+          0)
+        0))
+    (free! (mut took))
+    ; what runs that no file says, and then all of it in `.live/status`,
+    ; while the migrations that wait are still here to say
+    (report-drift! s a (mut report))
+    (let [(mut waiting) (StrBuf::new a)]
+      (for [m 0 (len migrations)]
+        (let [mig (elem (mut migrations) m)]
+          (when (.out mig)
+            (push-str! (mut waiting) "\n  (pending-migration ")
+            (push-quoted! (mut waiting) (.path mig))
+            (push-str! (mut waiting) " ")
+            (push-quoted! (mut waiting) (.module mig))
+            (push-str! (mut waiting) " ")
+            (push-quoted! (mut waiting) (.why mig))
+            (push-str! (mut waiting) ")")
+            0)))
+      (alloc/free a (.waiting s))
+      (set! (.waiting s) (finish! (mut waiting))))
+    ; what was to land whole did not: the files are held again, and say so
+    (when (load unlanded)
+      (set! (.held s) true)
+      (open-record! (mut report) "(holding)")
+      0)
+    (write-status! s a)
+    (for [m 0 (len migrations)]
+      (let [mig (elem (mut migrations) m)]
+        (when (.out mig)
+          (open-record! (mut report) "(pending-migration ")
+          (push-quoted! (mut report) (.path mig))
+          (push-str! (mut report) " ")
+          (push-quoted! (mut report) (.why mig))
+          (push-str! (mut report) ")")
+          0)
+        (migration-free! a mig)))
+    (free! (mut migrations))
+    (free! (mut parts))
+    (free! (mut texts))
+    (free! (mut whys))
+    (push-str! (mut report) ")")
+    (finish! (mut report))))
+
+;;; `sync`: send the program what its files say that it does not have, from
+;;; the file `file` names, or from every file of the program when the request
+;;; names none. The reply's `value` is what was done, as a list of records: the
+;;; edit's own (`(redefined f)`, `(deleted g)`, …), then `(pending FILE LINE
+;;; NAME DIAGNOSTIC)` for each form that did not land, with Coil's diagnostic;
+;;; `(kept FILE FORM)` for what the program keeps that the file no longer has
+;;; and no edit takes away; `(restart FILE LINE NAME)` for a changed `defn*`,
+;;; macro or other definition Coil holds static, which the program keeps as it
+;;; is until it restarts; `(imported MODULE)` for an import that landed;
+;;; `(rejected CATEGORY DIAGNOSTIC)` when what was left to send did not compile
+;;; and no one form of it was to blame, after the `pending` forms left out
+;;; before it, and then `(with-rest FILE LINE NAME)` for each form that did not
+;;; land with it; while the files are held, `(held FILE LINE NAME)` for each
+;;; form that checks and waits to land (LINE 0: a definition taken out), after
+;;; `(asked FILE)`, the file the request names; `(unreadable FILE LINE COLUMN MESSAGE)`, `(module-changed FILE WAS
+;;; NOW)`, `(no-module FILE)`, `(gone FILE)` and `(not-in-program FILE)`
+;;; for a file nothing was taken from.
+(defn sync! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
+  (let [s (server)
+        a (alloc/malloc-allocator)]
+    (must "live.nrepl: the edits' turn could not be taken" (lock! (field s turn)))
+    (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+    (if (not (ready? s))
+        (do
+          (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
+          (refuse! c (.id request) (.session request) "state-unavailable" (.unavailable s)))
+        ; `converge!` lets go of the turn
+        (let [report (converge! s a (.file request) false)]
+          (answer! c (.id request) (.session request) (.module s) report)
+          (alloc/free a report)
+          0))
+    (must "live.nrepl: the session's lock could not be released"
+          (unlock! (field s lock)))))
+
+;;; `hold`: from now on a sync checks what the program's files say against
+;;; the program, and says what does not compile, but lands none of it; the
+;;; program's own watcher sends nothing. A change that spans several saves is
+;;; made while the files are held, and lands as one edit with `land`.
+(defn hold! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
+  (let [s (server)
+        a (alloc/malloc-allocator)]
+    (must "live.nrepl: the edits' turn could not be taken" (lock! (field s turn)))
+    (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+    (if (not (ready? s))
+        (do
+          (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
+          (refuse! c (.id request) (.session request) "state-unavailable" (.unavailable s)))
+        (do
+          (set! (.held s) true)
+          (write-status! s a)
+          (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
+          (answer! c (.id request) (.session request) (.module s) "((holding))")
+          0))
+    (must "live.nrepl: the session's lock could not be released"
+          (unlock! (field s lock)))))
+
+;;; `land`: the files are held no longer, and the program is sent everything
+;;; they say that it does not have, as one edit, as `sync` sends it, but whole
+;;; or not at all: when some of it does not compile, or a function it does not
+;;; touch would pause, none of it lands, and the files are held still.
+(defn land-held! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
+  (let [s (server)
+        a (alloc/malloc-allocator)]
+    (must "live.nrepl: the edits' turn could not be taken" (lock! (field s turn)))
+    (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+    (if (not (ready? s))
+        (do
+          (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
+          (refuse! c (.id request) (.session request) "state-unavailable" (.unavailable s)))
+        (do
+          (set! (.held s) false)
+          ; `converge!` lets go of the turn; it holds the files again when
+          ; what they say does not land whole
+          (let [report (converge! s a "" true)]
+            (answer! c (.id request) (.session request) (.module s) report)
+            (alloc/free a report)
+            0)))
+    (must "live.nrepl: the session's lock could not be released"
+          (unlock! (field s lock)))))
 
 ;;; `eval`: one edit, or one expression.
 (defn eval! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
@@ -568,7 +2140,13 @@
         id (.id request)
         session (.session request)
         ns (if (> (len (.ns request)) 0) (.ns request) (.module s))
-        edits (definition? (.code request))]
+        origin (Origin :file (.file request) :line (.line request) :column (.column request))
+        a (alloc/malloc-allocator)
+        ; imports, then an expression that uses them
+        leading (leading-imports a (.code request))
+        edits (match leading
+                (Some [_] false)
+                (None [] (definition? (.code request))))]
     (when edits
       (must "live.nrepl: the edits' turn could not be taken" (lock! (field s turn)))
       0)
@@ -584,8 +2162,19 @@
                 0)
               (refuse! c id session "state-unavailable" (.unavailable s)))
           ; `edit!` lets go of the turn
-          edits (edit! c id session ns (.code request))
-          :else (evaluate! c id session ns (.code request)))
+          edits (edit! c id session ns (.code request) origin)
+          :else
+            (let [print-length (match (.print-length request)
+                                 (Some [n] n)
+                                 (None [] (.print-length s)))
+                  code (.code request)]
+              (match leading
+                (Some [l]
+                  (evaluate! c id session ns (subslice code 0 (.at l)) origin
+                             (subslice code (.at l) (len code))
+                             (origin-at origin (.line l) (.column l))
+                             print-length))
+                (None [] (evaluate! c id session ns "" origin code origin print-length)))))
     (must "live.nrepl: the session's lock could not be released"
           (unlock! (field s lock)))))
 
@@ -613,13 +2202,17 @@
     (let [status
             (if (not (ready? s))
                 1
-                (let [retired (retirements! s a ns)
+                (let [retired (retirements s a ns)
                       text
                         (text3 a
                                "(module "
                                ns
                                (text3 a ")\n(import \"live\")\n" retired (text3 a code "\n" "")))
-                      status (compile-edit! s a text)]
+                      ; accepted source, of no one request: it says no place
+                      (mut places) (ArrayList::new [Place] a)
+                      status (compile-edit! s a text (mut places) false)]
+                  (when (= status 0) (retired! s ns) 0)
+                  (free! (mut places))
                   (alloc/free a text)
                   (alloc/free a retired)
                   (if (= status 0)
@@ -665,18 +2258,119 @@
         (free! (mut code))))
     argument))
 
+
+; ---- following the files -------------------------------------------------------------
+
+;;; How long the watcher waits between two looks at the files.
+(defn watch-interval [] (-> i64)
+  200)
+
+;;; Start following the program's files on a thread of its own.
+(defn watch! [] (-> i64)
+  (let [(mut worker) (primitive/zeroed thread/Thread)]
+    (if (= (thread/Thread::spawn-configured (mut worker)
+                                            (primitive/fnptr-of watch-files)
+                                            (primitive/cast (ptr i8) 0)
+                                            (compiling-thread))
+           (: 0 i32))
+        (do (pthread_detach (.handle worker)) 0)
+        (panic "live.nrepl: the thread that follows the program's files could not be started"))))
+
+;;; Sync every file as a client's `sync` with no file does, and say on
+;;; standard error what was done, when anything was.
+(defn sync-all! [(s (ptr Server)) (a (dyn Allocator))] (-> i64)
+  (must "live.nrepl: the edits' turn could not be taken" (lock! (field s turn)))
+  (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+  (if (not (ready? s))
+      (do
+        (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
+        (must "live.nrepl: the session's lock could not be released" (unlock! (field s lock)))
+        (eprintln "live: the program's files are not followed: {}" (.unavailable s))
+        1)
+      (if (.held s)
+          ; the files are held: what they say is sent when they are let go
+          (do
+            (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
+            (must "live.nrepl: the session's lock could not be released" (unlock! (field s lock)))
+            0)
+          (let [report (converge! s a "" false)]
+            (must "live.nrepl: the session's lock could not be released" (unlock! (field s lock)))
+            (when (!= report "()") (eprintln "live: sync {}" report) 0)
+            (alloc/free a report)
+            0))))
+
+;;; Follow the program's files: whenever one of them reads the same on two
+;;; looks in a row and differently from the last time it was sent, send the
+;;; program what its files say (`converge!`), which also sends again what did
+;;; not land before. A file is read whole on each look: a save that replaces
+;;; it, as editors do, is a save like any other.
+(defn watch-files [(argument (ptr i8))] (-> (ptr i8))
+  (let [s (server)
+        a (alloc/malloc-allocator)
+        (mut seen) (ArrayList::new [(slice u8)] a)
+        (mut settling) (ArrayList::new [bool] a)
+        pause (match (time/Duration::millis (watch-interval))
+                (Ok [d] d)
+                (Err [_] (panic "live.nrepl: the watcher's interval is not a duration")))]
+    ; what changed between the build and now is sent first
+    (when (= (sync-all! s a) 0)
+      (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+      (let [(mut n) (len (.files s))
+            (mut paths) (ArrayList::new [(slice u8)] a)]
+        (for [i 0 (load n)] (push! (mut paths) (copy (.path (elem (mut (.files s)) i)))))
+        (must "live.nrepl: the session's lock could not be released" (unlock! (field s lock)))
+        (for [i 0 (load n)]
+          (push! (mut seen) (match (fs/read-file a (get paths i)) (Ok [t] t) (Err [_] (copy ""))))
+          (push! (mut settling) false))
+        (loop
+          (time/sleep pause)
+          ; a file the program took on since (a module a save imported) is
+          ; followed too. It may have been saved again since it was taken, so
+          ; it is looked at as new: the sync that follows sends what changed,
+          ; or nothing
+          (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+          (let [now (len (.files s))]
+            (for [i (load n) now] (push! (mut paths) (copy (.path (elem (mut (.files s)) i)))))
+            (must "live.nrepl: the session's lock could not be released" (unlock! (field s lock)))
+            (for [i (load n) now]
+              (push! (mut seen) (copy ""))
+              (push! (mut settling) false))
+            (set! n now))
+          (let [(mut due) false]
+            (for [i 0 (load n)]
+              (let [now (match (fs/read-file a (get paths i)) (Ok [t] t) (Err [_] (copy "")))]
+                (if (= now (get seen i))
+                    (do
+                      (alloc/free a now)
+                      ; read the same twice since it changed: it is saved
+                      (when (get settling i)
+                        (set! (mut settling) i false)
+                        (set! due true)
+                        0)
+                      0)
+                    (do
+                      (alloc/free a (get seen i))
+                      (set! (mut seen) i now)
+                      (set! (mut settling) i true)
+                      0))))
+            (when (load due) (sync-all! s a) 0)))))
+    (primitive/cast (ptr i8) 0)))
+
 ; ---- requests ----------------------------------------------------------------------
 
 (defn describe! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
   (let [a (alloc/malloc-allocator)
         (mut reply) (reply-to a (.id request))
-        (mut ops) (primitive/zeroed (array (slice u8) 4))]
+        (mut ops) (primitive/zeroed (array (slice u8) 7))]
     (set! (primitive/index (mut ops) 0) "clone")
     (set! (primitive/index (mut ops) 1) "close")
     (set! (primitive/index (mut ops) 2) "describe")
     (set! (primitive/index (mut ops) 3) "eval")
+    (set! (primitive/index (mut ops) 4) "sync")
+    (set! (primitive/index (mut ops) 5) "hold")
+    (set! (primitive/index (mut ops) 6) "land")
     (reply-ops! (mut reply)
-                (slice::new (primitive/cast (ptr (slice u8)) (mut ops)) 4))
+                (slice::new (primitive/cast (ptr (slice u8)) (mut ops)) 7))
     (reply-session! (mut reply) (.session request))
     (reply-status! (mut reply) "done")
     (let [bytes (reply-finish! (mut reply))]
@@ -713,6 +2407,9 @@
   (let [op (.op request)]
     (cond (= op "eval") (eval! c request)
           (= op "describe") (describe! c request)
+          (= op "sync") (sync! c request)
+          (= op "hold") (hold! c request)
+          (= op "land") (land-held! c request)
           (= op "clone") (clone! c request)
           (= op "close") (done! c request "done")
           :else (done! c request "unknown-op"))))
@@ -773,19 +2470,85 @@
                 (must "live.nrepl: a connection's lock could not be made"
                       (sync/Mutex::init (field c lock)))
                 (set! (.users c) 1)
-                (if (= (thread/Thread::spawn (mut reader)
-                                             (primitive/fnptr-of read-requests)
-                                             (primitive/cast (ptr i8) c))
+                (if (= (thread/Thread::spawn-configured (mut reader)
+                                                        (primitive/fnptr-of read-requests)
+                                                        (primitive/cast (ptr i8) c)
+                                                        (compiling-thread))
                        (: 0 i32))
                     (do (pthread_detach (.handle reader)) 0)
                     (release! c)))))))
     (primitive/cast (ptr i8) 0)))
 
+;;; Where a live build serves when its program does not say (`live.api`): on
+;;; the loopback, at the port `LIVE_NREPL_PORT` names, or one free, and it
+;;; follows its files (`watch-files`) unless `LIVE_WATCH` is 0. Says the port
+;;; on standard error. MODULE is the module forms are sent to when a request
+;;; names none.
+(defn start-default! [(module (slice u8))] (-> i64)
+  (let [a (alloc/malloc-allocator)
+        port (match (os/get-env a "LIVE_NREPL_PORT")
+               (Ok [found]
+                   (match found
+                     (Some [text]
+                           (match (parse-int (.bytes text))
+                             (Some [n] (if (and (>= n 0) (<= n 65535))
+                                           n
+                                           (panic "live: LIVE_NREPL_PORT is not a port")))
+                             (None [] (panic "live: LIVE_NREPL_PORT is not a number"))))
+                     (None [] 0)))
+               (Err [_] (panic "live: LIVE_NREPL_PORT could not be read")))
+        watching (!= (watch-setting) 0)
+        bound (start! "127.0.0.1" port module)]
+    (when (>= bound 0)
+      (eprintln "live: nREPL on {}" bound)
+      ; `start!` has already begun when LIVE_WATCH is 1
+      (when (and watching (!= (watch-setting) 1)) (watch!) 0)
+      0)
+    bound))
+
 ;;; Serve nREPL at HOST and PORT (0 picks a free one) on a thread of its own,
 ;;; and write the port bound to `.nrepl-port` in the working directory. MODULE
 ;;; is the module a form is submitted to when its request names none. Answers
-;;; the port, or -1 with the reason on standard error.
+;;; the port, or -1 with the reason on standard error. A program serves once:
+;;; a second start answers the port the first bound, wherever it asked. The
+;;; server follows the program's files (`watch-files`) when `LIVE_WATCH` is 1.
 (defn start! [(host (slice u8)) (port i64) (module (slice u8))] (-> i64)
+  (if (> (.bound (server)) 0)
+      (.bound (server))
+      (let [bound (serve! host port module)]
+        (when (and (>= bound 0) (= (watch-setting) 1)) (watch!) 0)
+        bound)))
+
+;;; How many elements of a list an expression's value prints, as
+;;; `LIVE_PRINT_LENGTH` says: a number, 0 or more, or -1 for all of them; 100
+;;; when it is not set. Anything else is a mistake the program stops for.
+(defn print-length-setting [] (-> i64)
+  (match (os/get-env (alloc/malloc-allocator) "LIVE_PRINT_LENGTH")
+    (Ok [found]
+        (match found
+          (Some [text]
+                (cond (= (.bytes text) "-1") -1
+                      :else (match (parse-int (.bytes text))
+                              (Some [n] (if (>= n 0)
+                                            n
+                                            (panic "live: LIVE_PRINT_LENGTH is a number, 0 or more, or -1 for all")))
+                              (None [] (panic "live: LIVE_PRINT_LENGTH is a number, 0 or more, or -1 for all")))))
+          (None [] 100)))
+    (Err [_] (panic "live: LIVE_PRINT_LENGTH could not be read"))))
+
+;;; What `LIVE_WATCH` says: 1, 0, or -1 when it is not set. Anything else is a
+;;; mistake the program stops for.
+(defn watch-setting [] (-> i64)
+  (match (os/get-env (alloc/malloc-allocator) "LIVE_WATCH")
+    (Ok [found]
+        (match found
+          (Some [text] (cond (= (.bytes text) "1") 1
+                             (= (.bytes text) "0") 0
+                             :else (panic "live: LIVE_WATCH is 1 or 0")))
+          (None [] -1)))
+    (Err [_] (panic "live: LIVE_WATCH could not be read"))))
+
+(defn serve! [(host (slice u8)) (port i64) (module (slice u8))] (-> i64)
   (let [s (server)
         a (alloc/malloc-allocator)]
     (set! (.module s) module)
@@ -796,13 +2559,17 @@
     ; from here an edit can land: the program's threads run it inside regions
     (rt/arm!)
     (let [(mut worker) (primitive/zeroed thread/Thread)]
-      (if (= (thread/Thread::spawn (mut worker)
-                                   (primitive/fnptr-of compile-later)
-                                   (primitive/cast (ptr i8) 0))
+      (if (= (thread/Thread::spawn-configured (mut worker)
+                                              (primitive/fnptr-of compile-later)
+                                              (primitive/cast (ptr i8) 0)
+                                              (compiling-thread))
              (: 0 i32))
           (do (pthread_detach (.handle worker)) 0)
           (panic "live.nrepl: the thread that compiles what edits leave for later could not be started")))
     (set! (.finished s) (ArrayList::new [(slice u8)] a))
+    (set! (.drift s) (ArrayList::new [Drift] a))
+    (set! (.waiting s) (copy ""))
+    (set! (.print-length s) (print-length-setting))
     (must "live.nrepl: the session's lock could not be made"
           (sync/Mutex::init (field s lock)))
     (must "live.nrepl: the lock edits take turns by could not be made"
@@ -828,7 +2595,10 @@
                                                (primitive/fnptr-of accept-clients)
                                                (primitive/cast (ptr i8) 0))
                          (: 0 i32))
-                      (do (pthread_detach (.handle acceptor)) bound)
+                      (do
+                        (pthread_detach (.handle acceptor))
+                        (set! (.bound s) bound)
+                        bound)
                       (do
                         (eprintln "live: the nREPL thread could not be started")
                         -1)))))))))

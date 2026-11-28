@@ -12,7 +12,7 @@
 (import "coil.jit" :as jit)
 (import "coil.cc" :as cc)
 
-(export submit! compile! lander land!)
+(export submit! compile! compile-whole! lander land!)
 
 ;;; Submit SOURCE, an edit, to SESSION, and land it: `compile!`, then `land!`.
 (defn submit! [(session (ptr jit/JitSession)) (a (dyn Allocator)) (source (slice u8))]
@@ -44,3 +44,9 @@
 (defn compile! [(session (ptr jit/JitSession)) (a (dyn Allocator)) (source (slice u8))]
   (-> i64)
   (jit/jit-compile-with-entry! session source "(live/commit)"))
+
+;;; `compile!`, for an edit that lands whole or not at all
+;;; (`live/commit-whole`): a function it would pause is its error instead.
+(defn compile-whole! [(session (ptr jit/JitSession)) (a (dyn Allocator)) (source (slice u8))]
+  (-> i64)
+  (jit/jit-compile-with-entry! session source "(live/commit-whole)"))

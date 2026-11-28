@@ -47,11 +47,37 @@ the server):
 
 - A definition is one edit. The reply's `value` says what it did, such as
   `((redefined greeting))` or `((retyped F) (paused G "in 'app.G': …"))`.
-- An expression runs on a thread of its own and replies with its value as `{}`
-  prints it.
+- An expression runs on a thread of its own, with the program to itself: no
+  thread of the program is inside a region while it runs (it waits for the
+  frame to end, as an edit does), so it may read and change what the program
+  holds without racing it. It replies with its value. It is
+  printed by a printer live makes from its type: the expression is first
+  checked, not run, as the subject of `(rt/printer-of VALUE)`, which live's
+  transform replaces with the printer's source (from `type-of` and the type's
+  fields and variants), and then it runs once with that printer. What has
+  `Display` prints as `{}` prints it; a struct with none as `(Todo :title "a"
+  :done false)`, a sum as its variant, a pointer to a struct as `&` and what
+  it points at, what has `Debug` (inside a value) as `{:?}` prints it, and
+  anything else as `#<TYPE>`. A list (a slice that is not text, an array, an
+  `ArrayList`, a `FixedList`) prints as `[…]`, at most 100 of its elements
+  and then `… N more`: an `eval`'s integer `print-length` says how many (-1
+  all), and `LIVE_PRINT_LENGTH`, where the program runs, how many when the
+  request does not say. `live eval --print-length N` sends it. A `HashMap`
+  prints as its own `Display` does, all of it.
+- An expression may come after `import` forms, for its own use:
+  `(import "coil.alloc" :as alloc) (alloc/malloc-allocator)`. They are
+  compiled with it, in its module. Coil keeps a module's imports, so the
+  module has them from then on; the reply says so first, as what the request
+  wrote to standard error (`err` before the reply that is `done`). They are
+  not drift: no file needs them, and a restart, which builds from the files,
+  does without them. Code that is only imports is an edit, as before.
+- `file`, `line` and `column`, as an editor sends them, say where the code is
+  written. Coil's diagnostic for a mistake in it then names that file, line and
+  column. Without them it names the submission (`<jit>`).
 - A refused edit replies `eval-error` with `ex` its category: `does-not-compile`
-  with Coil's diagnostic, or `not-implemented` for a change to an alias or a
-  constant the program already defines. When the
+  with Coil's diagnostic, or `not-implemented` for a change to an alias the
+  program already defines (a constant is defined again, and what reads it is
+  compiled again). When the
   program's state file is missing or is another build's, every `eval` replies
   `state-unavailable` and says where it looked.
 
@@ -60,6 +86,184 @@ constant type parameters), every method of its impls, every struct and every
 sum. A
 `defn*`, a function that takes or returns `Code`, and a function with a calling
 convention of its own (`:cc`) are compiled as written.
+
+### Editing the files
+
+The files a live program was built from are what you edit: the running
+program takes what they say. nREPL's `sync` (with `file`, one file; without,
+every file of the program) reads them from disk and sends the program, as one
+edit, the top-level forms it does not have: each form that reads differently
+from every form the program has of the file (as Coil's reader reads it, so
+spacing and comments are no change; Jimmy's ruling of 2026-11-24 on RULES §2:
+sync may match forms by source to decide what to send, as the compiler still
+decides what a change means), and a `(live/delete NAME)` for a definition a
+file no longer has. What the program
+has of each file starts as the exact text the build compiled, which its state
+keeps (`jit-env-source-text`). A form is sent where it is written, so Coil's
+diagnostic for it names its file and line. The reply's `value` is a list of
+records:
+
+- the edit's own, such as `(redefined f)`, `(changed Box)`, `(deleted g)`;
+- `(pending FILE LINE NAME DIAGNOSTIC)` for a form that did not compile: the
+  forms that do land without it, and it is sent again by every later `sync`
+  until it lands;
+- `(kept FILE FORM)` for what the program keeps though its file no longer has
+  it, and no edit takes away (an impl, a `derive`): it goes when the program
+  starts again;
+- `(restart FILE LINE NAME)` for a changed `defn*`, macro, or function with a
+  calling convention of its own, which is not sent: live does not give a
+  running program another (what was compiled against it calls it directly
+  and would keep the one it has; a C caller holds a `:cc` function's address,
+  and a macro's uses are expanded already), so the program runs the one it
+  started with until it restarts. Coil could retire it and define it again;
+  live chooses not to (Jimmy, 2026-11-24). Until the restart the program
+  lacks what its files say: `live sync` exits 1, and the Stop hook says so
+  once;
+- `(rejected CATEGORY DIAGNOSTIC)` when what was left to send did not compile
+  and no one form of it could be left out. It comes after the `pending`
+  forms left out before it (their diagnostics come first: what is left may
+  fail only for lack of them, as a sum's `Open` is in two sum types while the
+  old sum, whose new one waits for a `live/becomes`, still has it), and is
+  followed by a `(with-rest FILE LINE NAME)` for each form that did not land
+  with it, which has no diagnostic of its own. A form that names nothing (a
+  `derive`, a macro's call) is named by what it is: `derive Eq Status`;
+- `(unreadable FILE LINE COLUMN MESSAGE)`, `(module-changed FILE WAS NOW)`,
+  `(no-module FILE)`, `(gone FILE)`, `(not-in-program FILE)` for a file
+  nothing was taken from.
+
+A migration (`live/init`, `live/becomes`, `live/migrate`) describes a change,
+not the program, so it isn't in the program's files. It waits in
+`.live/migrations/NAME.coil` (a `(module …)` form, then the migration), in the
+directory the program runs in, and `sync` sends it with the edit it is for:
+after the definitions of its module that the edit sends, located at its own
+lines. Once the edit lands, it moves to `.live/migrations/applied/` and is not
+sent again. One that does not compile waits, with Coil's diagnostic, as
+`(pending-migration FILE DIAGNOSTIC)`, and so does a struct edit that needs it.
+Migrations are sent in the order of their names. A `live/init` or `live/becomes`
+for nothing the edit changes (a field it does not add or retype, a variant it
+does not remove or change) is refused at that form, whoever sends it: dropping
+it would lose what its author meant.
+
+A definition sent with `eval` that no file says is *drift*: it runs, and a
+restart, which builds from the files, would not have it. Every `sync` reply
+says each as `(drift MODULE NAME)` until a file of the program says it (a save
+whose form lands, or a file that already has the form as it was sent).
+
+After each sync, and each `eval` that defines something, the program writes
+`.live/status` beside `.nrepl-port`: its process, the save of each file its
+last sync read (a hash), what that sync left pending or kept, the drift, and
+the migrations that wait. `live.check` is a checker that reads it.
+`coil check --profile live`, with `live.check` in the profile's `use`, warns
+at each form the running program lacks (with live's reason: a migration it
+waits for, say), at a file whose save it has not taken yet, at drift, and at a
+migration that did not land. They are warnings, so whether the files compile
+is still only Coil's to say. A checker runs only on a program that checks, so
+a form that does not compile gets Coil's error and nothing else. A status is
+read only while the program that wrote it runs.
+
+live's own modules (`live`, `live.*`) are not followed: they are what makes
+the program live, not the program.
+
+A save that imports a module the program has no file of brings that module's
+file in, found as the build's loader finds it (`jit-env-namespace-file`, from
+the roots the build scanned, which the state keeps, so it works wherever the
+program runs): it is sent whole with the save, what it imports that is new
+comes too, and it is followed from then on. A relative path the build named
+is found the same way. A `file` sent to `sync` is read as the program reads
+it, so a client names it whole (`live` does).
+
+A module's forms are sent after those of the modules it imports, the order
+the build reads them in. A module's imports in the running program only add
+up: an import a file narrows or drops is still in the program until it
+restarts, and `coil check` says what no longer resolves in the files.
+
+A change that is only whole after several saves (a variant and every match
+on it, a signature and its callers) can be held. nREPL's `hold` holds the
+program's files: from then on a `sync` compiles what they say as an edit
+that lands whole would (`live/commit-whole`: a function the edit would pause
+is its error), as a candidate it throws away (`jit-prepare-with-entry!`, then
+`jit-abort-prepared!`), and answers `(holding)`, a `(held FILE LINE NAME)` for
+each form that compiles and would land, after `(asked FILE)`, the file the
+sync names (`live` answers a save with what of that file is held, and how
+many forms of other files are), and the usual `pending` for each that does not; a function it would pause is said in the diagnostic (`b would have
+to pause, as it no longer checks against it: …`). Nothing lands and nothing
+pauses, and the program's own watcher sends nothing. `land` lets the files go
+and syncs, so all of it lands as one edit, whole or not at all: when any of
+it does not land, none does, the files are held still, and the reply ends
+`(holding)`. A save that imports a module with a file of its own is checked with
+that file while held, and lands with the rest.
+
+A live build made with `live.api` and the profile below follows its files by
+itself: every 200 ms it reads them, and a file that reads the same twice since
+it changed is synced, which also sends again whatever was pending. What it
+did goes to standard error (`live: sync ((redefined step))`). `LIVE_WATCH=0`
+turns that off; a program that calls `live/start-nrepl!` itself follows its
+files when `LIVE_WATCH=1`.
+
+### Working with an agent
+
+`tools/live` is a command for a person or an agent working on a running
+program (`coil install` there puts `live` in `~/.local/bin`). It finds the
+program by the nearest `.nrepl-port` at or above the directory it is asked
+about.
+
+- `live sync [FILE]`: sync, and say what the program took and what it did
+  not; exit 0 when it has everything the files say, 1 when not, 2 when no
+  program answers.
+- `live eval EXPR [MODULE]`: evaluate in the running program.
+- `live hold`, `live land`: hold the files while a change spans several
+  saves, then land it as one edit. The Stop hook lands a hold the turn left.
+- `live hook`, `live session-start`, `live stop-hook`: Claude Code hooks.
+  After each Edit or Write of a `.coil` file, the program syncs that file, and
+  the agent is told what it took, or what it did not and why (Coil's
+  diagnostic, a paused function), as a problem to act on. A session is told at
+  its start that the project is a running program and how to work on it. A
+  turn does not end while the program lacks what its files say, or runs
+  drift.
+
+`claude-plugin/` is a Claude Code plugin with those three hooks and a skill
+(`skills/live-coil`) that says how to work on a running program. It needs
+`live` on the `PATH`.
+
+### Live in development only
+
+A program that imports `live` is live in every build. To be live only while
+you develop it, import `live.api` instead and make the live build a profile:
+
+```toml
+[dependencies]
+live = { path = "path/to/live-coil-2" }
+
+[profile.live]
+inherits = "debug"
+use = ["live", "live.nrepl", "live.check"]
+```
+
+```coil
+(module app)
+(import "live.api" :as live)
+
+(defn* main [] (-> i64)
+  (loop
+    (live/steady (frame))       ; a region, as `live/steady`
+    (live/blocking (wait)))     ; as `live/blocking`
+  0)
+```
+
+```sh
+coil build --profile live --emit-state build/live/app.state -o build/live/app
+coil build --release        # the program as written
+```
+
+The live build serves nREPL from the start of `main` by itself, on the
+loopback at `LIVE_NREPL_PORT` or a free port, which it says on standard error
+and writes to `.nrepl-port`. Every other build is the program as written:
+`live.api`'s `steady`, `blocking` and `around-callbacks` are their bodies
+alone, and the program has no compiler, no server and no gates. In the test
+program `tests/running/devonly.py` builds, that is 55 KB against 7.9 MB and a
+20 MB state. A program that starts the server itself (`live/start-nrepl!`,
+with `live.nrepl` imported) is served from there instead; a second start
+answers the port the first bound.
 
 ### Changing a struct or a sum
 
@@ -246,6 +450,12 @@ what the running game holds after each: new modules, structs and sums that
 change under the objects the game holds, a trait and its trait objects, the
 window's own module. `--keep` leaves the game running to be played (arrows,
 space, P).
+
+`game/play_files.py` writes the same game the way an agent works on a live
+program: it edits the game's files (in a copy of `game/`) and asks the
+running game to sync them after each step, with migrations as files in
+`.live/migrations/`. Every step's checks hold as in `play.py`, and at the end
+the files, built afresh, are the game: it builds and runs.
 
 ### The demo
 

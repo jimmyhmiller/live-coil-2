@@ -1,0 +1,5 @@
+{
+  "name": "live-coil",
+  "description": "Work on a running live-coil-2 program: every Edit or Write of a .coil file is sent to the running program, and what it took (or Coil's diagnostic for what it did not) comes back with the edit.",
+  "version": "0.1.0"
+}

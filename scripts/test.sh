@@ -37,6 +37,76 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -8
   [ "$rc" = 0 ] || fail=1
 fi
+# A program serves the requests nREPL clients send: integers, lists and
+# dictionaries among their keys, split anywhere.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/protocol.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -8
+  [ "$rc" = 0 ] || fail=1
+fi
+# A running program takes what its files say: `sync` sends the forms a save
+# touched, one edit for all of them, and says what did not land.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/sync.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -20
+  [ "$rc" = 0 ] || fail=1
+fi
+# A live build follows its files: a save lands with nothing sent to it.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/watch.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -10
+  [ "$rc" = 0 ] || fail=1
+fi
+# A migration waits in .live/migrations and is sent once, with its edit.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/migrations.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -12
+  [ "$rc" = 0 ] || fail=1
+fi
+# An expression's value prints whether or not its type has Display.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/printing.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -8
+  [ "$rc" = 0 ] || fail=1
+fi
+# What an expression leaves is retired by the next submission that lands.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/retire.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -12
+  [ "$rc" = 0 ] || fail=1
+fi
+# What live says of a save and of an eval: the form to blame first, a held
+# save's own forms, an eval's own imports.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/reporting.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -12
+  [ "$rc" = 0 ] || fail=1
+fi
+# A change held over several saves is checked, and lands as one edit.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/hold.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -12
+  [ "$rc" = 0 ] || fail=1
+fi
+# `coil check --profile live` says what a running program lacks of its files.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/gap.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -10
+  [ "$rc" = 0 ] || fail=1
+fi
+# `live`, the command an agent's hooks run, against a running program.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/cli.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -16
+  [ "$rc" = 0 ] || fail=1
+fi
+# A program written with live.api is live only in a build with the live
+# profile and its state: otherwise it has no compiler, server or gates.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/devonly.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -12
+  [ "$rc" = 0 ] || fail=1
+fi
 # A live program builds as any program does: without its state, and in a
 # project with a checker of its own.
 if [ $# = 0 ]; then

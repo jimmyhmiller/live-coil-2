@@ -1,0 +1,34 @@
+;;@ scenario edit.recompile.inference: a function the build accepted is accepted again when an edit recompiles it
+; `find` infers `(None)`'s type from where it stands, the let's result. An
+; edit to `Cell` recompiles it from the program's accepted source, and live
+; asks Coil's model of the program whether it still checks. That model tried
+; `(None)` alone, failed, and never tried again where it stands, so `find`
+; was paused and its callers waited (Coil 449888ab fixed it; dogfood,
+; 2026-11-23). Sent as text, the same function was never asked, so it landed.
+;;@ module app
+(module app) (import "live")
+(defstruct Cell [(occ i64) (stamp i64)])
+(defn cell-at [(i i64)] (-> Cell) (Cell :occ i :stamp 0))
+(defn find [(x i64)] (-> (Option i64))
+  (let [(mut found) (None)]
+    (for [k 0 4]
+      (when (= (.occ (cell-at (+ x k))) 2)
+        (set! found (Some k))))
+    found))
+(defn found-at [] (-> i64) (match (find 0) (Some [k] k) (None [] -1)))
+;;@ expect (found-at) = 2
+;;@ edit
+(module app)
+(defstruct Cell [(occ i64) (stamp i64) (grass i64 :default 3)])
+;;@ reports (recompiled find)
+;;@ expect (found-at) = 2
+;;@ edit
+(module app)
+(defn find [(x i64)] (-> (Option i64))
+  (let [(mut found) (None)]
+    (for [k 0 4]
+      (when (= (.occ (cell-at (+ x k))) 3)
+        (set! found (Some k))))
+    found))
+;;@ reports (redefined find)
+;;@ expect (found-at) = 3

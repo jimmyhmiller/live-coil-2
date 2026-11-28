@@ -1,0 +1,59 @@
+;;; What a program writes so it can be live, without being live unless it is
+;;; built to be.
+;;;
+;;; A program that imports `live` is live in every build. One that imports
+;;; this module instead says where its threads run the program (`steady`),
+;;; where they block (`blocking`), and how its framework's callbacks are
+;;; regions (`around-callbacks`), and is live only in a build with its compiler
+;;; state and the `live` metaprogram, such as a profile's:
+;;;
+;;;     [profile.live]
+;;;     inherits = "debug"
+;;;     use = ["live", "live.nrepl"]
+;;;
+;;;     coil build --profile live --emit-state build/live/app.state -o build/live/app
+;;;
+;;; That build serves nREPL from the start of `main` (`live.nrepl/start-default!`).
+;;; Every other build (`coil build`, `--release`, `coil test`) is the program
+;;; as written: each of these is its body alone, and the program has no
+;;; compiler, no server and no gates.
+(module live.api)
+(import "coil.primitive" :as primitive)
+(import "coil.slice" :use [subslice])
+(import "live.rt" :as rt)
+
+(export steady blocking around-callbacks)
+
+;;; Where SITE, a form, is written, as a person finds it: its file's name and
+;;; its line.
+(defn place [(site Code)] (-> (slice u8))
+  (let [file (primitive/code-file site)
+        (mut from) 0]
+    (for [i 0 (len file)]
+      (when (= (get file i) 47) (set! from (+ i 1)) 0))
+    (primitive/code-str (subslice file from (len file)) ":" (primitive/code-line site))))
+
+;;; `(steady BODY…)`: `live/steady` in a live build, and BODY otherwise.
+(defn steady [& (body Code)] (-> Code)
+  (if (primitive/code-session-active?)
+      `(let [took (rt/steady-begin! ~(place (primitive/code-call-site)))]
+         (defer (rt/steady-end! took))
+         ~@body)
+      `(do ~@body)))
+
+;;; `(blocking BODY…)`: `live/blocking` in a live build, and BODY otherwise.
+(defn blocking [& (body Code)] (-> Code)
+  (if (primitive/code-session-active?)
+      `(let [held (rt/blocking-begin! ~(place (primitive/code-call-site)))]
+         (defer (rt/blocking-end! held))
+         ~@body)
+      `(do ~@body)))
+
+;;; `(around-callbacks SETTER)`: `live/around-callbacks` in a live build, and
+;;; nothing otherwise: SETTER is not called, and the framework's callbacks are
+;;; its own.
+(defn around-callbacks [(setter Code)] (-> Code)
+  (if (primitive/code-session-active?)
+      `(~setter (primitive/cast (ptr i8) (primitive/fnptr-of rt/callback-begin))
+          (primitive/cast (ptr i8) (primitive/fnptr-of rt/callback-end)))
+      `0))
