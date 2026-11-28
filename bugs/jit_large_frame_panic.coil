@@ -1,0 +1,24 @@
+;;; A JIT submission whose function needs a stack frame over 16 MB stops the
+;;; whole process with a backend panic ("add-imm-hi: operand imm does not
+;;; fit") instead of failing the submission with a diagnostic.
+;;;
+;;;     coil run bugs/jit_large_frame_panic.coil
+;;;
+;;; Expected: "status: N" with N nonzero and a diagnostic, then "still alive".
+(module bugs.jit-large-frame-panic)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.jit" :use *)
+(import "coil.io" :use *)
+
+(defn main [] (-> i64)
+  (let [(mut session) (jit-session-new (malloc-allocator))]
+    (let [status (jit-compile! (mut session)
+                   "(import \"coil.primitive\" :as primitive)
+                    (defstruct Big [(xs (array i64 3000000))])
+                    (defn sum [] (-> i64)
+                      (let [(mut b) (primitive/zeroed Big)]
+                        (+ (get (.xs b) 0) (get (.xs b) 2999999))))")]
+      (println "status: {}" status)
+      (println "still alive")
+      (jit-reset! (mut session))
+      0)))

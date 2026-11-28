@@ -1,0 +1,2 @@
+(module deps)
+(defn one [] (-> i64) 1)

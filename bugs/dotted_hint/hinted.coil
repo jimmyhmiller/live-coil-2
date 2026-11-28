@@ -1,0 +1,4 @@
+(module hinted)
+(import "coil.io" :use *)
+(import "deps")
+(defn* main [] (-> i64) (println "{}" (deps/inner/twice 3)) 0)
