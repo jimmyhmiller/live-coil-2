@@ -1,10 +1,10 @@
 ; From live-research's sixth round (experiments/live-coil-2/r6/, 2026-11-28): an unchanged
-; defn*, or function with a calling convention of its own, that depends on a type an edit
-; lays out anew is compiled again from its source (Jimmy, 2026-11-28); one that no longer
-; compiles refuses the edit with Coil's diagnostic; a constant computed from the type is
-; defined again. Its `report SHOW` steps are left out.
+; defn*, or function with a calling convention of its own, that uses what an edit changes.
+; live compiles such a function once and for all, so the edit is refused (Jimmy,
+; 2026-11-29); a constant computed from a type is defined again with it. Its `report SHOW`
+; steps are left out.
 
-;;@ scenario defnstar.defnstar-loop-global: the project's recommended thread shape: a defn* loop whose region body is the defn* itself writing a global's field (a counter); the global's struct gains a field; the count kept by the loop must stay visible to live code
+;;@ scenario defnstar.defnstar-loop-global: the project's recommended thread shape: a defn* loop whose region body is the defn* itself writing a global's field (a counter); the global's struct gains a field; the count kept by the loop must stay visible to live code — refused: a defn* is compiled once and for all, and an edit that changes what one uses is refused (Jimmy, 2026-11-29)
 ;;@ edit
 (module app) (import "live")
 (import "coil.primitive" :as primitive)
@@ -16,7 +16,7 @@
 ;;@ expect (tick) = 0
 ;;@ expect (tick) = 0
 ;;@ expect (frames) = 2
-;;@ edit
+;;@ reject live: `app.tick` is a defn* (or has a calling convention of its own), which live compiles once and for all
 (module app)
 (defstruct Stats [(dropped i64) (frames i64)])
 (live/init Stats dropped 0)
@@ -25,7 +25,7 @@
 ;;@ expect (tick) = 0
 ;;@ expect (frames) = 3
 
-;;@ scenario defnstar.defnstar-reads-type: an UNCHANGED defn* (compiled as written, not live) reads a field of a global's struct; the struct gains a field in front; the defn* must read the right field afterwards, or the edit must say it needs a restart / be refused
+;;@ scenario defnstar.defnstar-reads-type: an UNCHANGED defn* (compiled as written, not live) reads a field of a global's struct; the struct gains a field in front; the defn* must read the right field afterwards, or the edit must say it needs a restart / be refused — refused: a defn* is compiled once and for all, and an edit that changes what one uses is refused (Jimmy, 2026-11-29)
 ;;@ edit
 (module app) (import "live")
 (import "coil.primitive" :as primitive)
@@ -38,7 +38,7 @@
 ;;@ expect (raw-x) = 3
 ;;@ expect (raw-set-y 5) = 5
 ;;@ expect (live-y) = 5
-;;@ edit
+;;@ reject live: `app.raw-set-y` is a defn* (or has a calling convention of its own), which live compiles once and for all
 (module app)
 (defstruct Point [(w i64) (x i64) (y i64)])
 (live/init Point w 100)
@@ -47,7 +47,7 @@
 ;;@ expect (raw-set-y 9) = 9
 ;;@ expect (live-y) = 9
 
-;;@ scenario defnstar.cc-reads-type: an unchanged function with a calling convention of its own (:cc, compiled as written) reads a global's struct; the struct gains a field in front
+;;@ scenario defnstar.cc-reads-type: an unchanged function with a calling convention of its own (:cc, compiled as written) reads a global's struct; the struct gains a field in front — refused: a defn* is compiled once and for all, and an edit that changes what one uses is refused (Jimmy, 2026-11-29)
 ;;@ edit
 (module app) (import "live")
 (import "coil.primitive" :as primitive)
@@ -58,7 +58,7 @@
 (defn* c-x :cc (cc/C) [] (-> i64) (.x (.cell kept)))
 (defn via-c [] (-> i64) (c-x))
 ;;@ expect (via-c) = 3
-;;@ edit
+;;@ reject live: `app.c-x` is a defn* (or has a calling convention of its own), which live compiles once and for all
 (module app)
 (defstruct Point [(w i64) (x i64) (y i64)])
 (live/init Point w 100)
@@ -80,7 +80,7 @@
 (live/init Point z 0)
 ;;@ expect (psize) = 24
 
-;;@ scenario defnstar.defnstar-builds-value: an unchanged defn* builds a Point in a fresh local each call and passes it to a live function; Point gains a field in front; the live function (recompiled for the new layout) must not read the defn*'s old-layout value with the new layout: the defn* builds a Point without the field the edit adds, so compiled again it does not compile, and the edit is refused with what Coil says, and nothing changes
+;;@ scenario defnstar.defnstar-builds-value: an unchanged defn* builds a Point in a fresh local each call and passes it to a live function; Point gains a field in front; the live function (recompiled for the new layout) must not read the defn*'s old-layout value with the new layout: the defn* builds a Point without the field the edit adds, so compiled again it does not compile, and the edit is refused with what Coil says, and nothing changes — refused: a defn* is compiled once and for all, and an edit that changes what one uses is refused (Jimmy, 2026-11-29)
 ;;@ edit
 (module app) (import "live")
 (import "coil.primitive" :as primitive)
@@ -89,13 +89,13 @@
 (defn gety [(p (ptr Point))] (-> i64) (.y p))
 (defn* probe [] (-> i64) (let [(mut p) (Point :x 3 :y 4)] (gety (mut p))))
 ;;@ expect (probe) = 4
-;;@ reject constructor 'app.Point' is missing field :w
+;;@ reject live: `app.probe` is a defn* (or has a calling convention of its own), which live compiles once and for all
 (module app)
 (defstruct Point [(w i64) (x i64) (y i64)])
 (live/init Point w 100)
 ;;@ expect (probe) = 4
 
-;;@ scenario defnstar.fnptr-old-layout: a function value to `px` (which reads Point.x through a pointer) is saved before Point gains a field in front; called afterwards on the global (now in the new layout), it must read x, not the new field
+;;@ scenario defnstar.fnptr-old-layout: a function value to `px` (which reads Point.x through a pointer) is saved before Point gains a field in front; called afterwards on the global (now in the new layout), it must read x, not the new field — refused: a defn* is compiled once and for all, and an edit that changes what one uses is refused (Jimmy, 2026-11-29)
 ;;@ edit
 (module app) (import "live")
 (import "coil.primitive" :as primitive)
@@ -109,7 +109,7 @@
 (defn call-saved [] (-> i64) (primitive/call-ptr (primitive/load (saved)) (.cell kept)))
 ;;@ expect (save) = 0
 ;;@ expect (call-saved) = 3
-;;@ edit
+;;@ reject live: `app.saved` is a defn* (or has a calling convention of its own), which live compiles once and for all
 (module app)
 (defstruct Point [(w i64) (x i64) (y i64)])
 (live/init Point w 100)

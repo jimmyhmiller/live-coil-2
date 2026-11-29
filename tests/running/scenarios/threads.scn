@@ -343,7 +343,7 @@
 ;;@ reports (changed Point)
 ;;@ expect (.sums (st)) = 14
 ;;@ expect (.pad (.cell kept)) = 100
-;;@ scenario threads.fixed: the function that holds the value across a blocking call may be a defn*, which no cell holds: an edit to the type still waits for it
+;;@ scenario threads.fixed: the function that holds the value across a blocking call may be a defn*, which no cell holds: live compiles it once and for all, and it uses the type, so an edit to the type is refused, naming it (Jimmy, 2026-11-29; until then the edit waited for the thread and landed, the defn* reading the retired cell)
 ;;@ edit
 (module app) (import "live")
 (import "coil.primitive" :as primitive)
@@ -386,20 +386,13 @@
 ;;@ expect (start) = 0
 ;;@ expect (hold) = 0
 ;;@ wait
-;;@ meanwhile (release) = 7
-;;@ edit
+;;@ reject live: `app.across` is a defn* (or has a calling convention of its own), which live compiles once and for all, and it uses `app.Point`, which this edit changes
 (module app)
 (defstruct Point [(pad i64) (y i64) (x i64)])
 (live/init Point pad 100)
 (def kept (var-static Point (Point :pad 0 :y 0 :x 0)))
-;;@ reports (changed Point)
-;;@ reports (recompiled step)
-;;@ expect (.sums (st)) = 7
-;;@ expect (.x (.cell kept)) = 3
-;;@ expect (across) = 7
-;;@ expect (set! (.sums (st)) 0) = 0
-;;@ expect (hold) = 0
-;;@ wait
 ;;@ expect (release) = 7
 ;;@ wait
 ;;@ expect (.sums (st)) = 7
+;;@ expect (.x (.cell kept)) = 3
+;;@ expect (across) = 7

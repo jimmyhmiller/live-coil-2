@@ -1,5 +1,4 @@
-;; From live-research's seventh round (r7-running/, 2026-11-28): a thread loop defined by an edit, not the program, is named for a restart as one the program was built with is.
-;;@ scenario restart.jit-loop: as builtin-loop, but the loop's defn* is sent in an edit after the program started (so it is not in the program's symbol table); the reply must still name it for a restart, or the loop must see the write: the loop goes on in the code it has, which the reply says
+;;@ scenario restart.edited-thin-loop: a thread's defn* loop sent in an edit after the program started, which only calls a live function in its region: the struct that function reads gains a field in front, the edit lands, and the loop reads the value as it is now (Jimmy, 2026-11-29; research round 7)
 ;;@ edit
 (module app) (import "live")
 (import "coil.primitive" :as primitive)
@@ -16,11 +15,12 @@
     (Err [_] 0)))
 (defn set-x [(v i64)] (-> i64) (set! (.x (.cell kept)) v) v)
 (defn seen [] (-> i64) (primitive/load (.cell out)))
+(defn look [] (-> i64) (primitive/store! (.cell out) (.x (.cell kept))) 0)
 ;;@ edit
 (module app)
 (defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
   (loop
-    (live/steady (primitive/store! (.cell out) (.x (.cell kept))))
+    (live/steady (look))
     (nap 2))
   argument)
 (defn start [] (-> i64)
@@ -35,7 +35,8 @@
 (defstruct Point [(w i64) (x i64) (y i64)])
 (live/init Point w 100)
 (def kept (var-static Point (Point :w 0 :x 0 :y 0)))
-;;@ reports (restart app.work)
+;;@ reports (changed Point)
 ;;@ expect (set-x 8) = 8
 ;;@ wait
-;;@ expect (seen) = 3
+;;@ expect (seen) = 8
+

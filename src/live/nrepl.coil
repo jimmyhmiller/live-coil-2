@@ -91,10 +91,7 @@
    ; why the last edit was refused as `old-code-in-use`: a thread parked on a
    ; paused function holds what it lays out anew, and the function's
    ; definition does not compile alone (ruling 3, 2026-11-28); "" otherwise
-   (old-code (slice u8))
-   ; the generations kept for code that is no cell's (`keep-code!`): until
-   ; the program starts again, as tokens Coil can be given back
-   (kept (ArrayList i64))])
+   (old-code (slice u8))])
 
 ;;; A definition an `eval` gave the program: its module, what it defines (a
 ;;; name, or an impl's header), and its text. It is drift until a file of the
@@ -628,7 +625,6 @@
                           first)))]
             (free! (mut none))
             (rt/land! (= status 0))
-            (when (= status 0) (keep-code! s) 0)
             (let [landed (= status 0)]
               (unless landed
                 (let [(mut why) (StrBuf::new a)]
@@ -647,21 +643,6 @@
               (alloc/free a code)
               (alloc/free a holder)
               landed)))))
-
-;;; When the edit that landed defined code that is no cell's (a `defn*`, or a
-;;; function with a calling convention of its own), keep its generation for
-;;; good: a thread's loop, or an address the program saved, can go on running
-;;; that code after a later edit retires it, and Coil's reclaiming sees
-;;; neither (Jimmy, 2026-11-28). Called with the session's lock.
-(defn keep-code! [(s (ptr Server))] (-> i64)
-  (when (rt/take-keeps-code!)
-    (let [token (jit/jit-generation-retain-current! (field s session))]
-      (when (< token 0)
-        (panic "live.nrepl: the generation of an edit's defn* could not be kept"))
-      (push! (field s kept) token)
-      0)
-    0)
-  0)
 
 (defn compile-edit! [(s (ptr Server))
                      (a (dyn Allocator))
@@ -796,7 +777,6 @@
     ; this program's own `live.rt` is the one the edit was compiled against
     (rt/land! (= status 0))
     (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
-    (when (= status 0) (keep-code! s) 0)
     ; what earlier edits retired, once no thread can be running it
     (when (and (= status 0) (rt/landed-clear?))
       (jit/jit-reclaim-retired! (field s session))
@@ -2053,7 +2033,6 @@
                   (set! turn true)
                   0)
                 (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
-                (when (= status 0) (keep-code! s) 0)
                 (when (and (= status 0) (rt/landed-clear?))
                   (jit/jit-reclaim-retired! (field s session))
                   0)
@@ -2308,12 +2287,6 @@
         edits (match leading
                 (Some [_] false)
                 (None [] (definition? (.code request))))]
-    ; what the program's threads run their regions from, of code an edit
-    ; added, is named before an edit takes the session: an edit that compiles
-    ; one again says the thread goes on in it (`live.rt/restarts`)
-    (when edits
-      (rt/resolve-outer! (primitive/cast (ptr i8) (primitive/fnptr-of locate)))
-      0)
     ; An edit that only defines paused functions again lands ahead of an edit
     ; that waits for a thread parked on one (ruling 6): it is tried with
     ; `live/commit-fix`, without the turn, and waits for its turn when it does
@@ -2421,7 +2394,6 @@
                                   (jit/jit-diagnostic (field s session)))
                         0))
                   status))]
-      (when (= status 0) (keep-code! s) 0)
       (must "live.nrepl: the session's lock could not be released"
             (unlock! (field s lock)))
       (rt/land! (= status 0))
@@ -2766,7 +2738,6 @@
           (panic "live.nrepl: the thread that compiles what edits leave for later could not be started")))
     (set! (.finished s) (ArrayList::new [(slice u8)] a))
     (set! (.drift s) (ArrayList::new [Drift] a))
-    (set! (.kept s) (ArrayList::new [i64] a))
     (set! (.waiting s) (copy ""))
     (set! (.print-length s) (print-length-setting))
     (must "live.nrepl: the session's lock could not be made"

@@ -32,7 +32,7 @@
 (defstruct Point [(x i64) (y i64)])
 (def kept (var-static Point (Point :x 3 :y 4)))
 (def alias (var-static (ptr Point) (primitive/cast (ptr Point) 0)))
-(defn* link [] (-> i64) (primitive/store! (.cell alias) (.cell kept)) 0)
+(defn link [] (-> i64) (primitive/store! (.cell alias) (.cell kept)) 0)
 (defn via-alias-set [(v i64)] (-> i64) (set! (.x (primitive/load (.cell alias))) v) v)
 (defn kept-x [] (-> i64) (.x (.cell kept)))
 (defn alias-x [] (-> i64) (.x (primitive/load (.cell alias))))
@@ -124,7 +124,7 @@
 (import "coil.var" :use [Var var-static])
 (defstruct Point [(x i64) (y i64)])
 (def held (var-static (ptr Point) (primitive/cast (ptr Point) 0)))
-(defn* stash [] (-> i64)
+(defn stash [] (-> i64)
   (let [p (primitive/cast (ptr Point) (alloc/malloc 16))]
     (set! (.x p) 3) (set! (.y p) 4)
     (primitive/store! (.cell held) p) 0))
@@ -158,7 +158,7 @@
 (defstruct Point [(x i64) (y i64)])
 (def held (var-static (ptr Point) (primitive/cast (ptr Point) 0)))
 (def kept (var-static Point (Point :x 1 :y 2)))
-(defn* stash [] (-> i64)
+(defn stash [] (-> i64)
   (let [p (primitive/cast (ptr Point) (alloc/malloc 16))]
     (set! (.x p) 3) (set! (.y p) 4)
     (primitive/store! (.cell held) p) 0))

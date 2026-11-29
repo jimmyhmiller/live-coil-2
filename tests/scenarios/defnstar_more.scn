@@ -1,9 +1,10 @@
-; From live-research's seventh round (experiments/live-coil-2/r7/, 2026-11-28): the paths
-; that define a defn* again from its source, past types: a constant, a retyped function;
-; storage of its own a defn* would lose; a saved raw address; a macro. Its `report SHOW`
-; steps are left out, and each expectation is what live does.
+; From live-research's seventh round (experiments/live-coil-2/r7/, 2026-11-28): a defn*
+; past types: a constant, a retyped function, storage of its own, a saved raw address; a
+; macro. A defn* is compiled once and for all: an edit that changes what one uses is
+; refused (Jimmy, 2026-11-29). Its `report SHOW` steps are left out, and each expectation
+; is what live does.
 
-;;@ scenario defnstar.defnstar-const: a constant read by an unchanged defn* is redefined; the defn* must see the new value
+;;@ scenario defnstar.defnstar-const: a constant read by an unchanged defn* is redefined; the defn* must see the new value — refused: a defn* is compiled once and for all, and an edit that changes what one uses is refused (Jimmy, 2026-11-29)
 ;;@ edit
 (module app) (import "live")
 (import "coil.primitive" :as primitive)
@@ -12,12 +13,12 @@
 (const K i64 4)
 (defn* k [] (-> i64) K)
 ;;@ expect (k) = 4
-;;@ edit
+;;@ reject live: `app.k` is a defn* (or has a calling convention of its own), which live compiles once and for all
 (module app)
 (const K i64 64)
-;;@ expect (k) = 64
+;;@ expect (k) = 4
 
-;;@ scenario defnstar.defnstar-static-counter: a defn* owns a counter (alloc-static i64) and also reads a global's struct; the struct changes, so the defn* is compiled again; the counter must keep counting (Dioxus subsecond resets it)
+;;@ scenario defnstar.defnstar-static-counter: a defn* owns a counter (alloc-static i64) and also reads a global's struct; the struct changes, so the defn* is compiled again; the counter must keep counting (Dioxus subsecond resets it) — refused: a defn* is compiled once and for all, and an edit that changes what one uses is refused (Jimmy, 2026-11-29)
 ;;@ edit
 (module app) (import "live")
 (import "coil.primitive" :as primitive)
@@ -31,7 +32,7 @@
     (primitive/load c)))
 ;;@ expect (bump) = 1
 ;;@ expect (bump) = 2
-;;@ edit
+;;@ reject live: `app.bump` is a defn* (or has a calling convention of its own), which live compiles once and for all
 (module app)
 (defstruct Point [(w i64) (x i64) (y i64)])
 (live/init Point w 100)
@@ -181,7 +182,7 @@
 (defn damage [(hp i64) (armor i64)] (-> i64) (+ 1000 (+ hp armor)))
 ;;@ expect (hit) = 90
 
-;;@ scenario defnstar.defnstar-static-holds-type: a defn* owns storage (alloc-static) holding a Point; Point gains a field in front, so the defn* is compiled again; its storage must keep the Point (migrated), not start over at zero or be read in the old layout: refused, as it would start from nothing; the Point it holds is kept
+;;@ scenario defnstar.defnstar-static-holds-type: a defn* owns storage (alloc-static) holding a Point; Point gains a field in front, so the defn* is compiled again; its storage must keep the Point (migrated), not start over at zero or be read in the old layout: refused, as it would start from nothing; the Point it holds is kept — refused: a defn* is compiled once and for all, and an edit that changes what one uses is refused (Jimmy, 2026-11-29)
 ;;@ edit
 (module app) (import "live")
 (import "coil.primitive" :as primitive)
@@ -194,14 +195,14 @@
 (defn cy [] (-> i64) (.y (cache)))
 ;;@ expect (put) = 0
 ;;@ expect (cx) = 3
-;;@ reject live: `app.cache` has storage of its own of `Point` (primitive/alloc-static), which live does not build again
+;;@ reject live: `app.cache` is a defn* (or has a calling convention of its own), which live compiles once and for all
 (module app)
 (defstruct Point [(w i64) (x i64) (y i64)])
 (live/init Point w 100)
 ;;@ expect (cx) = 3
 ;;@ expect (cy) = 4
 
-;;@ scenario defnstar.defnstar-fnptr: the address of a defn* that reads a global's struct is saved; the struct gains a field in front, so the defn* is compiled again; the saved address must reach code that reads the live global (or the edit say it cannot): a raw code address goes on reaching the code it was taken of, which reads the global as it was (spec §16.1, code for C: a trampoline through a cell follows)
+;;@ scenario defnstar.defnstar-fnptr: the address of a defn* that reads a global's struct is saved; the struct gains a field in front, so the defn* is compiled again; the saved address must reach code that reads the live global (or the edit say it cannot): a raw code address goes on reaching the code it was taken of, which reads the global as it was (spec §16.1, code for C: a trampoline through a cell follows) — refused: a defn* is compiled once and for all, and an edit that changes what one uses is refused (Jimmy, 2026-11-29)
 ;;@ edit
 (module app) (import "live")
 (import "coil.primitive" :as primitive)
@@ -216,13 +217,13 @@
 (defn set-x [(v i64)] (-> i64) (set! (.x (.cell kept)) v) v)
 ;;@ expect (save) = 0
 ;;@ expect (call-saved) = 3
-;;@ edit
+;;@ reject live: `app.raw-x` is a defn* (or has a calling convention of its own), which live compiles once and for all
 (module app)
 (defstruct Point [(w i64) (x i64) (y i64)])
 (live/init Point w 100)
 (def kept (var-static Point (Point :w 0 :x 0 :y 0)))
 ;;@ expect (set-x 8) = 8
-;;@ expect (call-saved) = 3
+;;@ expect (call-saved) = 8
 
 ;;@ scenario defnstar.macro-redefined: a macro (a Code -> Code function) is redefined; a live function that expanded the old macro must follow it, or the edit must say it did not (SBCL's classic stale-macro lie): refused in live's words; what used it keeps what it expanded to
 ;;@ edit

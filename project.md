@@ -493,44 +493,29 @@ code edits added (`coil.jit/jit-symbol-at`). A function that cannot be named
 counts as one the edit replaces, so on a system whose `dladdr` does not name a
 program's own functions every such edit waits.
 
-A live function that calls a `defn*` is bound to the one it was compiled with.
-So when a type changes, each `defn*` (or function with a calling convention of
-its own) that depends on it, and each that depends on one of those, is
-defined again from its accepted source, and each live function that reaches
-the type only through them is compiled again too (`recheck-through-fixed!`;
-Jimmy, 2026-11-28). One that no longer compiles against the type refuses the
-edit with Coil's diagnostic: a `defn*` has no cell to pause. A thread running
-one, as its loop, goes on in the code it has: the edit's reply says
-`(restart app.run)` of it (named as the system names the program's own code,
-read as the thread enters its first region). A constant computed from the
-type, `(sizeof T)`, is defined again with it.
+A `defn*`, or a function with a calling convention of its own, is compiled
+once and for all (Jimmy, 2026-11-29). It is where the program meets what is
+not live: `main`, a thread's entry (`Thread::spawn` takes a `:cc (cc/C)`
+function), a callback. live never defines one again, so its code is never
+retired and nothing is left running code that is gone:
 
-The same holds past types: a `defn*` that reads a constant defined again,
-or a global given a new cell, is defined again (one that no longer compiles
-refuses the edit). One that calls a function given another signature is not:
-it goes on calling the function as it was, as a function value saved before
-the retype does (coexist §18.3). A `defn*`
-with storage of its own (`primitive/alloc-static`) that holds a type the edit
-lays out anew by value refuses it: defined again, that storage would start from nothing, where a
-`defn`'s is carried over. `(live/unreached T)` answers it. A thread's loop
-that an edit defined is named for `(restart …)` too: the server asks the
-session for the frames the system cannot name before an edit takes the
-session.
+- An edit that changes what one uses (a type it lays out anew, a constant
+  defined again, a global given a new cell) is refused, `not-implemented`:
+  `live: `app.run` is a defn* … and it uses `app.Point`, which this edit
+  changes`. The compiler says what uses what (`coil.meta/dependents`). Move
+  what it does with that into a `defn` it calls: a loop whose body only calls
+  live functions in its regions uses nothing an edit changes.
+- An edit that defines one the program has again is refused in live's words,
+  and sent again as it is, it is left out: what runs it goes on in the one it
+  has, until the program starts again. `sync` says `(restart FILE LINE
+  NAME)` of one changed in a file, and sends nothing.
+- One that calls a function given another signature is not refused: it goes
+  on calling the function as it was, as a function value saved before the
+  retype does (coexist §18.3).
 
-The code such a thread or address goes on running stays: an edit that
-defines code that is no cell's (a `defn*`, or a function with a calling
-convention of its own, written or defined again) has its generation kept by
-the server, a lease Coil's reclaiming honours, until the program starts
-again (Jimmy, 2026-11-28; `live.nrepl/keep-code!`). Coil's reclaiming sees
-neither a thread's frames nor an address in the program's data. Memory grows
-by what such edits compile, and no more; when Coil says which definitions
-take a function's address (asked for), the leases nothing needs can go.
-
-A raw code address of a `defn*` taken before it is defined again
-(`primitive/fnptr-of`, saved) goes on reaching the old code, which reads
-what it read as it was: spec §16.1, code for C. The reply does not say so,
-since the compiler does not tell taking an address from a call (filed). A
-trampoline through a live function's cell follows.
+A constant computed from a type, `(sizeof T)`, is defined again with it, and
+what reads it is compiled again. A constant that sizes a struct's array is
+not changed under it (refused, `not-implemented`).
 
 A macro, or a function macros call (a `defn` that takes or returns Code), is
 not given again: what uses it is expanded already, and Coil gives no static

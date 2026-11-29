@@ -106,7 +106,7 @@
 (import "coil.var" :use [Var var-static])
 (defstruct Point [(x i64) (y i64)])
 (def ps (var-static (array (ptr Point) 1) (primitive/zeroed (array (ptr Point) 1))))
-(defn* stash [] (-> i64)
+(defn stash [] (-> i64)
   (let [p (primitive/cast (ptr Point) (alloc/malloc 16))]
     (set! (.x p) 3) (set! (.y p) 4)
     (primitive/store! (primitive/cast (ptr (ptr Point)) (.cell ps)) p) 0))
