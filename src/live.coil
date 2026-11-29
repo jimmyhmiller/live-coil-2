@@ -2496,6 +2496,40 @@
       (primitive/code-nth v 1)
       (primitive/code-nth `([]) 0)))
 
+;;; The variant of SOURCE, a sum as it is now, that V, a variant of it as it
+;;; was, is followed into by its fields' names: the one of V's name, when V
+;;; had each of its fields, by name and of the same type, as a struct's fields
+;;; are followed (Jimmy, 2026-11-29). Its fields may be in another order, and
+;;; fewer. `()` when there is none, or it is V as it was.
+(defn followed-variant [(source Code) (v Code)] (-> Code)
+  (let [(mut found) `()
+        was (variant-fields v)]
+    (for [k (sum-variants-at source) (primitive/code-count source)]
+      (let [now (primitive/code-nth source k)]
+        (when (and (same-text? (variant-name now) (variant-name v))
+                   (not (same-text? now v)))
+          (let [fields (variant-fields now)
+                (mut all) true]
+            (for [i 0 (primitive/code-count fields)]
+              (let [f (primitive/code-nth fields i)]
+                (unless (and (primitive/code-list? f)
+                             (= (primitive/code-count f) 2)
+                             (has-field? was (primitive/code-nth f 0) (primitive/code-nth f 1)))
+                  (set! all false)
+                  0)))
+            (when (load all) (set! found now) 0)
+            0))))
+    (load found)))
+
+;;; Where the field NAME is among FIELDS, a variant's, or -1.
+(defn field-position [(fields Code) (name Code)] (-> i64)
+  (let [(mut at) -1]
+    (for [i 0 (primitive/code-count fields)]
+      (when (same-text? (primitive/code-nth (primitive/code-nth fields i) 0) name)
+        (set! at i)
+        0))
+    (load at)))
+
 ;;; Lay the sum NAME out anew, as `reshape-struct!` does a struct.
 (defn reshape-sum! [(l (ptr Lowering))
                     (name Code)
@@ -2515,6 +2549,7 @@
             v-was (was-name name (primitive/code-source v-name))
             v-fields (variant-fields v)
             given (member-value l `live/becomes text v-name)
+            followed (followed-variant new v)
             ; a variant's fields are read under their own names
             where (if (entry? given) (primitive/code-nth given 0) name)
             binders (primitive/code-list-new)
@@ -2544,6 +2579,24 @@
                                                    ; a generic's field is of a type only
                                                    ; an instance has: it is whatever the
                                                    ; variant takes there
+                                                   (if generic
+                                                       `(rt/carried ~(primitive/code-nth bound k))
+                                                       (carried l
+                                                                names
+                                                                (primitive/code-nth field 1)
+                                                                (primitive/code-nth bound k))))))
+                    (primitive/code-list-push! arms
+                                               `(~v-was [~@bound]
+                                                   (~v-name ~@(primitive/code-list-done built)))))
+                (entry? followed)
+                  ; its fields by their names, in the order the variant has
+                  ; them now; one it no longer has is let go
+                  (let [built (primitive/code-list-new)
+                        now-fields (variant-fields followed)]
+                    (for [n 0 (primitive/code-count now-fields)]
+                      (let [k (field-position v-fields (primitive/code-nth (primitive/code-nth now-fields n) 0))
+                            field (primitive/code-nth v-fields k)]
+                        (primitive/code-list-push! built
                                                    (if generic
                                                        `(rt/carried ~(primitive/code-nth bound k))
                                                        (carried l
@@ -2881,6 +2934,7 @@
                           binders (variant-binders v)
                           names (primitive/code-list-new)
                           steps (primitive/code-list-new)
+                          followed (variant-fields (followed-variant source v))
                           (mut same) false]
                       (for [k (sum-variants-at source) (primitive/code-count source)]
                         (when (same-text? (primitive/code-nth source k) v) (set! same true) 0))
@@ -2893,7 +2947,10 @@
                               held (primitive/gensym)]
                           (primitive/code-list-push! names (primitive/code-nth b 0))
                           (primitive/code-list-push! steps
-                                                     (if (and (load same) (not (holds-no-pointer? type)))
+                                                     (if (and (or (load same)
+                                                                  ; a field followed by name
+                                                                  (>= (field-position followed (primitive/code-nth (primitive/code-nth (variant-fields v) k) 0)) 0))
+                                                              (not (holds-no-pointer? type)))
                                                          `(let [(mut ~held) ~(primitive/code-nth b 0)]
                                                             (rt/repoint-was! (rt/of [~type]) (rt/bytes-of (mut ~held)))
                                                             (forget ~held))

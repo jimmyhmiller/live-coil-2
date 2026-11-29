@@ -294,9 +294,14 @@ and each of its instances is built again.
   the program already has still compile. An edit that says neither is
   rejected: live does not invent a value.
 - A sum goes by its variants' names: a variant that is written as it was is
-  that variant still, wherever it is now in the sum. One the edit removes or
-  gives other fields takes `(live/becomes Shape Square (Box :w side :h side))`,
-  which reads the old variant's fields by name.
+  that variant still, wherever it is now in the sum. Its fields go by their
+  names, as a struct's do (Jimmy, 2026-11-29): one whose fields are in
+  another order, or that drops one, keeps each field it still has, of the
+  same type, and what that field holds (pointers in it are found and placed as
+  in a struct's). One the edit removes, or whose fields it adds to or gives
+  another type, takes `(live/becomes Shape Square (Box :w side :h side))`,
+  which reads the old variant's fields by name; a `live/becomes` for a
+  variant that needs none is what it says.
 - A function that uses the type is compiled again against it, or paused when
   it no longer typechecks (a constructor that does not name a new field, a
   match that does not cover a new variant). Impls and derives are declared

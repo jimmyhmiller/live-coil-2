@@ -1,0 +1,166 @@
+; A variant's fields are followed by name, as a struct's are (Jimmy, 2026-11-29, after
+; research round 16): a variant whose fields are reordered, or that drops one, keeps the
+; values the program holds, with no live/becomes. One that gains a field, or gives one
+; another type, still asks for one.
+
+;;@ scenario variant.reorder: the global holds (Rect 2 30); Rect's fields swap, by name
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defsum Shape (Circle [(r i64)]) (Rect [(w i64) (h i64)]))
+(def s (var-static Shape (Rect 2 30)))
+(def c (var-static Shape (Circle 7)))
+(defn wh [] (-> i64) (match (primitive/load (.cell s)) (Rect [w h] (+ w (* 100 h))) (_ -1)))
+(defn radius [] (-> i64) (match (primitive/load (.cell c)) (Circle [r] r) (_ -1)))
+;;@ expect (wh) = 3002
+;;@ edit
+(module app)
+(defsum Shape (Circle [(r i64)]) (Rect [(h i64) (w i64)]))
+(defn wh [] (-> i64) (match (primitive/load (.cell s)) (Rect [h w] (+ w (* 100 h))) (_ -1)))
+;;@ report ((changed Shape) (redefined wh) (recompiled radius))
+;;@ expect (wh) = 3002
+;;@ expect (radius) = 7
+
+;;@ scenario variant.reorder-with-becomes: a live/becomes for a reordered variant is what the variant becomes, as it says
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defsum Shape (Circle [(r i64)]) (Rect [(w i64) (h i64)]))
+(def s (var-static Shape (Rect 2 30)))
+(defn wh [] (-> i64) (match (primitive/load (.cell s)) (Rect [w h] (+ w (* 100 h))) (_ -1)))
+;;@ expect (wh) = 3002
+;;@ edit
+(module app)
+(defsum Shape (Circle [(r i64)]) (Rect [(h i64) (w i64)]))
+(defn wh [] (-> i64) (match (primitive/load (.cell s)) (Rect [h w] (+ w (* 100 h))) (_ -1)))
+(live/becomes Shape Rect (Rect (* 2 h) w))
+;;@ expect (wh) = 6002
+
+;;@ scenario variant.reorder-changed-struct: Rect holds a Point and a count; the fields swap while Point gains a field in front in the same edit, and the global's initializer is written for the new order: the Point the global holds is carried
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(defsum Shape (Dot) (Rect [(p Point) (n i64)]))
+(def s (var-static Shape (Rect (Point :x 3 :y 4) 5)))
+(defn sum [] (-> i64) (match (primitive/load (.cell s)) (Rect [p n] (+ (.x p) (* 10 (.y p)) (* 100 n))) (_ -1)))
+;;@ expect (sum) = 543
+;;@ edit
+(module app)
+(defstruct Point [(z i64 :default 9) (x i64) (y i64)])
+(defsum Shape (Dot) (Rect [(n i64) (p Point)]))
+(def s (var-static Shape (Rect 5 (Point :x 3 :y 4))))
+(defn sum [] (-> i64) (match (primitive/load (.cell s)) (Rect [n p] (+ (.x p) (* 10 (.y p)) (* 100 n) (* 1000 (.z p)))) (_ -1)))
+;;@ expect (sum) = 9543
+
+;;@ scenario variant.drop-field: Rect drops a field, as a struct may, and the global's initializer is written for it: the field it keeps is carried
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defsum Shape (Circle [(r i64)]) (Rect [(w i64) (h i64)]))
+(def s (var-static Shape (Rect 2 30)))
+(defn hh [] (-> i64) (match (primitive/load (.cell s)) (Rect [w h] h) (_ -1)))
+;;@ expect (hh) = 30
+;;@ edit
+(module app)
+(defsum Shape (Circle [(r i64)]) (Rect [(h i64)]))
+(def s (var-static Shape (Rect 30)))
+(defn hh [] (-> i64) (match (primitive/load (.cell s)) (Rect [h] h) (_ -1)))
+;;@ expect (hh) = 30
+
+;;@ scenario variant.grow-asks: a variant that gains a field still asks what the values become
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defsum Shape (Circle [(r i64)]) (Sq [(x i64)]))
+(def s (var-static Shape (Sq 5)))
+(defn sx [] (-> i64) (match (primitive/load (.cell s)) (Sq [x] x) (_ -1)))
+;;@ expect (sx) = 5
+;;@ reject live: say what each `Sq` the program already holds becomes
+(module app)
+(defsum Shape (Circle [(r i64)]) (Sq [(x i64) (y i64)]))
+(defn sx [] (-> i64) (match (primitive/load (.cell s)) (Sq [x y] (+ x y)) (_ -1)))
+;;@ expect (sx) = 5
+
+;;@ scenario variant.retype-asks: a variant whose field changes type still asks
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defsum Shape (Circle [(r i64)]) (Rect [(w i64) (h i64)]))
+(def s (var-static Shape (Rect 2 30)))
+(defn hh [] (-> i64) (match (primitive/load (.cell s)) (Rect [w h] h) (_ -1)))
+;;@ expect (hh) = 30
+;;@ reject live: say what each `Rect` the program already holds becomes
+(module app)
+(defsum Shape (Circle [(r i64)]) (Rect [(h i32) (w i64)]))
+(defn hh [] (-> i64) (match (primitive/load (.cell s)) (Rect [h w] (primitive/cast i64 h)) (_ -1)))
+;;@ expect (hh) = 30
+
+;;@ scenario variant.reorder-generic: a generic sum's variant swaps its fields: each instance the program holds keeps its values
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defsum Pair [T] (Empty) (Two [(a T) (b i64)]))
+(def s (var-static (Pair i64) (Two 4 6)))
+(defn ab [] (-> i64) (match (primitive/load (.cell s)) (Two [a b] (+ a (* 10 b))) (_ -1)))
+;;@ expect (ab) = 64
+;;@ edit
+(module app)
+(defsum Pair [T] (Empty) (Two [(b i64) (a T)]))
+(defn ab [] (-> i64) (match (primitive/load (.cell s)) (Two [b a] (+ a (* 10 b))) (_ -1)))
+;;@ expect (ab) = 64
+
+;;@ scenario variant.reorder-pointer: a variant holds a pointer to a global and a count; its fields swap while the global's struct grows in the same edit: the pointer, followed by name, points where the value is now
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(defsum Link (Unset) (To [(p (ptr Point)) (n i64)]))
+(def kept (var-static Point (Point :x 3 :y 4)))
+(def link (var-static Link (Unset)))
+(defn tie [] (-> i64) (primitive/store! (.cell link) (To (.cell kept) 5)) 0)
+(defn via-set [(v i64)] (-> i64) (match (primitive/load (.cell link)) (To [p n] (do (set! (.x p) v) (+ v n))) (Unset [] -1)))
+(defn kept-x [] (-> i64) (.x (.cell kept)))
+;;@ expect (tie) = 0
+;;@ edit
+(module app)
+(defstruct Point [(w i64 :default 1) (x i64) (y i64)])
+(def kept (var-static Point (Point :w 0 :x 0 :y 0)))
+(defsum Link (Unset) (To [(n i64) (p (ptr Point))]))
+(defn tie [] (-> i64) (primitive/store! (.cell link) (To 5 (.cell kept))) 0)
+(defn via-set [(v i64)] (-> i64) (match (primitive/load (.cell link)) (To [n p] (do (set! (.x p) v) (+ v n))) (Unset [] -1)))
+;;@ expect (via-set 6) = 11
+;;@ expect (kept-x) = 6
+
+;;@ scenario variant.reorder-own-memory: a variant holds a pointer to a Point in the program's own memory and a count; its fields swap while Point is laid out anew: the pointer is still found, and the edit refused, as it would be with the fields in place
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(defsum Link (Unset) (To [(p (ptr Point)) (n i64)]))
+(def link (var-static Link (Unset)))
+(defn stash [] (-> i64)
+  (let [p (primitive/cast (ptr Point) (alloc/malloc 16))]
+    (set! (.x p) 3) (set! (.y p) 4)
+    (primitive/store! (.cell link) (To p 5)) 0))
+(defn hx [] (-> i64) (match (primitive/load (.cell link)) (To [p n] (+ (.x p) n)) (Unset [] -1)))
+;;@ expect (stash) = 0
+;;@ expect (hx) = 8
+;;@ reject `app.link` holds a pointer to app.Point, in memory live does not build again
+(module app)
+(defstruct Point [(z i64) (x i64) (y i64)])
+(live/init Point z 0)
+(defsum Link (Unset) (To [(n i64) (p (ptr Point))]))
+(defn stash [] (-> i64) 0)
+(defn hx [] (-> i64) (match (primitive/load (.cell link)) (To [n p] (+ (.x p) n)) (Unset [] -1)))
+;;@ expect (hx) = 8
