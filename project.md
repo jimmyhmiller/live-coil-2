@@ -542,7 +542,11 @@ code calls (`live-closures`). An edit of the body redefines it, and a
 closure made before runs the new body: `(redefined NAME--live-body)`. The
 `defclosure` itself, sent again as it is, is left out; one given other
 captures, parameters or another return is refused, as the closure's values
-are laid out by them. A capture of a type an edit lays out anew is refused
+are laid out by them: the form's own mistake, so a sync leaves it out and
+lands the rest of the save. A closure's call (`NAME-call`) runs its body,
+for the outside-region warning; taking a function's address is not a call
+of it. A closure's struct and environment are not warned of as carried
+into a region: no edit lays them out anew. A capture of a type an edit lays out anew is refused
 as other storage live does not build again is. Each capture and parameter
 is `(name type)`; a closure that binds one by a pattern is compiled as
 written, and its body is not live.

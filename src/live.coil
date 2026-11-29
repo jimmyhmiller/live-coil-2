@@ -5573,9 +5573,13 @@
 ;;; return change is refused: its values are laid out by them, and its code is
 ;;; compiled once and for all.
 (defn live-closures [(modules Code)] (-> Code)
-  (if (not (primitive/code-session-active?))
-      modules
-      (let [state (primitive/code-session-state (empty-state))
+  ; without a session (`coil check`, a build with no state) a closure is
+  ; written so too, so that what it calls is said of it as of the program live
+  ; runs (`say-outside!`)
+  (do
+      (let [state (if (primitive/code-session-active?)
+                      (primitive/code-session-state (empty-state))
+                      (empty-state))
             (mut accepted) (ArrayList::new [(slice u8)] (malloc-allocator))
             out (primitive/code-list-new)]
         (for [i 0 (primitive/code-count (state-forms state))]
@@ -5602,8 +5606,10 @@
                                     (primitive/KindIs [_] true)
                                     (primitive/KindNotInProgram [] false)
                                     (primitive/KindNoProgram [] false))
+                                    ; the form's own mistake, as a struct that
+                                    ; needs an init is: a sync leaves it out and
+                                    ; lands the rest
                                     (do
-                                      (primitive/code-session-condition! (not-implemented))
                                       (primitive/report f
                                                         (primitive/code-str "live: the closure `"
                                                                             (primitive/code-source name)
@@ -6631,6 +6637,36 @@
     (cond (let-begun? f "live.rt.steady-begin!")
             (for [i 0 (primitive/code-count f)]
               (calls-outside! entry (primitive/code-nth f i) true live lowering fixed said through))
+          ; an address taken is no call: one of a live function is said, as
+          ; what calls it may call it here, and one of a function that is no
+          ; cell's is not followed into
+          ; (`code-decl` answers the function its operand names for it)
+          (and (>= (primitive/code-count f) 2)
+               (primitive/code-sym? (primitive/code-nth f 0))
+               (= (last-part (primitive/code-source (primitive/code-nth f 0))) "fnptr-of")
+               (match (primitive/code-decl f)
+                 (primitive/Declared [_ _ name _]
+                                     (match (primitive/code-decl (primitive/code-nth f 1))
+                                       (primitive/Declared [_ _ operand _] (same-text? name operand))
+                                       (primitive/DeclUnresolved [] false)
+                                       (primitive/DeclAmbiguous [] false)))
+                 (primitive/DeclUnresolved [] false)
+                 (primitive/DeclAmbiguous [] false)))
+            (let [target (primitive/code-nth f 1)
+                  callee (match (primitive/code-decl target)
+                           (primitive/Declared [_ _ name _] (primitive/code-source name))
+                           (primitive/DeclUnresolved [] "")
+                           (primitive/DeclAmbiguous [] ""))]
+              (when (and (not inside) (named? live callee) (not (named? said callee)))
+                (push! said callee)
+                (primitive/warn f
+                                (primitive/code-str "live: `"
+                                                    callee
+                                                    "` is live, and `"
+                                                    (primitive/code-source (primitive/code-nth entry 1))
+                                                    "` (a thread's entry or a callback: it has a calling convention of its own) takes its address outside every region, to call it there: an edit can land while it runs, and what it writes to a global the edit builds again is lost. Call it inside (live/steady …)"))
+                0)
+              0)
           (let-begun? f "live.rt.blocking-begin!")
             (for [i 0 (primitive/code-count f)]
               (calls-outside! entry (primitive/code-nth f i) false live lowering fixed said through))
@@ -6649,7 +6685,14 @@
                                                                                (primitive/code-source (primitive/code-nth signature 2)))
                                                                            "::"
                                                                            (last-part (primitive/code-source name)))
-                                                       (primitive/code-source name))]
+                                                       (primitive/code-source name))
+                                            ; a closure's call runs its body,
+                                            ; through the code it holds
+                                            ; (`live-closures`)
+                                            body (if (ends-with callee "-call")
+                                                     (primitive/code-str (subslice callee 0 (- (len callee) 5)) "--live-body")
+                                                     "")
+                                            callee (if (and (> (len body) 0) (named? live body)) body callee)]
                                         (when (and (or (and (match kind (primitive/FunctionDecl [] true) (_ false))
                                                             (named? live callee))
                                                        (and (match kind (primitive/MethodDecl [] true) (_ false))
@@ -6778,6 +6821,24 @@
         0))
   0)
 
+;;; Whether NAME, a struct of the module M, is a closure's, or its
+;;; environment's, as live writes a closure: M has its body, `NAME--live-body`
+;;; or, for `NAME-env`, `NAME--live-body`.
+(defn closure-struct? [(m Code) (name Code)] (-> bool)
+  (let [text (primitive/code-source name)
+        base (if (ends-with text "-env") (subslice text 0 (- (len text) 4)) text)
+        wanted (primitive/code-str base "--live-body")
+        (mut found) false]
+    (for [i 1 (primitive/code-count m)]
+      (let [f (primitive/code-nth m i)]
+        (when (and (primitive/code-list? f)
+                   (>= (primitive/code-count f) 2)
+                   (primitive/code-sym? (primitive/code-nth f 1))
+                   (= (primitive/code-source (primitive/code-nth f 1)) wanted))
+          (set! found true)
+          0)))
+    (load found)))
+
 ;;; The structs and sums MODULES of a program not in a session define, as
 ;;; `state-types` lists a session's: `(MODULE NAME SOURCE)`.
 (defn types-written [(modules Code)] (-> Code)
@@ -6787,7 +6848,11 @@
         (when (own-module? m)
           (for [i 1 (primitive/code-count m)]
             (let [f (primitive/code-nth m i)]
-              (when (or (struct-form? f) (sum-form? f))
+              ; a closure's struct and its environment are laid out by its
+              ; captures and parameters, which no edit changes
+              ; (`live-closures`): nothing carried of one is laid out anew
+              (when (and (or (struct-form? f) (sum-form? f))
+                         (not (closure-struct? m (primitive/code-nth f 1))))
                 (primitive/code-list-push! out `(~(primitive/code-nth m 0) ~(primitive/code-nth f 1) ~f))
                 0)))
           0)))

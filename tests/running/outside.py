@@ -82,6 +82,20 @@ PROGRAMS = {
     (loop (go d) (nap 1)))
   argument)
 """, "live: `app.Steps::go` is live"),
+    "a live closure called with no region": ("""
+(import "coil.closure" :use [defclosure])
+(defclosure stepper [(by i64)] [(z i64)] i64 (step))
+(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (let [c (stepper-new 1)] (loop (stepper-call c 0) (nap 1)))
+  argument)
+""", "live: `app.stepper--live-body` is live"),
+    "a live closure made outside a region and called inside one": ("""
+(import "coil.closure" :use [defclosure])
+(defclosure stepper [(by i64)] [(z i64)] i64 (step))
+(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (let [c (stepper-new 1)] (loop (live/steady (stepper-call c 0)) (nap 1)))
+  argument)
+""", False),
     "a call inside live/steady": ("""
 (defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
   (loop (live/steady (step)) (nap 1))
@@ -114,7 +128,8 @@ def main() -> int:
         source = HEAD + body
         # True: the warning of `step`; a text: a warning that starts so
         warned = expected is not False
-        wanted = WARNING if expected is True else (expected or WARNING)
+        # False: no warning of a call outside every region at all
+        wanted = WARNING if expected is True else (expected or "outside every region")
         built = compile_with(source, ["build", "app.coil", "-o", "app", "--emit-state", "app.state"])
         said = built.stdout + built.stderr
         check(f"{what}: builds", built.returncode == 0, said)
