@@ -1,0 +1,51 @@
+;;; Reproduction: generic instances made at a struct a session retires are never
+;;; given back, so a session that redefines a struct used by a generic grows with
+;;; every redefinition (live-coil-2's type edits, `tests/running/soak.py`).
+;;;
+;;;     coil build bugs/retired_type_instances.coil -o /tmp/rti && python3 - <<'PY'
+;;;     import subprocess
+;;;     p = subprocess.Popen(["/tmp/rti"], stdout=subprocess.PIPE, text=True)
+;;;     for line in p.stdout:
+;;;         rss = subprocess.run(["ps", "-o", "rss=", "-p", str(p.pid)], capture_output=True, text=True).stdout.strip()
+;;;         print(line.strip(), rss, "KB")
+;;;     PY
+;;;
+;;; Each round retires `P` and `g` and defines them again, `g` making an
+;;; `(ArrayList P)`, then calls `jit-reclaim-retired!`. The resident set's low
+;;; points rise about 35 KB a round (98 MB to 126 MB over 850 rounds on macOS);
+;;; with `g` using only `P` itself they rise about 10 KB a round.
+(module retired-type-instances)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.jit" :use *)
+(import "coil.io" :use *)
+(import "coil.str" :use *)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+
+(extern getrusage :as "getrusage" :cc (cc/C) [i32 (ptr i64)] (-> i32))
+
+;;; Resident memory now, as the task's info says it, in KB.
+(extern mach_task_self :as "mach_task_self" :cc (cc/C) [] (-> u32))
+
+(defn rss-kb [] (-> i64)
+  (let [(mut usage) (primitive/zeroed (array i64 32))]
+    (getrusage (: 0 i32) (primitive/cast (ptr i64) (mut usage)))
+    ; ru_maxrss is the third field after two timevals (4 i64): bytes on macOS
+    (/ (get (load usage) 4) 1024)))
+
+(defn main [] (-> i64)
+  (let [(mut session) (jit-session-new (malloc-allocator))]
+    (jit-compile! (mut session) "(import \"coil.arraylist\" :use *) (import \"coil.alloc\" :use [malloc-allocator]) (defstruct P [(x i64) (y i64)]) (defn g [] (-> i64) (let [(mut l) (ArrayList::new [P] (malloc-allocator))] (push! (mut l) (P :x 1 :y 2)) (len l)))")
+    (for [i 0 1000]
+      (let [(mut b) (StrBuf::new (malloc-allocator))]
+        (push-str! (mut b) (if (= (% i 2) 0)
+                               "(retire-defn g) (retire-struct P) (defstruct P [(x i64) (y i64) (z i64 :default 3)]) (defn g [] (-> i64) (let [(mut l) (ArrayList::new [P] (malloc-allocator))] (push! (mut l) (P :x 1 :y 2)) (len l)))"
+                               "(retire-defn g) (retire-struct P) (defstruct P [(x i64) (y i64)]) (defn g [] (-> i64) (let [(mut l) (ArrayList::new [P] (malloc-allocator))] (push! (mut l) (P :x 1 :y 2)) (len l)))"))
+        (let [src (str (load b))
+              fixed (if (= (% i 2) 0) src src)]
+          (when (!= (jit-compile! (mut session) fixed) 0)
+            (println "failed at {}: {}" i (jit-diagnostic (mut session)))))
+        (jit-reclaim-retired! (mut session))
+        (free! (mut b)))
+      (when (= (% i 50) 0) (println "{}" i)))
+    0))

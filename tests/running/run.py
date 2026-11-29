@@ -28,6 +28,10 @@ reaches it over nREPL while it runs.
                            before the edit is
     ;;@ stderr TEXT        what the program has written to standard error
                            contains TEXT
+    ;;@ ahead              the source that follows is an edit another client
+                           sends while the next edit waits: it is accepted
+                           (what the next edit waits for, it is the edit
+                           that lets it land; its reply may come after)
 
 The build of a program replies nothing, so a report step that follows a
 scenario's first edit has nothing to check and is passed over.
@@ -132,6 +136,7 @@ def run_scenario(path: Path, name: str, steps) -> list[str]:
             client = nrepl.Client(int(port_line))
             last_reply = None  # of the last edit sent; None for the build
             meanwhile = None   # (line, expression, wanted) for the next edit
+            ahead = None       # (line, source) another client sends meanwhile
             for index, (line, directive, lines) in enumerate(steps):
                 kind, _, rest = directive.partition(" ")
                 source = "\n".join(lines)
@@ -154,9 +159,30 @@ def run_scenario(path: Path, name: str, steps) -> list[str]:
                                 other.close()
                             asker = threading.Thread(target=ask, daemon=True)
                             asker.start()
+                        before = None
+                        if ahead is not None:
+                            before = {}
+
+                            def send_ahead(sent=ahead, got=before):
+                                time.sleep(1.5)
+                                other = nrepl.Client(int(port_line))
+                                got["reply"] = send_edit(other, sent[1])
+                                got["at"] = time.monotonic()
+                                other.close()
+                            sender = threading.Thread(target=send_ahead, daemon=True)
+                            sender.start()
                         reply = send_edit(client, source)
                         landed = time.monotonic()
                         last_reply = reply
+                        if before is not None:
+                            sender.join(timeout=60)
+                            at, _ = ahead
+                            ahead = None
+                            answer = before.get("reply")
+                            if answer is None:
+                                fail(at, "the edit sent ahead was not answered")
+                            elif "eval-error" in answer.get("status", []):
+                                fail(at, "the edit sent ahead was refused", answer.get("err", ""))
                         if "eval-error" in reply.get("status", []):
                             fail(line, "the edit was refused", reply.get("err", ""))
                         if beside is not None:
@@ -207,6 +233,8 @@ def run_scenario(path: Path, name: str, steps) -> list[str]:
                             fail(line, f"the reason does not contain {wanted!r}", reply.get("err", ""))
                     elif kind == "wait":
                         time.sleep(0.2)
+                    elif kind == "ahead":
+                        ahead = (line, source)
                     elif kind == "meanwhile":
                         expression, _, wanted = rest.rpartition(" = ")
                         meanwhile = (line, expression, wanted.strip())

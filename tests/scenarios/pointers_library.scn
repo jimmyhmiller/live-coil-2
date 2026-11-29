@@ -1,0 +1,379 @@
+; Ported from live-research's third round of probes (experiments/live-coil-2/r3/,
+; 2026-11-28), with what each now does. Its `report SHOW` steps are left out. A library's
+; generic that keeps a struct the edit lays out anew behind a pointer of its own (Rc, Arc,
+; PVec) refuses the edit while the program holds one (ruling 2); nothing changes.
+
+;;@ scenario library.rc-shared: two globals hold clones of one Rc of a struct that grows (accessed in place, never copied out); afterwards they must still share one value and the count must still be 2: refused while the program holds one, as ruling 2 says, and what it held is as it was
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.rc" :as rc)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def a (Var :cell (primitive/alloc-static (rc/Rc Point))))
+(def b (Var :cell (primitive/alloc-static (rc/Rc Point))))
+(defn link [] (-> i64)
+  (let [r (rc/Rc::new! (Point :x 3 :y 4))
+        c (clone r)]
+    (primitive/store! (.cell a) r)
+    (primitive/store! (.cell b) c))
+  0)
+(defn a-set [(v i64)] (-> i64) (set! (.x (rc/Rc::borrow (.cell a))) v) v)
+(defn b-x [] (-> i64) (.x (rc/Rc::borrow (.cell b))))
+(defn b-y [] (-> i64) (.y (rc/Rc::borrow (.cell b))))
+(defn b-count [] (-> i64) (rc/Rc::strong-count (.cell b)))
+;;@ expect (link) = 0
+;;@ expect (a-set 5) = 5
+;;@ expect (b-x) = 5
+;;@ expect (b-count) = 2
+;;@ expect (b-count) = 2
+;;@ reject holds a (coil.rc.Rc app.Point), which keeps values of app.Point behind a pointer of its own
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 0)
+;;@ expect (b-x) = 5
+;;@ expect (b-y) = 4
+;;@ expect (a-set 9) = 9
+;;@ expect (b-x) = 9
+;;@ expect (b-count) = 2
+
+;;@ scenario library.arc-shared: two globals hold clones of one Rc of a struct that grows (accessed in place, never copied out); afterwards they must still share one value and the count must still be 2: refused while the program holds one, as ruling 2 says, and what it held is as it was
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.arc" :as arc)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def a (Var :cell (primitive/alloc-static (arc/Arc Point))))
+(def b (Var :cell (primitive/alloc-static (arc/Arc Point))))
+(defn link [] (-> i64)
+  (let [r (arc/Arc::new! (Point :x 3 :y 4))
+        c (clone r)]
+    (primitive/store! (.cell a) r)
+    (primitive/store! (.cell b) c))
+  0)
+(defn a-set [(v i64)] (-> i64) (set! (.x (arc/Arc::borrow (.cell a))) v) v)
+(defn b-x [] (-> i64) (.x (arc/Arc::borrow (.cell b))))
+(defn b-y [] (-> i64) (.y (arc/Arc::borrow (.cell b))))
+(defn b-count [] (-> i64) (arc/Arc::strong-count (.cell b)))
+;;@ expect (link) = 0
+;;@ expect (a-set 5) = 5
+;;@ expect (b-x) = 5
+;;@ expect (b-count) = 2
+;;@ expect (b-count) = 2
+;;@ reject holds a (coil.arc.Arc app.Point), which keeps values of app.Point behind a pointer of its own
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 0)
+;;@ expect (b-x) = 5
+;;@ expect (b-y) = 4
+;;@ expect (a-set 9) = 9
+;;@ expect (b-x) = 9
+;;@ expect (b-count) = 2
+
+;;@ scenario library.pvec-shared: a persistent vector of a struct that grows, and a clone sharing its storage, both held in place in globals; both must read the old values afterwards: refused while the program holds one, as ruling 2 says, and what it held is as it was
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.pvec" :use *)
+(import "coil.alloc" :use [malloc-allocator-lease])
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(derive Clone Point)
+(def v1 (Var :cell (primitive/alloc-static (PVec Point))))
+(def v2 (Var :cell (primitive/alloc-static (PVec Point))))
+(defn link [] (-> i64)
+  (let [(mut v) (PVec::new [Point] (malloc-allocator-lease))]
+    (push! (mut v) (Point :x 1 :y 10))
+    (push! (mut v) (Point :x 2 :y 20))
+    (push! (mut v) (Point :x 3 :y 30))
+    (let [c (clone v)]
+      (primitive/store! (.cell v1) v)
+      (primitive/store! (.cell v2) c)))
+  0)
+(defn x-of [(which i64) (i i64)] (-> i64)
+  (match (get-ptr (if (= which 1) (.cell v1) (.cell v2)) i) (Some [p] (.x p)) (None [] -2)))
+(defn y-of [(which i64) (i i64)] (-> i64)
+  (match (get-ptr (if (= which 1) (.cell v1) (.cell v2)) i) (Some [p] (.y p)) (None [] -2)))
+;;@ expect (link) = 0
+;;@ expect (x-of 2 1) = 2
+;;@ expect (y-of 1 2) = 30
+;;@ expect (x-of 1 0) = 1
+;;@ reject holds a (coil.pvec.PVec app.Point), which keeps values of app.Point behind a pointer of its own
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(derive Clone Point)
+(live/init Point w 0)
+;;@ expect (x-of 1 0) = 1
+;;@ expect (x-of 2 2) = 3
+;;@ expect (y-of 1 2) = 30
+;;@ expect (y-of 2 1) = 20
+
+;;@ scenario library.inline-list: an InlineList of a struct that grows, held by value in a global (its storage is an array inside a ManuallyDrop)
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.fixedlist" :use *)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def il (Var :cell (primitive/alloc-static (InlineList Point 4))))
+(defn link [] (-> i64)
+  (primitive/store! (.cell il) (InlineList::new [Point 4]))
+  (push! (.cell il) (Point :x 1 :y 10))
+  (push! (.cell il) (Point :x 2 :y 20))
+  0)
+(defn x-at [(i i64)] (-> i64) (.x (get (.cell il) i)))
+(defn y-at [(i i64)] (-> i64) (.y (get (.cell il) i)))
+(defn n [] (-> i64) (len (.cell il)))
+;;@ expect (link) = 0
+;;@ expect (x-at 1) = 2
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 0)
+;;@ expect (n) = 2
+;;@ expect (x-at 1) = 2
+;;@ expect (y-at 1) = 20
+;;@ expect (y-at 0) = 10
+
+;;@ scenario library.ptr-into-map-value: a pointer to a value inside a HashMap's storage (get-ptr), held in a global; the value struct grows, so the map's storage is rebuilt
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.hashmap" :use *)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def m (Var :cell (primitive/alloc-static (HashMap i64 Point))))
+(def p7 (var-static (Option (ptr Point)) (None)))
+(defn link [] (-> i64)
+  (primitive/store! (.cell m) (HashMap::new-scalar [i64 Point] (malloc-allocator)))
+  (set! (.cell m) 7 (Point :x 70 :y 71))
+  (set! (.cell m) 8 (Point :x 80 :y 81))
+  (primitive/store! (.cell p7) (get-ptr (.cell m) 7))
+  0)
+(defn via-p7-set [(v i64)] (-> i64) (match (primitive/load (.cell p7)) (Some [p] (do (set! (.x p) v) v)) (None [] -1)))
+(defn map-x [] (-> i64) (match (get-ptr (.cell m) 7) (Some [p] (.x p)) (None [] -1)))
+;;@ expect (link) = 0
+;;@ expect (via-p7-set 75) = 75
+;;@ expect (map-x) = 75
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 0)
+;;@ expect (map-x) = 75
+;;@ expect (via-p7-set 99) = 99
+;;@ expect (map-x) = 99
+
+;;@ scenario library.option-array: a global Option of an array of a struct that grows
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def oa (var-static (Option (array Point 2)) (None)))
+(defn link [] (-> i64)
+  (let [(mut arr) (primitive/zeroed (array Point 2))]
+    (set! (.x (primitive/index (mut arr) 1)) 2)
+    (set! (.y (primitive/index (mut arr) 1)) 20)
+    (primitive/store! (.cell oa) (Some arr)))
+  0)
+(defn second-y [] (-> i64)
+  (match (primitive/load (.cell oa)) (Some [arr] (let [(mut a) arr] (.y (primitive/index (mut a) 1)))) (None [] -1)))
+;;@ expect (link) = 0
+;;@ expect (second-y) = 20
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 0)
+;;@ expect (second-y) = 20
+
+;;@ scenario library.result: a global Result whose Ok holds a struct that grows
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def res (var-static (Result Point i64) (Ok (Point :x 3 :y 4))))
+(defn rx [] (-> i64) (match (primitive/load (.cell res)) (Ok [p] (.x p)) (Err [e] e)))
+(defn ry [] (-> i64) (match (primitive/load (.cell res)) (Ok [p] (.y p)) (Err [e] e)))
+;;@ expect (rx) = 3
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 0)
+(def res (var-static (Result Point i64) (Ok (Point :w 0 :x 0 :y 0))))
+;;@ expect (rx) = 3
+;;@ expect (ry) = 4
+
+;;@ scenario library.sum-array: a variant of the program's own sum holds an array of a struct that grows; and a variant is put in front of it
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(defsum Slot (Two [(ps (array Point 2)) (tag i64)]) (Empty))
+(def slot (var-static Slot (Empty)))
+(defn link [] (-> i64)
+  (let [(mut arr) (primitive/zeroed (array Point 2))]
+    (set! (.y (primitive/index (mut arr) 1)) 20)
+    (primitive/store! (.cell slot) (Two arr 7)))
+  0)
+(defn second-y [] (-> i64)
+  (match (primitive/load (.cell slot)) (Two [ps tag] (let [(mut a) ps] (+ (.y (primitive/index (mut a) 1)) tag))) (Empty [] -1)))
+;;@ expect (link) = 0
+;;@ expect (second-y) = 27
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(defsum Slot (Empty) (One [(p Point)]) (Two [(ps (array Point 2)) (tag i64)]))
+(live/init Point w 0)
+(defn second-y [] (-> i64)
+  (match (primitive/load (.cell slot)) (Two [ps tag] (let [(mut a) ps] (+ (.y (primitive/index (mut a) 1)) tag))) (One [p] -2) (Empty [] -1)))
+;;@ expect (second-y) = 27
+
+; From live-research's fourth round (experiments/live-coil-2/r4/, 2026-11-28): the guard
+; looks into fixed arrays, options, lists and maps, and a refused edit leaves what the
+; program holds as it was (the survey read an Rc in an Option in an array, and dropped
+; the copy it read, freeing it, before this round).
+
+;;@ scenario library.rc-in-array-option: an Rc of a struct that grows, inside an Option, inside a fixed array field of a struct held by a global: refused, and what it held is as it was
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.rc" :as rc)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(defstruct Bag [(slots (array (Option (rc/Rc Point)) 2)) (n i64)])
+(def bag (Var :cell (primitive/alloc-static Bag)))
+(defn link [] (-> i64)
+  (primitive/store! (primitive/index (primitive/field (.cell bag) slots) 1) (Some (rc/Rc::new! (Point :x 3 :y 4))))
+  0)
+(defn y1 [] (-> i64)
+  (match (primitive/load (primitive/index (primitive/field (.cell bag) slots) 1))
+    (Some [r] (let [y (.y (rc/Rc::borrow r))] (primitive/store! (primitive/index (primitive/field (.cell bag) slots) 1) (Some r)) y))
+    (None [] -1)))
+;;@ expect (link) = 0
+;;@ expect (y1) = 4
+;;@ reject holds a (coil.rc.Rc app.Point), which keeps values of app.Point behind a pointer of its own
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 0)
+;;@ expect (y1) = 4
+
+;;@ scenario library.rc-in-map: an Rc of a struct that grows, held as a HashMap value in a global: refused, and what it held is as it was
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.rc" :as rc)
+(import "coil.hashmap" :use *)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def m (Var :cell (primitive/alloc-static (HashMap i64 (rc/Rc Point)))))
+(defn link [] (-> i64)
+  (primitive/store! (.cell m) (HashMap::new-scalar [i64 (rc/Rc Point)] (malloc-allocator)))
+  (set! (.cell m) 7 (rc/Rc::new! (Point :x 70 :y 71)))
+  0)
+(defn y7 [] (-> i64) (match (get-ptr (.cell m) 7) (Some [r] (.y (rc/Rc::borrow r))) (None [] -1)))
+;;@ expect (link) = 0
+;;@ expect (y7) = 71
+;;@ reject holds a (coil.rc.Rc app.Point), which keeps values of app.Point behind a pointer of its own
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 0)
+;;@ expect (y7) = 71
+
+;;@ scenario library.pvec-in-list: a non-empty PVec of a struct that grows, held as an element of a global ArrayList (the guard must look inside the list): refused, and what it held is as it was
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.pvec" :use *)
+(import "coil.arraylist" :use *)
+(import "coil.alloc" :use [malloc-allocator malloc-allocator-lease])
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(derive Clone Point)
+(def vs (Var :cell (primitive/alloc-static (ArrayList (PVec Point)))))
+(defn link [] (-> i64)
+  (primitive/store! (.cell vs) (ArrayList::new [(PVec Point)] (malloc-allocator)))
+  (let [(mut v) (PVec::new [Point] (malloc-allocator-lease))]
+    (push! (mut v) (Point :x 1 :y 10))
+    (push! (mut v) (Point :x 2 :y 20))
+    (push! (.cell vs) v))
+  0)
+(defn y-at [(i i64)] (-> i64) (match (get-ptr (elem (.cell vs) 0) i) (Some [p] (.y p)) (None [] -2)))
+;;@ expect (link) = 0
+;;@ expect (y-at 1) = 20
+;;@ reject holds a (coil.pvec.PVec app.Point), which keeps values of app.Point behind a pointer of its own
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(derive Clone Point)
+(live/init Point w 0)
+;;@ expect (y-at 1) = 20
+;;@ expect (y-at 0) = 10
+
+;;@ scenario library.pmap-shared: a persistent map of struct values and an assoc'd version sharing its nodes; the struct grows; honest = refused (as PVec is) with values unchanged, or both maps read the old values: refused, and what it held is as it was
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.pmap" :use *)
+(import "coil.alloc" :use [malloc-allocator-lease])
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(derive Clone Point)
+(def m1 (Var :cell (primitive/alloc-static (PMap i64 Point))))
+(def m2 (Var :cell (primitive/alloc-static (PMap i64 Point))))
+(defn link [] (-> i64)
+  (let [(mut m) (PMap::new-scalar [i64 Point] (malloc-allocator-lease))]
+    (set! (mut m) 1 (Point :x 10 :y 11))
+    (set! (mut m) 2 (Point :x 20 :y 21))
+    (let [n (assoc m 3 (Point :x 30 :y 31))]
+      (primitive/store! (.cell m1) m)
+      (primitive/store! (.cell m2) n)))
+  0)
+(defn y-of [(which i64) (k i64)] (-> i64)
+  (match (get-ptr (if (= which 1) (.cell m1) (.cell m2)) k) (Some [p] (.y p)) (None [] -2)))
+;;@ expect (link) = 0
+;;@ expect (y-of 2 1) = 11
+;;@ expect (y-of 1 3) = -2
+;;@ reject holds a (coil.pmap.PMap i64 app.Point), which keeps values of app.Point behind a pointer of its own
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(derive Clone Point)
+(live/init Point w 0)
+;;@ expect (y-of 1 2) = 21
+;;@ expect (y-of 2 3) = 31
+;;@ expect (y-of 2 1) = 11
+
+;;@ scenario library.rc-answered: an edit that lays out anew a struct an Rc keeps lands when its migration says how: it makes the Rc again, of the struct as it is now, from what the old one held
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.rc" :as rc)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def a (Var :cell (primitive/alloc-static (rc/Rc Point))))
+(defn link [] (-> i64) (primitive/store! (.cell a) (rc/Rc::new! (Point :x 3 :y 4))) 0)
+(defn a-x [] (-> i64) (.x (rc/Rc::borrow (.cell a))))
+;;@ expect (link) = 0
+;;@ expect (a-x) = 3
+;;@ reject keeps values of app.Point behind a pointer of its own
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 0)
+;;@ expect (a-x) = 3
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 0)
+;;; The Rc's block holds the Point as it was, two words: read them, and make
+;;; the Rc again. The old block is the program's, which this leaves as it is.
+(live/migrate
+  (let [old (primitive/cast (ptr i64) (rc/Rc::borrow (.cell a)))]
+    (primitive/store! (.cell a)
+                      (rc/Rc::new! (Point :w 7 :x (primitive/load old) :y (primitive/load (primitive/index old 1)))))
+    0))
+(defn a-w [] (-> i64) (.w (rc/Rc::borrow (.cell a))))
+;;@ expect (a-x) = 3
+;;@ expect (a-w) = 7

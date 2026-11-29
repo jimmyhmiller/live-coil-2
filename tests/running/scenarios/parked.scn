@@ -1,0 +1,261 @@
+;;@ scenario parked.lands-first: an edit that lays out anew what a thread parked on a paused function holds, and defines that function again, lands the function first, alone; the thread runs out of its region with the values as it had them, and then the change lands (ruling 3, 2026-11-28)
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.time" :as time)
+(import "coil.thread" :as thread)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defstruct State [(sums i64) (laps i64)])
+(def state (var-static State (State :sums 0 :laps 0)))
+(defn st [] (-> (ptr State)) (.cell state))
+(defn* nap [(ms i64)] (-> i64)
+  (match (time/Duration::millis ms)
+    (Ok [d] (match (time/sleep d) (Ok [_] 0) (Err [_] 0)))
+    (Err [_] 0)))
+(defn helper [(n i64)] (-> i64) n)
+(defn work [] (-> i64) (helper 1))
+;;; Each lap adds one to x through a pointer to the global taken before the
+;;; call: what the lap writes is lost if it writes where the global no longer is.
+(defn step [] (-> i64)
+  (let [p (.cell kept)]
+    (work)
+    (set! (.x p) (+ (.x p) 1))
+    (set! (.laps (st)) (+ (.laps (st)) 1))
+    0))
+(defn* run :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (loop (live/steady (step)) (nap 2))
+  argument)
+(defn start [] (-> i64)
+  (let [(mut t) (primitive/zeroed thread/Thread)]
+    (thread/Thread::spawn (mut t) (primitive/fnptr-of run) (primitive/cast (ptr i8) 0)))
+  0)
+(defn off [] (-> i64) (- (.x (.cell kept)) (+ 3 (.laps (st)))))
+;;@ expect (start) = 0
+;;@ wait
+;;@ edit
+(module app)
+(defn helper [(n i64) (m i64)] (-> i64) (+ n m))
+;;@ reports (paused work
+;;@ wait
+;;@ edit
+(module app)
+(defstruct Point [(z i64 :default 1) (x i64) (y i64)])
+(def kept (var-static Point (Point :z 0 :x 0 :y 0)))
+(defn work [] (-> i64) (helper 1 2))
+;;@ reports (changed Point)
+;;@ wait
+;;@ wait
+;;@ expect (off) = 0
+;;@ expect (if (> (.laps (st)) 2) 1 0) = 1
+;;@ scenario parked.fix-needs-the-change: a thread parked on a paused function holds what an edit lays out anew, and the function's definition in the edit compiles only with the change: the edit is refused as old code in use, and says to send the function first
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.time" :as time)
+(import "coil.thread" :as thread)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(def laps (var-static i64 0))
+(defn* nap [(ms i64)] (-> i64)
+  (match (time/Duration::millis ms)
+    (Ok [d] (match (time/sleep d) (Ok [_] 0) (Err [_] 0)))
+    (Err [_] 0)))
+(defn helper [(n i64)] (-> i64) n)
+(defn work [] (-> i64) (helper 1))
+(defn step [] (-> i64)
+  (work)
+  (primitive/store! (.cell laps) (+ (primitive/load (.cell laps)) (.x (.cell kept))))
+  0)
+(defn* run :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (loop (live/steady (step)) (nap 2))
+  argument)
+(defn start [] (-> i64)
+  (let [(mut t) (primitive/zeroed thread/Thread)]
+    (thread/Thread::spawn (mut t) (primitive/fnptr-of run) (primitive/cast (ptr i8) 0)))
+  0)
+;;@ expect (start) = 0
+;;@ wait
+;;@ edit
+(module app)
+(defn helper [(n i64) (m i64)] (-> i64) (+ n m))
+;;@ wait
+;;@ reject has to be defined again before the change lands
+(module app)
+(defstruct Point [(z i64 :default 1) (x i64) (y i64)])
+(def kept (var-static Point (Point :z 0 :x 0 :y 0)))
+(defn work [] (-> i64) (helper (.z (.cell kept)) 2))
+;;@ edit
+(module app)
+(defn work [] (-> i64) (helper 1 2))
+;;@ wait
+;;@ edit
+(module app)
+(defstruct Point [(z i64 :default 1) (x i64) (y i64)])
+(def kept (var-static Point (Point :z 0 :x 0 :y 0)))
+;;@ reports (changed Point)
+;;@ scenario parked.fix-lands-ahead: an edit that lays out anew what a thread parked on a paused function holds, and does not define it again, waits for the thread; an edit another client sends meanwhile that defines the function again lands ahead of it, and then it lands (ruling 6, 2026-11-28)
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.time" :as time)
+(import "coil.thread" :as thread)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defstruct State [(sums i64) (laps i64)])
+(def state (var-static State (State :sums 0 :laps 0)))
+(defn st [] (-> (ptr State)) (.cell state))
+(defn* nap [(ms i64)] (-> i64)
+  (match (time/Duration::millis ms)
+    (Ok [d] (match (time/sleep d) (Ok [_] 0) (Err [_] 0)))
+    (Err [_] 0)))
+(defn helper [(n i64)] (-> i64) n)
+(defn work [] (-> i64) (helper 1))
+(defn step [] (-> i64)
+  (let [p (.cell kept)]
+    (work)
+    (set! (.x p) (+ (.x p) 1))
+    (set! (.laps (st)) (+ (.laps (st)) 1))
+    0))
+(defn* run :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (loop (live/steady (step)) (nap 2))
+  argument)
+(defn start [] (-> i64)
+  (let [(mut t) (primitive/zeroed thread/Thread)]
+    (thread/Thread::spawn (mut t) (primitive/fnptr-of run) (primitive/cast (ptr i8) 0)))
+  0)
+(defn off [] (-> i64) (- (.x (.cell kept)) (+ 3 (.laps (st)))))
+;;@ expect (start) = 0
+;;@ wait
+;;@ edit
+(module app)
+(defn helper [(n i64) (m i64)] (-> i64) (+ n m))
+;;@ wait
+;;@ ahead
+(module app)
+(defn work [] (-> i64) (helper 1 2))
+;;@ edit
+(module app)
+(defstruct Point [(z i64 :default 1) (x i64) (y i64)])
+(def kept (var-static Point (Point :z 0 :x 0 :y 0)))
+;;@ waited waiting on the paused function app.work
+;;@ reports (changed Point)
+;;@ wait
+;;@ expect (off) = 0
+;;@ scenario parked.two-first: two threads parked on two paused functions both hold what an edit lays out anew, and the edit defines both again: each function lands first, alone, each thread runs out of its region, and then the change lands
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.time" :as time)
+(import "coil.thread" :as thread)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defstruct State [(laps i64)])
+(def state (var-static State (State :laps 0)))
+(defn st [] (-> (ptr State)) (.cell state))
+(defn* nap [(ms i64)] (-> i64)
+  (match (time/Duration::millis ms)
+    (Ok [d] (match (time/sleep d) (Ok [_] 0) (Err [_] 0)))
+    (Err [_] 0)))
+(defn helper [(n i64)] (-> i64) n)
+(defn work-a [] (-> i64) (helper 1))
+(defn work-b [] (-> i64) (helper 2))
+(defn step-a [] (-> i64)
+  (let [p (.cell kept)]
+    (work-a)
+    (set! (.x p) (+ (.x p) 1))
+    (set! (.laps (st)) (+ (.laps (st)) 1))
+    0))
+(defn step-b [] (-> i64)
+  (let [p (.cell kept)]
+    (work-b)
+    (set! (.x p) (+ (.x p) 1))
+    (set! (.laps (st)) (+ (.laps (st)) 1))
+    0))
+(defn* run-a :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (loop (live/steady (step-a)) (nap 2))
+  argument)
+(defn* run-b :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (loop (live/steady (step-b)) (nap 3))
+  argument)
+(defn start [] (-> i64)
+  (let [(mut a) (primitive/zeroed thread/Thread)
+        (mut b) (primitive/zeroed thread/Thread)]
+    (thread/Thread::spawn (mut a) (primitive/fnptr-of run-a) (primitive/cast (ptr i8) 0))
+    (thread/Thread::spawn (mut b) (primitive/fnptr-of run-b) (primitive/cast (ptr i8) 0)))
+  0)
+(defn off [] (-> i64) (- (.x (.cell kept)) (+ 3 (.laps (st)))))
+;;@ expect (start) = 0
+;;@ wait
+;;@ edit
+(module app)
+(defn helper [(n i64) (m i64)] (-> i64) (+ n m))
+;;@ reports (paused work-a
+;;@ wait
+;;@ edit
+(module app)
+(defstruct Point [(z i64 :default 1) (x i64) (y i64)])
+(def kept (var-static Point (Point :z 0 :x 0 :y 0)))
+(defn work-a [] (-> i64) (helper 1 2))
+(defn work-b [] (-> i64) (helper 2 3))
+;;@ reports (changed Point)
+;;@ wait
+;;@ expect (off) = 0
+;;@ scenario parked.method-first: a thread parked on a paused method holds what an edit lays out anew, and the edit writes the method's impl again: the impl lands first, alone, and then the change
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.time" :as time)
+(import "coil.thread" :as thread)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defstruct State [(laps i64)])
+(def state (var-static State (State :laps 0)))
+(defn st [] (-> (ptr State)) (.cell state))
+(defn* nap [(ms i64)] (-> i64)
+  (match (time/Duration::millis ms)
+    (Ok [d] (match (time/sleep d) (Ok [_] 0) (Err [_] 0)))
+    (Err [_] 0)))
+(defn helper [(n i64)] (-> i64) n)
+(defstruct Worker [(n i64)])
+(impl Worker (work [(w (ptr Worker))] (-> i64) (helper (.n w))))
+(def worker (var-static Worker (Worker :n 1)))
+(defn step [] (-> i64)
+  (let [p (.cell kept)]
+    (work (.cell worker))
+    (set! (.x p) (+ (.x p) 1))
+    (set! (.laps (st)) (+ (.laps (st)) 1))
+    0))
+(defn* run :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (loop (live/steady (step)) (nap 2))
+  argument)
+(defn start [] (-> i64)
+  (let [(mut t) (primitive/zeroed thread/Thread)]
+    (thread/Thread::spawn (mut t) (primitive/fnptr-of run) (primitive/cast (ptr i8) 0)))
+  0)
+(defn off [] (-> i64) (- (.x (.cell kept)) (+ 3 (.laps (st)))))
+;;@ expect (start) = 0
+;;@ wait
+;;@ edit
+(module app)
+(defn helper [(n i64) (m i64)] (-> i64) (+ n m))
+;;@ reports (paused
+;;@ wait
+;;@ edit
+(module app)
+(defstruct Point [(z i64 :default 1) (x i64) (y i64)])
+(def kept (var-static Point (Point :z 0 :x 0 :y 0)))
+(impl Worker (work [(w (ptr Worker))] (-> i64) (helper (.n w) 1)))
+;;@ reports (changed Point)
+;;@ wait
+;;@ expect (off) = 0

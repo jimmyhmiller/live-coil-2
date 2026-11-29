@@ -1,0 +1,70 @@
+;;@ scenario pointers.in-a-generic: a pointer held in a generic struct of the program's own points at the global where it is now, after the struct it points at grows
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(defstruct Holder [T] [(at T) (n i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(def holder (Var :cell (primitive/alloc-static (Holder (ptr Point)))))
+(defn link [] (-> i64) (set! (.at (.cell holder)) (.cell kept)) 0)
+(defn via-set [(v i64)] (-> i64) (set! (.x (.at (.cell holder))) v) v)
+(defn kept-x [] (-> i64) (.x (.cell kept)))
+;;@ expect (link) = 0
+;;@ expect (via-set 5) = 5
+;;@ edit
+(module app)
+(defstruct Point [(w i64 :default 1) (x i64) (y i64)])
+(def kept (var-static Point (Point :w 0 :x 0 :y 0)))
+;;@ expect (kept-x) = 5
+;;@ expect (via-set 9) = 9
+;;@ expect (kept-x) = 9
+
+;;@ scenario pointers.into-a-generic: a pointer to a field of a struct a generic instance holds by value, in a global, points at that field where the instance is now, after the struct grows
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(defstruct Pair [T] [(first T) (second T)])
+(def pair (Var :cell (primitive/alloc-static (Pair Point))))
+(def at-second-y (var-static (ptr i64) (primitive/cast (ptr i64) 0)))
+(defn fill [] (-> i64)
+  (set! (.first (.cell pair)) (Point :x 1 :y 2))
+  (set! (.second (.cell pair)) (Point :x 3 :y 4))
+  (primitive/store! (.cell at-second-y) (primitive/field (primitive/field (.cell pair) second) y))
+  0)
+(defn through [] (-> i64) (primitive/load (primitive/load (.cell at-second-y))))
+(defn set-through [(v i64)] (-> i64) (primitive/store! (primitive/load (.cell at-second-y)) v) v)
+(defn second-y [] (-> i64) (.y (.second (.cell pair))))
+;;@ expect (fill) = 0
+;;@ expect (through) = 4
+;;@ edit
+(module app)
+(defstruct Point [(w i64 :default 1) (x i64) (y i64)])
+;;@ expect (through) = 4
+;;@ expect (set-through 8) = 8
+;;@ expect (second-y) = 8
+
+;;@ scenario pointers.option-held: a pointer to a global held in an Option of the program's own sum, and an Option of a struct the edit grows, both point where the values are now
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(defsum Link (Unset) (To [(p (ptr Point))]))
+(def kept (var-static Point (Point :x 3 :y 4)))
+(def link (var-static Link (Unset)))
+(def maybe (var-static (Option Point) (None)))
+(defn tie [] (-> i64) (primitive/store! (.cell link) (To (.cell kept))) (primitive/store! (.cell maybe) (Some (Point :x 7 :y 8))) 0)
+(defn via-set [(v i64)] (-> i64) (match (primitive/load (.cell link)) (To [p] (do (set! (.x p) v) v)) (Unset [] -1)))
+(defn kept-x [] (-> i64) (.x (.cell kept)))
+(defn maybe-y [] (-> i64) (match (primitive/load (.cell maybe)) (Some [p] (.y p)) (None [] -1)))
+;;@ expect (tie) = 0
+;;@ edit
+(module app)
+(defstruct Point [(w i64 :default 1) (x i64) (y i64)])
+(def kept (var-static Point (Point :w 0 :x 0 :y 0)))
+;;@ expect (via-set 6) = 6
+;;@ expect (kept-x) = 6
+;;@ expect (maybe-y) = 8

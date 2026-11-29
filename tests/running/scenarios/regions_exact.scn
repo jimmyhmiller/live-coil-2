@@ -1,0 +1,60 @@
+;;@ scenario regions.exact: a live function one thread runs outside every region is said while another thread is inside a region all the time: what covers a call is the calling thread's own region
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.time" :as time)
+(import "coil.thread" :as thread)
+(import "coil.var" :use [Var var-static])
+(def laps (var-static i64 0))
+(def frames (var-static i64 0))
+(defn* nap [(ms i64)] (-> i64)
+  (match (time/Duration::millis ms)
+    (Ok [d] (match (time/sleep d) (Ok [_] 0) (Err [_] 0)))
+    (Err [_] 0)))
+(defn frame [] (-> i64) (primitive/store! (.cell frames) (+ (primitive/load (.cell frames)) 1)) (nap 20) 0)
+(defn stray-step [] (-> i64) (primitive/store! (.cell laps) (+ (primitive/load (.cell laps)) 1)) 0)
+;;; One region after another, with nothing between them.
+(defn* steady-work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (loop (live/steady (frame)))
+  argument)
+;;; A live function called with no region of its own.
+(defn* stray-work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (loop (stray-step) (nap 1))
+  argument)
+(defn start [] (-> i64)
+  (let [(mut a) (primitive/zeroed thread/Thread)
+        (mut b) (primitive/zeroed thread/Thread)]
+    (thread/Thread::spawn (mut a) (primitive/fnptr-of steady-work) (primitive/cast (ptr i8) 0))
+    (nap 50)
+    (thread/Thread::spawn (mut b) (primitive/fnptr-of stray-work) (primitive/cast (ptr i8) 0)))
+  0)
+;;@ expect (start) = 0
+;;@ wait
+;;@ stderr live: stray-step ran outside a region
+;;@ scenario regions.own-region-is-quiet: a thread that calls live functions only inside its own regions is never said, while another thread holds regions too
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.time" :as time)
+(import "coil.thread" :as thread)
+(import "coil.var" :use [Var var-static])
+(def laps (var-static i64 0))
+(defn* nap [(ms i64)] (-> i64)
+  (match (time/Duration::millis ms)
+    (Ok [d] (match (time/sleep d) (Ok [_] 0) (Err [_] 0)))
+    (Err [_] 0)))
+(defn quiet-step [] (-> i64) (primitive/store! (.cell laps) (+ (primitive/load (.cell laps)) 1)) 0)
+(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (loop (live/steady (quiet-step)) (nap 1))
+  argument)
+(defn start [] (-> i64)
+  (let [(mut a) (primitive/zeroed thread/Thread)
+        (mut b) (primitive/zeroed thread/Thread)]
+    (thread/Thread::spawn (mut a) (primitive/fnptr-of work) (primitive/cast (ptr i8) 0))
+    (thread/Thread::spawn (mut b) (primitive/fnptr-of work) (primitive/cast (ptr i8) 0)))
+  0)
+;;@ expect (start) = 0
+;;@ wait
+;;@ expect (if (> (primitive/load (.cell laps)) 0) 1 0) = 1

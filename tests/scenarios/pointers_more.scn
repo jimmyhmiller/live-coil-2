@@ -1,0 +1,188 @@
+;;@ scenario pointers.const-module: a module whose globals are only constants has no walker, and an edit that moves values in another module lands
+;;@ module consts
+(module consts) (import "live")
+(const LIMIT i64 5)
+(defn lim [] (-> i64) LIMIT)
+;;@ edit
+(module app) (import "live")
+(import "consts" :as consts)
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defn kept-x [] (-> i64) (+ (consts/lim) (.x (.cell kept))))
+;;@ expect (kept-x) = 8
+;;@ edit
+(module app)
+(defstruct Point [(x i64) (y i64) (z i64)])
+(live/init Point z 0)
+(def kept (var-static Point (Point :x 0 :y 0 :z 0)))
+;;@ expect (kept-x) = 8
+
+;;@ scenario pointers.generic-box: a generic struct of the program's own holds a pointer to a global's struct, which grows
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(defstruct Box [T] [(p (ptr T)) (n i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(def box (var-static (Box Point) (Box :p (primitive/cast (ptr Point) 0) :n 1)))
+(defn link [] (-> i64) (set! (.p (.cell box)) (.cell kept)) 0)
+(defn via [] (-> i64) (.y (.p (.cell box))))
+;;@ expect (link) = 0
+;;@ expect (via) = 4
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 0)
+(def kept (var-static Point (Point :w 0 :x 0 :y 0)))
+;;@ expect (via) = 4
+
+;;@ scenario pointers.generic-sum: a generic sum with a unit variant and a variant holding a pointer to a global's struct, which grows
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(defsum Ref [T] (Empty) (To [(p (ptr T))]))
+(def kept (var-static Point (Point :x 3 :y 4)))
+(def r (var-static (Ref Point) (Empty)))
+(defn link [] (-> i64) (primitive/store! (.cell r) (To (.cell kept))) 0)
+(defn via [] (-> i64) (match (primitive/load (.cell r)) (To [p] (.y p)) (Empty [] -1)))
+;;@ expect (link) = 0
+;;@ expect (via) = 4
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 0)
+(def kept (var-static Point (Point :w 0 :x 0 :y 0)))
+;;@ expect (via) = 4
+
+;;@ scenario pointers.nested-array: a pointer in an array in an array a struct holds is placed where the global it points at is now
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(defstruct Hold [(ps (array (array (ptr Point) 2) 2))])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(def h (var-static Hold (Hold :ps (primitive/zeroed (array (array (ptr Point) 2) 2)))))
+(defn link [] (-> i64) (primitive/store! (primitive/cast (ptr (ptr Point)) (primitive/field (.cell h) ps)) (.cell kept)) 0)
+(defn via [] (-> i64) (.y (primitive/load (primitive/cast (ptr (ptr Point)) (primitive/field (.cell h) ps)))))
+;;@ expect (link) = 0
+;;@ expect (via) = 4
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 0)
+(def kept (var-static Point (Point :w 0 :x 0 :y 0)))
+;;@ expect (via) = 4
+
+;;@ scenario pointers.global-array: a global that is an array of pointers
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(def ps (var-static (array (ptr Point) 2) (primitive/zeroed (array (ptr Point) 2))))
+(defn link [] (-> i64) (primitive/store! (primitive/cast (ptr (ptr Point)) (.cell ps)) (.cell kept)) 0)
+(defn via [] (-> i64) (.y (primitive/load (primitive/cast (ptr (ptr Point)) (.cell ps)))))
+;;@ expect (link) = 0
+;;@ expect (via) = 4
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 0)
+(def kept (var-static Point (Point :w 0 :x 0 :y 0)))
+;;@ expect (via) = 4
+
+;;@ scenario pointers.own-memory-array: a pointer in an array to the program's own memory of a type the edit lays out anew refuses the edit, as one in any other place does
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def ps (var-static (array (ptr Point) 1) (primitive/zeroed (array (ptr Point) 1))))
+(defn* stash [] (-> i64)
+  (let [p (primitive/cast (ptr Point) (alloc/malloc 16))]
+    (set! (.x p) 3) (set! (.y p) 4)
+    (primitive/store! (primitive/cast (ptr (ptr Point)) (.cell ps)) p) 0))
+(defn hy [] (-> i64) (.y (primitive/load (primitive/cast (ptr (ptr Point)) (.cell ps)))))
+;;@ expect (stash) = 0
+;;@ reject holds a pointer to
+(module app)
+(defstruct Point [(z i64) (x i64) (y i64)])
+(live/init Point z 0)
+;;@ expect (hy) = 4
+
+;;@ scenario pointers.after-retirements: what an edit defined only to land is retired by the next, and later edits that move values still place every pointer
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc)
+(import "coil.arraylist" :use *)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(defstruct Other [(a i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(def o (var-static Other (Other :a 1)))
+(def pts (Var :cell (primitive/alloc-static (ArrayList Point))))
+(def second (var-static (ptr Point) (primitive/cast (ptr Point) 0)))
+(defn fill [] (-> i64)
+  (primitive/store! (.cell pts) (ArrayList::new [Point] (alloc/malloc-allocator)))
+  (push! (.cell pts) (Point :x 1 :y 2))
+  (push! (.cell pts) (Point :x 3 :y 4))
+  (primitive/store! (.cell second) (primitive/index (.data (primitive/load (.cell pts))) 1))
+  0)
+(defn second-y [] (-> i64) (.y (primitive/load (.cell second))))
+(defn f [] (-> i64) 1)
+;;@ expect (fill) = 0
+;;@ expect (second-y) = 4
+;;@ edit
+(module app)
+(defstruct Point [(z i64 :default 7) (x i64) (y i64)])
+;;@ expect (second-y) = 4
+;;@ edit
+(module app)
+(defn f [] (-> i64) 2)
+;;@ expect (f) = 2
+;;@ edit
+(module app)
+(defstruct Other [(b i64 :default 0) (a i64)])
+(def o (var-static Other (Other :b 0 :a 0)))
+;;@ expect (second-y) = 4
+;;@ edit
+(module app)
+(defstruct Point [(w i64 :default 1) (z i64 :default 7) (x i64) (y i64)])
+;;@ expect (second-y) = 4
+;;@ expect (.z (primitive/load (.cell second))) = 7
+;;@ edit
+(module app)
+(defn f [] (-> i64) 3)
+;;@ expect (f) = 3
+;;@ edit
+(module app)
+(defstruct Point [(w i64 :default 1) (z i64 :default 7) (x i64) (y i64) (v i64 :default 2)])
+;;@ expect (second-y) = 4
+
+;;@ scenario pointers.migrate-is-no-answer-for-a-removed-field: a migration answers for values in the program's own memory, not for a pointer to a field the edit takes away: the edit is still refused
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(def at-y (var-static (ptr i64) (primitive/cast (ptr i64) 0)))
+(defn link [] (-> i64) (primitive/store! (.cell at-y) (primitive/field (.cell kept) y)) 0)
+(defn through [] (-> i64) (primitive/load (primitive/load (.cell at-y))))
+;;@ expect (link) = 0
+;;@ reject Point it elsewhere first
+(module app)
+(defstruct Point [(x i64) (z i64)])
+(live/init Point z 0)
+(def kept (var-static Point (Point :x 0 :z 0)))
+(live/migrate 0)
+;;@ expect (through) = 4

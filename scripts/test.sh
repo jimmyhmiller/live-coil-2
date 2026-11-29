@@ -114,6 +114,20 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -8
   [ "$rc" = 0 ] || fail=1
 fi
+# A defn* that carries a live value into a region is warned of as it builds.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/carried.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -6
+  [ "$rc" = 0 ] || fail=1
+fi
+# Memory across many edits: a function defined again keeps what it costs
+# bounded; a type laid out anew is held to a budget until Coil gives back the
+# instances made at its retired versions.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/soak.py 300 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -6
+  [ "$rc" = 0 ] || fail=1
+fi
 # Real programs as live programs: Coil's examples, when that checkout is beside
 # this one, must behave as they do built plainly.
 if [ $# = 0 ]; then

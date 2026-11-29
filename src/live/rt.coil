@@ -11,6 +11,7 @@
 (import "coil.hashmap" :use [HashMap Entry])
 (import "coil.mem" :as mem)
 (import "coil.var" :use [Var])
+(import "coil.fixedlist" :use [FixedList])
 (import "coil.thread" :as thread)
 (import "coil.str" :use *)
 (import "coil.io" :use *)
@@ -58,6 +59,50 @@
         affects!
         replaces-named!
         survey!
+        Repoint
+        Of
+        of
+        repoint!
+        repoint-was!
+        moved-offset
+        named
+        tag-of
+        within?
+        offset-in
+        size-at
+        element-shift
+        shift-of
+        visit!
+        stale!
+        spans!
+        spans-elements!
+        behind!
+        spans-whole!
+        redyn-walk!
+        repoint-map!
+        survey-map!
+        built-at!
+        walk-begin!
+        answered!
+        unreached!
+        walk-refuses?
+        walk-rewrite!
+        walk-end!
+        walking-root!
+        refusal
+        refusal-address-of-program
+        refusal-length-of-program
+        forget-refusal!
+        fixes!
+        Fix
+        fix-of
+        split-wanted
+        reserved?
+        holder-of
+        edit-awaits-parked?
+        forget-refusal-of-program
+        survey-from!
+        repoint-root!
         put!
         reserve!
         release-reserved!
@@ -70,7 +115,7 @@
         blocking-begin!
         blocking-end!
         Hold
-        cover
+        uncovered-here?
         uncovered!
         arm!
         set-notice!
@@ -210,6 +255,8 @@
   [(id i64)
    ; counted in the gate's `inside`
    (inside bool)
+   ; it has the program to itself, as an edit or an expression
+   (owning bool)
    ; where its region is, and when it entered
    (region (slice u8))
    (entered i64)
@@ -218,7 +265,14 @@
    (call (slice u8))
    (left i64)
    ; the functions it was inside when it left, innermost first
-   (frames (ArrayList Frame))])
+   (frames (ArrayList Frame))
+   ; counted in the gate's `parked` too: it waits on a paused function, the
+   ; one whose cell is at AWAITS, named AWAITED (it is `blocked` as well: it
+   ; left its region, inside the functions that led to the call)
+   (parked bool)
+   (awaits i64)
+   (pause i64)
+   (awaited (slice u8))])
 
 ;;; `lock` guards every other field. `changed` is notified when an edit's cells
 ;;; are written and whenever the gate is let go, so a thread waiting on a
@@ -229,8 +283,9 @@
    (changed sync/Condition)
    (ready bool)
    ; the thread that has the program to itself, or 0, and whether it has it
-   ; as an expression
+   ; as an expression; and that thread's `Member`
    (owner i64)
+   (owner-member (ptr Member))
    (expression bool)
    ; how many threads are inside a region
    (inside i64)
@@ -307,17 +362,6 @@
 
 (key-abi)
 
-;;; How many things cover a call of a live function now: 1 until the program
-;;; serves edits, 1 for each thread inside a region, 1 for an edit or an
-;;; expression that has the program to itself. A function called while it is 0
-;;; runs where an edit can land under it (`uncovered!`).
-(defn cover [] (-> (ptr i64))
-  (primitive/alloc-static i64 1))
-
-(defn cover! [(by i64)] (-> i64)
-  (primitive/store! (cover) (+ (primitive/load (cover)) by))
-  0)
-
 ;;; The gate, made. The first caller makes it, and is alone: a program that
 ;;; serves edits makes it as it starts to (`live/start-nrepl!`), before any
 ;;; edit can arrive, and a session's host publishes from one thread.
@@ -360,25 +404,52 @@
   (let [found (key-get (.key g))]
     (if (!= (primitive/cast i64 found) 0)
         (primitive/cast (ptr Member) found)
+        (do
+          (lock-gate! g)
+          (let [m (member-locked g)]
+            (unlock-gate! g)
+            m)))))
+
+;;; `member`, with the gate's lock held.
+(defn member-locked [(g (ptr Gate))] (-> (ptr Member))
+  (let [found (key-get (.key g))]
+    (if (!= (primitive/cast i64 found) 0)
+        (primitive/cast (ptr Member) found)
         (let [m
                 (alloc/box! (alloc/malloc-allocator)
                             Member
                             (Member
                               :id (thread/current-id)
                               :inside false
+                              :owning false
                               :region ""
                               :entered 0
                               :blocked false
                               :call ""
                               :left 0
                               :frames
-                                (ArrayList::new [Frame] (alloc/malloc-allocator))))]
+                                (ArrayList::new [Frame] (alloc/malloc-allocator))
+                              :parked false
+                              :awaits 0
+                              :pause 0
+                              :awaited ""))]
           (when (!= (key-set! (.key g) (primitive/cast (ptr i8) m)) (: 0 i32))
             (panic "live: a thread's place at the gate could not be kept"))
-          (lock-gate! g)
           (push! (field g members) m)
-          (unlock-gate! g)
           m))))
+
+;;; Whether a live function called now, on this thread, runs where an edit can
+;;; land under it: the program serves edits, and this thread is neither inside
+;;; a region nor has the program to itself. It is the calling thread's own
+;;; answer, whatever other threads are doing: one load of the gate, and one of
+;;; the thread's own place at it.
+(defn uncovered-here? [] (-> bool)
+  (let [g (gate)]
+    (and (.armed g)
+         (let [found (key-get (.key g))]
+           (or (= (primitive/cast i64 found) 0)
+               (let [m (primitive/cast (ptr Member) found)]
+                 (not (or (.inside m) (.owning m)))))))))
 
 ;;; The program serves edits from now on: a live function that runs outside a
 ;;; region is said (`uncovered!`).
@@ -387,13 +458,13 @@
     (lock-gate! g)
     (unless (.armed g)
       (set! (.armed g) true)
-      (cover! -1)
       0)
     (unlock-gate! g)))
 
-;;; NAME, a live function, was called with nothing covering the call: no
-;;; thread is inside a region, so an edit can land while NAME runs. Said once
-;;; for each function, on standard error.
+;;; NAME, a live function, was called on a thread that is outside every
+;;; region and does not have the program to itself, so an edit can land while
+;;; NAME runs (`uncovered-here?`). Said once for each function, on standard
+;;; error.
 (defn uncovered! [(name (slice u8))] (-> i64)
   (let [g (ready-gate)
         (mut said) false]
@@ -425,22 +496,29 @@
 (defn enter! [(g (ptr Gate)) (m (ptr Member))] (-> i64)
   (set! (.inside m) true)
   (set! (.inside g) (+ (.inside g) 1))
-  (cover! 1))
+  0)
 
 (defn leave! [(g (ptr Gate)) (m (ptr Member))] (-> i64)
   (set! (.inside m) false)
   (set! (.inside g) (- (.inside g) 1))
-  (cover! -1))
+  0)
 
 (defn own! [(g (ptr Gate)) (self i64) (expression bool)] (-> i64)
-  (set! (.owner g) self)
-  (set! (.expression g) expression)
-  (cover! 1))
+  (let [m (member-locked g)]
+    (set! (.owner g) self)
+    (set! (.owner-member g) m)
+    (set! (.owning m) true)
+    (set! (.expression g) expression)
+    0))
 
 (defn disown! [(g (ptr Gate))] (-> i64)
+  (when (!= (primitive/cast i64 (.owner-member g)) 0)
+    (set! (.owning (.owner-member g)) false)
+    0)
   (set! (.owner g) 0)
+  (set! (.owner-member g) (primitive/cast (ptr Member) 0))
   (set! (.expression g) false)
-  (cover! -1))
+  0)
 
 ; ---- what a thread in a blocking call holds ---------------------------------------
 ; A thread that left its region for a blocking call is still inside the
@@ -459,6 +537,9 @@
 ;;; How many functions deep a thread's stack is read.
 (const FRAMES-READ 64)
 
+;;; A paused function an edit defines again (`Edit`'s `fixes`).
+(defstruct Fix [(name (slice u8)) (module (slice u8)) (source (slice u8))])
+
 ;;; What the edit whose entry ran last compiles again: the code its cells
 ;;; held, by address; functions that are no cell's, by name; and the types it
 ;;; lays out anew, by name. `surveying` is set while the entry runs its cell
@@ -467,6 +548,12 @@
   [(ready bool)
    (surveying bool)
    (replaced (ArrayList i64))
+   ; the cells it writes, by address
+   (cells (ArrayList i64))
+   ; for each paused function the edit defines again: its name, its module,
+   ; and its definition as the edit writes it, to be sent first, alone, when a
+   ; thread parked on it holds what the edit lays out anew (ruling 3)
+   (fixes (ArrayList Fix))
    (named (ArrayList (slice u8)))
    (types (ArrayList (slice u8)))])
 
@@ -474,6 +561,8 @@
   (let [e (primitive/alloc-static Edit)]
     (unless (.ready e)
       (set! (.replaced e) (ArrayList::new [i64] (alloc/malloc-allocator)))
+      (set! (.cells e) (ArrayList::new [i64] (alloc/malloc-allocator)))
+      (set! (.fixes e) (ArrayList::new [Fix] (alloc/malloc-allocator)))
       (set! (.named e) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
       (set! (.types e) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
       (set! (.ready e) true)
@@ -504,6 +593,13 @@
     (lock-gate! g)
     (set! (.surveying e) false)
     (clear! (field e replaced))
+    (clear! (field e cells))
+    (for [i 0 (len (.fixes e))]
+      (let [f (get (.fixes e) i)]
+        (alloc/free (alloc/malloc-allocator) (.name f))
+        (alloc/free (alloc/malloc-allocator) (.module f))
+        (alloc/free (alloc/malloc-allocator) (.source f))))
+    (clear! (field e fixes))
     (drop-texts! (field e named))
     (drop-texts! (field e types))
     (unlock-gate! g)))
@@ -522,6 +618,14 @@
     (push! (field (edit) named) (kept-text name))
     (unlock-gate! g)))
 
+;;; The edit defines again NAME, a paused function of MODULE, as SOURCE.
+(defn fixes! [(name (slice u8)) (module (slice u8)) (source (slice u8))] (-> i64)
+  (let [g (gate)]
+    (lock-gate! g)
+    (push! (field (edit) fixes)
+           (Fix :name (kept-text name) :module (kept-text module) :source (kept-text source)))
+    (unlock-gate! g)))
+
 ;;; From now until `(survey! false)`, the entry's cell writes say what they
 ;;; replace and write nothing.
 (defn survey! [(on bool)] (-> i64)
@@ -536,6 +640,7 @@
         (let [g (gate)]
           (lock-gate! g)
           (push! (field e replaced) (primitive/cast i64 (primitive/load cell)))
+          (push! (field e cells) (primitive/cast i64 cell))
           (unlock-gate! g))
         (do (primitive/store! cell value) 0))))
 
@@ -599,6 +704,70 @@
             (Lost [] (do (set! found "a function that could not be read") 0))
             (Elsewhere [] 0)
             (Program [] (if (touched? e frame) (do (set! found (.name frame)) 0) 0))))))
+    found))
+
+;;; The paused function a thread waits on that the edit defines again, while
+;;; the thread holds what the edit lays out anew; "" when there is none.
+;;; Called with the lock held.
+(defn split-for [(g (ptr Gate))] (-> (slice u8))
+  (let [e (edit)
+        (mut found) ""]
+    (for [i 0 (len (.members g))]
+      (let [m (get (.members g) i)]
+        ; one whose function is defined again already goes on: it is waited
+        ; for, as a thread back from a blocking call is
+        (when (and (= (len found) 0)
+                   (.parked m)
+                   (= (primitive/cast i64 (primitive/load (primitive/cast (ptr (ptr i8)) (.awaits m))))
+                      (.pause m))
+                   (> (len (holding m)) 0))
+          (for [k 0 (len (.cells e))]
+            (when (= (get (.cells e) k) (.awaits m)) (set! found (.awaited m)) 0))
+          0)))
+    found))
+
+;;; The definition the landing edit gives NAME, a paused function, and its
+;;; module: `(Some FIX)`, or `(None)`.
+(defn fix-of [(name (slice u8))] (-> (Option Fix))
+  (let [e (edit)
+        (mut found) (None [Fix])]
+    (for [i 0 (len (.fixes e))]
+      (when (= (.name (get (.fixes e) i)) name) (set! found (Some (get (.fixes e) i))) 0))
+    (load found)))
+
+;;; The function a thread parked on NAME is inside that holds what the edit
+;;; lays out anew, as it is written; "" when no such thread holds anything.
+(defn holder-of [(name (slice u8))] (-> (slice u8))
+  (let [g (ready-gate)
+        (mut found) ""]
+    (lock-gate! g)
+    (for [i 0 (len (.members g))]
+      (let [m (get (.members g) i)]
+        (when (and (= (len found) 0) (.parked m) (= (.awaited m) name))
+          (let [h (holding m)]
+            (when (> (len h) 0) (set! found (written-name (alloc/malloc-allocator) h)) 0))
+          0)))
+    (unlock-gate! g)
+    found))
+
+;;; The paused function the edit that stood aside last has to land without,
+;;; first (ruling 3); "" when it stood aside for no such reason.
+(defn split-wanted [] (-> (slice u8))
+  (.split (aside)))
+
+;;; Whether an edit waits for the program because a thread parked on a paused
+;;; function holds what it lays out anew: then an edit that only defines
+;;; paused functions again may land ahead of it (ruling 6, 2026-11-28).
+(defn edit-awaits-parked? [] (-> bool)
+  (let [g (ready-gate)
+        (mut found) false]
+    (lock-gate! g)
+    (when (and (> (.wanting g) 0) (.reshapes (aside)))
+      (for [i 0 (len (.members g))]
+        (let [m (get (.members g) i)]
+          (when (and (.parked m) (> (len (holding m)) 0)) (set! found true) 0)))
+      0)
+    (unlock-gate! g)
     found))
 
 ;;; Whether a thread in a blocking call holds what the edit changes.
@@ -740,7 +909,21 @@
           (push-i64! (mut out) (- now (.entered m)))
           (push-str! (mut out) " ms")
           0)
-        (when (and reshapes (.blocked m) (> (len (holding m)) 0))
+        (when (and reshapes (.parked m) (> (len (holding m)) 0))
+          (push-str! (mut out) "\n  a thread has been waiting on the paused function ")
+          (push-str! (mut out) (.awaited m))
+          (push-str! (mut out) " for ")
+          (push-i64! (mut out) (- now (.left m)))
+          (push-str! (mut out) " ms, inside ")
+          (let [inside (written-name a (holding m))]
+            (push-str! (mut out) inside)
+            (alloc/free a inside))
+          (push-str! (mut out)
+                     ": the edit lays out anew what that holds, and waits for the thread to come back and leave its region; an edit that defines ")
+          (push-str! (mut out) (.awaited m))
+          (push-str! (mut out) " again, and does nothing else, lands ahead of this one")
+          0)
+        (when (and reshapes (.blocked m) (not (.parked m)) (> (len (holding m)) 0))
           (push-str! (mut out) "\n  a thread has been in (live/blocking) at ")
           (push-str! (mut out) (.call m))
           (push-str! (mut out) " for ")
@@ -793,9 +976,20 @@
         (mut next) (+ began NOTICE-AFTER-MS)
         (mut had) true]
     (set! (.wanting g) (+ (.wanting g) 1))
+    (set! (.split (aside)) "")
     (loop (if (quiet? g reshapes)
               (break)
               (do
+                ; a thread parked on a function the edit defines again, that
+                ; holds what it lays out anew, would wait for the edit, and
+                ; the edit for it: the function goes first (ruling 3)
+                (when reshapes
+                  (let [parked (split-for g)]
+                    (when (> (len parked) 0)
+                      (set! (.split (aside)) parked)
+                      (set! had false)
+                      (break))
+                    0))
                 ; what a thread in a blocking call is inside is read when an
                 ; edit needs to know, by whoever can ask the session
                 (cond (and reshapes
@@ -872,7 +1066,7 @@
 (const STAND-ASIDE-MS 250)
 
 ;;; Whether the last edit stood aside, and whether it lays values out anew.
-(defstruct Aside [(stood bool) (reshapes bool)])
+(defstruct Aside [(stood bool) (reshapes bool) (split (slice u8))])
 
 (defn aside [] (-> (ptr Aside))
   (primitive/alloc-static Aside))
@@ -958,6 +1152,16 @@
     (alone-within! g self false (.reshapes (aside)) 0 locate)
     (unlock-gate! g)))
 
+;;; Whether the calling thread has the program, reserved for the edit it is
+;;; to submit again (`reserve!`).
+(defn reserved? [] (-> bool)
+  (let [g (ready-gate)
+        self (thread/current-id)]
+    (lock-gate! g)
+    (let [had (= (.owner g) self)]
+      (unlock-gate! g)
+      had)))
+
 ;;; The edit the program was reserved for did not compile after all: let go.
 (defn release-reserved! [] (-> i64)
   (let [g (gate)]
@@ -1004,7 +1208,7 @@
 ;;; migrations keeps the program until `land!` has run them.
 (defn publish-end! [(report (slice u8))] (-> i64)
   (let [g (gate)]
-    (primitive/store! (report-cell) report)
+    (primitive/store! (report-cell) (with-repointed report))
     (if (= (.count (migrations)) 0) (release-gate! g) 0)))
 
 ;;; The submission of an edit has returned, ACCEPTED or not: run the migrations
@@ -1176,14 +1380,22 @@
                (unlock-gate! g))))))
 
 ;;; Park the calling thread until CELL, a function's var cell, holds something
-;;; other than PAUSE, the address of the pause it holds now: until the function
-;;; is redefined. Only the calling thread waits. While it is parked it has let
-;;; go of its region, or of the program: the edit that redefines the function
-;;; has to be published.
-(defn await-redefinition [(cell (ptr (ptr i8))) (pause (ptr i8))] (-> i64)
+;;; other than PAUSE, the address of the pause it holds now: until the function,
+;;; NAME, is redefined. Only the calling thread waits. While it is parked it has
+;;; let go of its region, or of the program: the edit that redefines the
+;;; function has to be published. It is inside the functions that called this
+;;; one, each holding what it held, as a thread in a blocking call is
+;;; (`blocking-begin!`): an edit that lays out anew what they hold waits for it
+;;; (ruling 6), and one that also defines NAME again lands NAME first (ruling 3).
+(defn await-redefinition [(cell (ptr (ptr i8))) (pause (ptr i8)) (name (slice u8))] (-> i64)
   (let [g (ready-gate)
         self (thread/current-id)
-        m (member g)]
+        m (member g)
+        (mut returns) (primitive/zeroed (array (ptr i8) 64))
+        depth
+          (primitive/cast i64
+                          (backtrace (primitive/cast (ptr (ptr i8)) (mut returns))
+                                     (primitive/cast i32 FRAMES-READ)))]
     (lock-gate! g)
     (let [h (hold g m self)
           (mut out) false]
@@ -1193,15 +1405,57 @@
                 (do
                   (unless out
                     (step-out! g m h)
+                    (drop-frames! m)
+                    (for [i 1 depth]
+                      (push! (field m frames)
+                             (Frame
+                               :address (primitive/cast i64 (get returns i))
+                               :site (Unresolved)
+                               :start 0
+                               :name "")))
+                    (when (or (>= depth FRAMES-READ) (match h (Alone [] true) (_ false)))
+                      (push! (field m frames) (Frame :address 0 :site (Lost) :start 0 :name ""))
+                      0)
+                    (set! (.blocked m) true)
+                    (set! (.call m) "a call of a paused function")
+                    (set! (.left m) (now-ms))
+                    (set! (.parked m) true)
+                    (set! (.awaits m) (primitive/cast i64 cell))
+                    (set! (.pause m) (primitive/cast i64 pause))
+                    (set! (.awaited m) name)
+                    (set! (.blocked g) (+ (.blocked g) 1))
                     (set! (.parked g) (+ (.parked g) 1))
+                    (wake! g)
                     (set! out true)
                     0)
                   (must "live: waiting for a redefinition failed"
                         (wait! (field g changed) (field g lock)))
                   0)))
       (when out
+        ; it goes back into its region ahead of an edit that waits, as a
+        ; thread back from a blocking call does (`blocking-end!`), and holds
+        ; what it held until it is in: an edit that lays that out anew waits
+        ; for it to come back and end its region
+        (match h
+          (Region []
+                  (do
+                    (loop (if (= (.owner g) 0)
+                              (break)
+                              (do
+                                (must "live: waiting for a region failed"
+                                      (wait! (field g changed) (field g lock)))
+                                0)))
+                    (enter! g m)
+                    0))
+          (_ (step-in! g m self h)))
         (set! (.parked g) (- (.parked g) 1))
-        (step-in! g m self h)
+        (set! (.blocked g) (- (.blocked g) 1))
+        (set! (.blocked m) false)
+        (set! (.parked m) false)
+        (set! (.awaits m) 0)
+        (set! (.awaited m) "")
+        (drop-frames! m)
+        (wake! g)
         0))
     (unlock-gate! g)))
 
@@ -1250,6 +1504,53 @@
   (reshapes? [(self (ptr T))] (-> bool)
     false))
 
+;;; Which type a call of `Repoint` is about: it has no value, and a pointer
+;;; type is one type as any other is.
+(defstruct Of [T] [])
+
+;;; `(Of T)`, as code of another module writes it.
+(defn of [T] [] (-> (Of T))
+  (Of [T]))
+
+;;; A type whose values may hold pointers. `live` writes its impl for every
+;;; type of the program, and `live.rt` for pointers, slices, lists and options;
+;;; a type with none holds no pointer the walk can see. AT is where a value is.
+(deftrait Repoint [Self]
+  ;; Visit each pointer the value at AT holds, as the walk under way does.
+  (repoint! [(of (Of Self)) (at (ptr u8))] (-> i64))
+  ;; Visit each pointer the value at WAS held, as the program held it before
+  ;; the landing edit, and say where what the edit builds again of it was.
+  (repoint-was! [(of (Of Self)) (was (ptr u8))] (-> i64))
+  ;; Where a value of the type whose tag is WHOLE, at OFFSET of a value of
+  ;; this type as it was, is in the value as it is now: -1 when the edit takes
+  ;; that part away, -2 when no value of that type is there. A pointer to the
+  ;; whole value points at it still.
+  (moved-offset [(of (Of Self)) (offset i64) (whole i64)] (-> i64))
+  ;; The tag of what a pointer one past the end of a value of this type points
+  ;; past: the type's own, or an array's element's.
+  (ends [(of (Of Self))] (-> i64))
+  ;; The type's name, for what is said of it.
+  (named [(of (Of Self))] (-> (slice u8))))
+
+;;; A fixed array: each element built as its type says, the elements as they
+;;; were stepped through as they were laid out. A global of an array type is
+;;; built so; an array that is a field of a struct is built by the struct's
+;;; impl, element by element, the same way (`reshape-step`).
+(impl [(T Reshape) (const N i64)] Reshape (array T N)
+  (was-size [(self (ptr (array T N)))] (-> i64)
+    (* N (was-size (primitive/alloc-stack T))))
+  (was-align [(self (ptr (array T N)))] (-> i64)
+    (was-align (primitive/alloc-stack T)))
+  (reshape! [(self (ptr (array T N))) (was (ptr u8))] (-> i64)
+    (let [step (was-size (primitive/alloc-stack T))
+          to (primitive/cast (ptr u8) self)]
+      (for [i 0 N]
+        (reshape! (at-bytes [T] (primitive/index to (* i (primitive/cast i64 (primitive/sizeof T)))))
+                  (primitive/index was (* i step))))
+      0))
+  (reshapes? [(self (ptr (array T N)))] (-> bool)
+    (reshapes? (primitive/alloc-stack T))))
+
 ;;; SELF is the T at WAS: what an impl `live` wrote does when the edit it was
 ;;; written for is not the one landing.
 (defn same! [T] [(self (ptr T)) (was (ptr u8))] (-> i64)
@@ -1274,10 +1575,11 @@
       (for [i 0 (.len held)]
         (reshape! slot (primitive/index (.data held) (* i step)))
         (push! (mut out) (primitive/load slot)))
+      (built-at! (.data held) (primitive/cast (ptr u8) (.data out)))
       (when (> (.cap held) 0)
-        (alloc/free-bytes (.alc held)
-                          (slice::new (.data held) (* (.cap held) step))
-                          (was-align slot))
+        (give-back! (.alc held)
+                    (slice::new (.data held) (* (.cap held) step))
+                    (was-align slot))
         0)
       (primitive/store! self (primitive/load out))
       0))
@@ -1351,9 +1653,22 @@
 ;;; has built it again already, as a global's cell; and otherwise built again,
 ;;; once, in memory of its own of the size it takes now. Nothing says who
 ;;; owns the memory it had, so that is left as it is.
-(defn moved! [(T Reshape)] [(old (ptr T))] (-> (ptr T))
-  (if (not (reshapes? old))
-      old
+(defn moved! [(T Reshape) (T Repoint)] [(old (ptr T))] (-> (ptr T))
+  (cond ; the survey: what the object is is known only to the method that
+        ; makes it again as the edit leaves it, and the survey comes before
+        ; the edit's methods are in their cells
+        (= (.mode (walk)) 1)
+          (do
+            (spans-whole! (primitive/cast (ptr u8) old) (was-size old))
+            (repoint! (Of [T]) (primitive/cast (ptr u8) old))
+            old)
+        ; the rewrite: the object is as the edit has built it
+        (= (.mode (walk)) 2)
+          (do
+            (repoint! (Of [T]) (primitive/cast (ptr u8) old))
+            old)
+        (not (reshapes? old)) old
+        :else
       (match (get (.to (moves)) (primitive/cast i64 old))
         (Some [at] (primitive/cast (ptr T) at))
         (None []
@@ -1364,6 +1679,8 @@
                         (reshape! fresh (primitive/cast (ptr u8) old))
                         (forward! (primitive/cast (ptr u8) old)
                                   (primitive/cast (ptr u8) fresh))
+                        (built-at! (primitive/cast (ptr u8) old)
+                                   (primitive/cast (ptr u8) fresh))
                         fresh)))))))
 
 ;;; HELD, a value as the program held it before the edit, as a T is now. T is
@@ -1410,7 +1727,11 @@
                                 (primitive/cast (ptr u8)
                                                 (primitive/field e val)))
                       0)))
-                (alloc/free [(Entry K V0)] a (slice::new (.slots held) cap))
+                (built-at! (primitive/cast (ptr u8) (.slots held)) (primitive/cast (ptr u8) (data slots)))
+                (give-back! a
+                            (slice::new (primitive/cast (ptr u8) (.slots held))
+                                        (* cap (primitive/cast i64 (primitive/sizeof (Entry K V0)))))
+                            (primitive/cast i64 (primitive/alignof (Entry K V0))))
                 (set! (.slots out) (data slots))
                 0)))
       0)
@@ -1422,18 +1743,41 @@
 ;;; the one before it held at WAS, built as its type is now.
 (deftrait Root [Self]
   (cell-address [(self Self)] (-> (ptr u8)))
-  (relay-from! [(self Self) (was (ptr u8))] (-> i64)))
+  (relay-from! [(self Self) (was (ptr u8))] (-> i64))
+  ;; Before the edit builds anything again: the global defined again, SELF,
+  ;; is to be given what the one before it held at WAS. Say where that was, and
+  ;; survey it (`Repoint`).
+  (survey-from! [(self Self) (was (ptr u8))] (-> i64))
+  ;; Visit each pointer the global holds, as the walk under way does.
+  (repoint-root! [(self Self)] (-> i64)))
 
 ;;; A global that is not a cell is a constant: it holds what its source says.
 (impl [T] Root T
   (cell-address [(self T)] (-> (ptr u8))
     (primitive/cast (ptr u8) 0))
   (relay-from! [(self T) (was (ptr u8))] (-> i64)
+    0)
+  (survey-from! [(self T) (was (ptr u8))] (-> i64)
+    0)
+  (repoint-root! [(self T)] (-> i64)
     0))
 
-(impl [(T Reshape)] Root (Var T)
+(impl [(T Reshape) (T Repoint)] Root (Var T)
   (cell-address [(self (Var T))] (-> (ptr u8))
     (primitive/cast (ptr u8) (.cell self)))
+  (survey-from! [(self (Var T)) (was (ptr u8))] (-> i64)
+    (if (= (primitive/cast i64 was) 0)
+        0
+        (do
+          (spans! [T] was (was-size (.cell self)) (primitive/cast (ptr u8) (.cell self)))
+          (repoint-was! (Of [T]) was))))
+  (repoint-root! [(self (Var T))] (-> i64)
+    ; one the edit defines again was surveyed as it was: its cell, which the
+    ; compiler may give it where it was, holds it as it was until it is built
+    ; again
+    (if (and (= (.mode (walk)) 1) (surveyed? (primitive/cast (ptr u8) (.cell self))))
+        0
+        (repoint! (Of [T]) (primitive/cast (ptr u8) (.cell self)))))
   (relay-from! [(self (Var T)) (was (ptr u8))] (-> i64)
     (cond (= (primitive/cast i64 was) 0) 0
           (!= (primitive/cast i64 was) (primitive/cast i64 (.cell self)))
@@ -1454,6 +1798,713 @@
                         (reshape! (.cell self) (data held))
                         (alloc/free-bytes a held 16)
                         (forward! was was))))))))
+
+; ---- pointers across an edit that moves values ---------------------------------
+; An edit that lays values out anew builds them again in storage of their new
+; size: a global's new cell, a list's new storage. What points at the storage
+; they had would be left pointing at storage nothing reads. Every pointer the
+; program holds where live can see it by its type, in every global and in what
+; a global holds by value, is found, and points afterwards at the same part of
+; the value where it is now (ruling 1, 2026-11-28). A pointer to a value of a
+; type the edit lays out anew, in memory live does not build again (the
+; program's own, from malloc, an arena or `alloc/create`), refuses the edit,
+; unless the edit says how in a `live/migrate` or `(live/unreached TYPE)`
+; (ruling 2): its value would be read with the layout it no longer has.
+;
+; It is two walks over what the program holds. Before anything is built again,
+; a survey reads every value as it was, and says where each value the edit
+; builds again was (a `Span`), and finds each pointer: one into a span the edit
+; cannot place, or to a value of a changed type outside every span, refuses the
+; edit, with nothing written. Once every value is built again, the second walk
+; rewrites each pointer into a span to where that part of the value is now.
+
+;;; Where a value the landing edit builds again was, FROM and SIZE bytes, and
+;;; where it is now, TO (0 until it is built). SHIFT says where the byte at an
+;;; offset of the value as it was is in the value as it is (`moved-offset`),
+;;; and TAG is the type's (`tag-of`).
+(defstruct Span
+  [(from i64) (size i64) (to i64) (shift (fnptr (cc/C) [i64 i64] i64)) (tag i64)
+   ; how many bytes it takes now, or 0 when a pointer past its end has nowhere
+   ; to point; and the tag of what such a pointer points past (`ends`)
+   (now-size i64)
+   (ends i64)])
+
+;;; A pointer the survey found, judged once every span is known: AT its value,
+;;; TAG and NAME what it points at, CHANGES whether the edit lays that out
+;;; anew, and ROOT the global it is in.
+;;; Storage to give back once the walk is done.
+(defstruct Later-free [(a (dyn alloc/Allocator)) (bytes (slice u8)) (align i64)])
+
+(defstruct Found
+  [(at i64) (tag i64) (changes bool) (name (slice u8)) (root (slice u8)) (key bool)])
+
+;;; The walk of the landing edit: MODE 0 when none is under way, 1 while it
+;;; surveys and checks, 2 while it rewrites. ROOT names the global being
+;;; walked, for what is said of it. A pointer that refuses the edit is said in
+;;; STALE; ANSWERED says the edit has a migration of its own, and UNREACHED
+;;; the tags of the types it says no such pointer is read through.
+(defstruct Walk
+  [(ready bool)
+   (mode i64)
+   (spans (ArrayList Span))
+   (root (slice u8))
+   (found (ArrayList Found))
+   ; how deep the walk is in a map's keys: a key is where its hash says, and
+   ; is not made to point elsewhere
+   (keys i64)
+   (stale StrBuf)
+   (refused bool)
+   (answered bool)
+   (unreached (ArrayList i64))
+   (refusal (slice u8))
+   ; the globals the rewrite made a pointer of point elsewhere, each once
+   (repointed (ArrayList (slice u8)))
+   ; storage a value had before the edit built it again, given back once the
+   ; rewrite is done: until then nothing new is made where it was, so no
+   ; pointer the rewrite has placed is placed again
+   (later (ArrayList Later-free))
+   ; the last edit's report with them, made here, or ""
+   (told (slice u8))])
+
+(defn walk [] (-> (ptr Walk))
+  (let [w (primitive/alloc-static Walk)]
+    (unless (.ready w)
+      (set! (.spans w) (ArrayList::new [Span] (alloc/malloc-allocator)))
+      (set! (.found w) (ArrayList::new [Found] (alloc/malloc-allocator)))
+      (set! (.stale w) (StrBuf::new (alloc/malloc-allocator)))
+      (set! (.unreached w) (ArrayList::new [i64] (alloc/malloc-allocator)))
+      (set! (.repointed w) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
+      (set! (.later w) (ArrayList::new [Later-free] (alloc/malloc-allocator)))
+      (set! (.told w) "")
+      (set! (.refusal w) "")
+      (set! (.ready w) true)
+      0)
+    w))
+
+;;; The landing edit begins its survey.
+(defn walk-begin! [] (-> i64)
+  (let [w (walk)]
+    (clear! (field w spans))
+    (clear! (field w found))
+    (clear! (field w unreached))
+    (clear! (field w repointed))
+    (free! (field w stale))
+    (set! (.stale w) (StrBuf::new (alloc/malloc-allocator)))
+    (set! (.refused w) false)
+    (set! (.answered w) false)
+    (set! (.root w) "")
+    (set! (.mode w) 1)
+    0))
+
+;;; The landing edit has a migration of its own (`live/migrate`): what a
+;;; pointer the walk cannot place would be read as, it says itself.
+(defn answered! [] (-> i64)
+  (set! (.answered (walk)) true)
+  0)
+
+;;; The landing edit says no pointer to a T in memory live does not build again
+;;; is read afterwards (`live/unreached`).
+(defn unreached! [T] [] (-> i64)
+  (push! (field (walk) unreached) (tag-of [T]))
+  0)
+
+;;; The survey is done: whether it found a pointer that refuses the edit. Then
+;;; the edit writes nothing, and its reason is kept for whoever submitted it
+;;; (`refusal-of-program`).
+(defn walk-refuses? [] (-> bool)
+  (let [w (walk)]
+    (for [i 0 (len (.found w))]
+      (judge! w (get (.found w) i)))
+    (clear! (field w found))
+    (when (> (len (.refusal w)) 0)
+      (alloc/free (alloc/malloc-allocator) (.refusal w))
+      0)
+    (if (.refused w)
+        (do
+          (set! (.refusal w) (finish! (field w stale)))
+          (set! (.mode w) 0)
+          (clear! (field w spans))
+          true)
+        (do
+          ; the values are built again with no walk under way
+          (set! (.mode w) 0)
+          (set! (.refusal w) "")
+          false))))
+
+;;; Every value is built again: rewrite what points into one.
+(defn walk-rewrite! [] (-> i64)
+  (set! (.mode (walk)) 2)
+  0)
+
+(defn walk-end! [] (-> i64)
+  (let [w (walk)]
+    (set! (.mode w) 0)
+    (clear! (field w spans))
+    (for [i 0 (len (.later w))]
+      (let [f (get (.later w) i)]
+        (alloc/free-bytes (.a f) (.bytes f) (.align f))))
+    (clear! (field w later))
+    0))
+
+;;; Give BYTES back to A, with ALIGN: now, or while an edit's walk has spans,
+;;; once the walk is done (`walk-end!`).
+(defn give-back! [(a (dyn alloc/Allocator)) (bytes (slice u8)) (align i64)] (-> i64)
+  (let [w (walk)]
+    (if (> (len (.spans w)) 0)
+        (do (push! (field w later) (Later-free :a a :bytes bytes :align align)) 0)
+        (do (alloc/free-bytes a bytes align) 0))))
+
+;;; Why the last edit was refused by its survey, or "" when it was not.
+(defn refusal [] (-> (slice u8))
+  (.refusal (walk)))
+
+;;; `refusal`, as the host of a session asks it of the program it compiles:
+;;; where its text is, and how long it is.
+(defn refusal-address-of-program :cc (cc/C) [] (-> (ptr u8))
+  (data (refusal)))
+
+(defn refusal-length-of-program :cc (cc/C) [] (-> i64)
+  (len (refusal)))
+
+;;; Before an edit is submitted: the refusal of the last one is not this one's.
+(defn forget-refusal! [] (-> i64)
+  (let [w (walk)]
+    (when (> (len (.refusal w)) 0)
+      (alloc/free (alloc/malloc-allocator) (.refusal w))
+      0)
+    (set! (.refusal w) "")
+    0))
+
+(defn forget-refusal-of-program :cc (cc/C) [] (-> i64)
+  (forget-refusal!))
+
+;;; The walk is at the global NAME.
+(defn walking-root! [(name (slice u8))] (-> i64)
+  (set! (.root (walk)) name)
+  0)
+
+;;; A value the landing edit builds again was at FROM, SIZE bytes of a T, and
+;;; is at TO, or is not built yet when TO is null.
+(defn spans! [(T Repoint)] [(from (ptr u8)) (size i64) (to (ptr u8))] (-> i64)
+  (when (and (!= (primitive/cast i64 from) 0) (> size 0))
+    (push! (field (walk) spans)
+           (Span :from (primitive/cast i64 from)
+                 :size size
+                 :to (primitive/cast i64 to)
+                 :shift (primitive/fnptr-of shift-of [T])
+                 :tag (tag-of [T])
+                 :now-size (primitive/cast i64 (primitive/sizeof T))
+                 :ends (ends (Of [T]))))
+    0)
+  0)
+
+;;; A list's storage, at FROM, CAPACITY elements of T as they were, is to be
+;;; built again.
+(defn spans-elements! [(T Repoint)] [(from (ptr u8)) (capacity i64)] (-> i64)
+  (let [slot (primitive/alloc-stack T)]
+    (when (and (!= (primitive/cast i64 from) 0) (> capacity 0))
+      (push! (field (walk) spans)
+             (Span :from (primitive/cast i64 from)
+                   :size (* capacity (was-size slot))
+                   :to 0
+                   :shift (primitive/fnptr-of element-shift [T])
+                   :tag (tag-of [T])
+                   :now-size (* capacity (primitive/cast i64 (primitive/sizeof T)))
+                   :ends (tag-of [T])))
+      0)
+    0))
+
+;;; Where the byte at OFFSET of a value as it was is, for a value only a pointer
+;;; to the whole of it can be placed in: its start, or nowhere.
+(defn whole-only :cc (cc/C) [(offset i64) (whole i64)] (-> i64)
+  (if (= offset 0) 0 -1))
+
+;;; The value at FROM, SIZE bytes, may be built again where only the edit's
+;;; own impl of its trait says (a trait object's): a pointer to the whole of it
+;;; is placed, one into it is not.
+(defn spans-whole! [(from (ptr u8)) (size i64)] (-> i64)
+  (when (and (!= (primitive/cast i64 from) 0) (> size 0) (< (span-of (walk) (primitive/cast i64 from)) 0))
+    (push! (field (walk) spans)
+           (Span :from (primitive/cast i64 from)
+                 :size size
+                 :to 0
+                 :shift (primitive/fnptr-of whole-only)
+                 :tag 0
+                 :now-size 0
+                 :ends 0))
+    0)
+  0)
+
+;;; The trait object at AT, as the walk under way finds it: the method `live`
+;;; gives its trait (`dyn-again`) is called, with nowhere of the program's to
+;;; write to, and its object is walked (`moved!`).
+(defn redyn-walk! [(at (ptr u8))] (-> i64)
+  (let [scratch (primitive/alloc-stack (array u8 16))]
+    (redyn! (bytes-of scratch) at)))
+
+;;; What was at FROM is built at TO now: the span the survey found for it.
+(defn built-at! [(from (ptr u8)) (to (ptr u8))] (-> i64)
+  (let [w (walk)]
+    (when (> (len (.spans w)) 0)
+      (for [i 0 (len (.spans w))]
+        (let [s (primitive/index (.data (.spans w)) i)]
+          (when (and (= (.from s) (primitive/cast i64 from)) (= (.to s) 0))
+            (set! (.to s) (primitive/cast i64 to))
+            0)))
+      0)
+    0))
+
+;;; Whether the survey has a global's cell at CELL as where a value is to be
+;;; built: the global is defined again by the landing edit.
+(defn surveyed? [(cell (ptr u8))] (-> bool)
+  (let [w (walk)
+        (mut found) false]
+    (for [i 0 (len (.spans w))]
+      (when (= (.to (get (.spans w) i)) (primitive/cast i64 cell)) (set! found true) 0))
+    (load found)))
+
+;;; The span the address P is in, or -1.
+(defn span-of [(w (ptr Walk)) (p i64)] (-> i64)
+  (let [(mut at) -1]
+    (for [i 0 (len (.spans w))]
+      (let [s (get (.spans w) i)]
+        (when (and (< (load at) 0) (>= p (.from s)) (< p (+ (.from s) (.size s))))
+          (set! at i)
+          0)))
+    (load at)))
+
+;;; Where the landing edit places a pointer at P to a value whose tag is TAG:
+;;; `(Placed AT)`, its address afterwards; `(Removed)` for one into a part the
+;;; edit takes away; `(Misplaced)` for one into a value the edit builds again
+;;; where no value of its type is; `(Outside)` for one into nothing the edit
+;;; builds again. A pointer one past the end of a value the edit builds again
+;;; (the C idiom of an end) is placed past its end, unless a value of its type
+;;; is where it points: what is there comes first.
+(defsum Placement (Placed [(at i64)]) (Removed) (Misplaced) (Outside))
+
+(defn placement [(w (ptr Walk)) (p i64) (tag i64)] (-> Placement)
+  (placement-of w p tag false))
+
+;;; `placement`, as the survey judges it, before anything is built again
+;;; (JUDGING): a value to be built is placed, though where is not known yet.
+(defn placement-of [(w (ptr Walk)) (p i64) (tag i64) (judging bool)] (-> Placement)
+  (let [i (span-of w p)
+        (mut inside) (Outside)
+        (mut past) -1]
+    (when (>= i 0)
+      (let [s (get (.spans w) i)
+            now (primitive/call-ptr (.shift s) (- p (.from s)) tag)]
+        (set! inside
+              (cond (>= now 0)
+                      (cond (!= (.to s) 0) (Placed (+ (.to s) now))
+                            judging (Placed 0)
+                            :else (Outside))
+                    (= now -1) (Removed)
+                    :else (Misplaced)))
+        0))
+    (for [k 0 (len (.spans w))]
+      (let [s (get (.spans w) k)]
+        (when (and (= p (+ (.from s) (.size s))) (= (.ends s) tag) (> (.now-size s) 0))
+          (set! past k)
+          0)))
+    (match (load inside)
+      (Placed [at] (Placed at))
+      (Removed [] (Removed))
+      (_ (if (>= (load past) 0)
+             (let [s (get (.spans w) (load past))]
+               (cond (!= (.to s) 0) (Placed (+ (.to s) (.now-size s)))
+                     judging (Placed 0)
+                     :else (Outside)))
+             (load inside))))))
+
+;;; Say why the edit is refused: the global the walk is at holds WHAT.
+(defn stale! [(what (slice u8))] (-> i64)
+  (stale-in! (.root (walk)) what))
+
+;;; Say why the edit is refused: ROOT, a global, holds WHAT.
+(defn stale-in! [(root (slice u8)) (what (slice u8))] (-> i64)
+  (let [w (walk)]
+    (unless (.refused w)
+      (push-str! (field w stale) "live: ")
+      (if (> (len root) 0)
+          (do
+            (push-str! (field w stale) "`")
+            (push-str! (field w stale) root)
+            (push-str! (field w stale) "` holds ")
+            0)
+          (push-str! (field w stale) "the program holds "))
+      (push-str! (field w stale) what)
+      (set! (.refused w) true)
+      0)
+    0))
+
+;;; The pointer at AT, to a T, as the walk under way finds it: while it
+;;; surveys, kept to be judged once every span is known (`judge!`); while it
+;;; rewrites, made to point where what it pointed at is now.
+(defn visit! [(T Repoint)] [(at (ptr (ptr u8)))] (-> i64)
+  (let [w (walk)
+        p (primitive/cast i64 (primitive/load at))]
+    (when (and (!= (.mode w) 0) (!= p 0))
+      (if (= (.mode w) 1)
+          (push! (field w found)
+                 (Found :at p
+                        :tag (tag-of [T])
+                        :changes (reshapes? (primitive/alloc-stack T))
+                        :name (named (Of [T]))
+                        :root (.root w)
+                        :key (> (.keys w) 0)))
+          (unless (> (.keys w) 0)
+            (match (placement w p (tag-of [T]))
+              (Placed [to]
+                      (do
+                        (when (!= to p) (repointed! w (.root w)) 0)
+                        (primitive/store! at (primitive/cast (ptr u8) to))
+                        0))
+              (_ 0))
+            0)))
+    0))
+
+;;; ROOT, a global, holds a pointer the rewrite made point elsewhere.
+(defn repointed! [(w (ptr Walk)) (root (slice u8))] (-> i64)
+  (let [(mut said) false]
+    (for [i 0 (len (.repointed w))]
+      (when (= (get (.repointed w) i) root) (set! said true) 0))
+    (unless (or said (= (len root) 0))
+      (push! (field w repointed) root)
+      0)
+    0))
+
+;;; REPORT, what an edit did as live's transform wrote it, with a
+;;; `(repointed GLOBAL)` record for each global the rewrite made a pointer of
+;;; point where the value it pointed at is now.
+(defn with-repointed [(report (slice u8))] (-> (slice u8))
+  (let [w (walk)]
+    (if (or (= (len (.repointed w)) 0) (< (len report) 2))
+        report
+        (let [a (alloc/malloc-allocator)
+              (mut out) (StrBuf::new a)]
+          (when (> (len (.told w)) 0) (alloc/free a (.told w)) 0)
+          ; the records go inside the report's list, after its own
+          (push-str! (mut out) (subslice report 0 (- (len report) 1)))
+          (for [i 0 (len (.repointed w))]
+            (push-str! (mut out) (if (= (len report) 2) "(repointed " " (repointed "))
+            (push-str! (mut out) (get (.repointed w) i))
+            (push-str! (mut out) ")"))
+          (push-str! (mut out) ")")
+          (clear! (field w repointed))
+          (set! (.told w) (finish! (mut out)))
+          (.told w)))))
+
+;;; Whether the edit can place F, a pointer the survey found: one into a span
+;;; points at a part of the value the edit keeps; one outside every span points
+;;; at nothing the edit lays out anew, or the edit says how (`answered!`,
+;;; `unreached!`). Otherwise the edit is refused, and says why.
+(defn judge! [(w (ptr Walk)) (f Found)] (-> i64)
+  (let [place (placement-of w (.at f) (.tag f) true)
+        (mut b) (StrBuf::new (alloc/malloc-allocator))]
+    (match place
+      (Placed [_]
+              (when (.key f)
+                (stale-in! (.root f)
+                           "a map whose key is a pointer into a value the edit builds again: the key would have to point where the value is now, and a map finds a key by its hash. Take the entry out of the map first (an expression can), and put it back after the edit")
+                0))
+      (Removed []
+               (do
+                 (push-str! (mut b) "a pointer to ")
+                 (push-str! (mut b) (.name f))
+                 (push-str! (mut b) " inside a value the edit builds again, at a part of it the edit takes away or gives another type, or one the trait it is made of builds again where only a pointer to the whole of it can be placed: it has nowhere to point afterwards. Point it elsewhere first (an expression can)")
+                 (stale-in! (.root f) (str (load b)))
+                 0))
+      (Misplaced []
+                 (do
+                   (push-str! (mut b) "a pointer to ")
+                   (push-str! (mut b) (.name f))
+                   (push-str! (mut b) " into a value the edit builds again, where no such value is, nor the end of one: live cannot say where it is to point afterwards. Point it elsewhere first (an expression can)")
+                   (stale-in! (.root f) (str (load b)))
+                   0))
+      (Outside []
+               (when (and (.changes f)
+                          (not (.answered w))
+                          (let [(mut said) false]
+                            (for [k 0 (len (.unreached w))]
+                              (when (= (get (.unreached w) k) (.tag f)) (set! said true) 0))
+                            (not (load said))))
+                 (push-str! (mut b) "a pointer to ")
+                 (push-str! (mut b) (.name f))
+                 (push-str! (mut b) ", in memory live does not build again (the program's own: from malloc, an arena, alloc/create), and the edit lays out anew that type, or what it holds by value or points at: read afterwards, it would be read with the layout it no longer has, or point where nothing is. Say how in a (live/migrate …) of the edit, which builds such values again, or say no such value is read again with (live/unreached ")
+                 (push-str! (mut b) (.name f))
+                 (push-str! (mut b) ")")
+                 (stale-in! (.root f) (str (load b)))
+                 0)))
+    (free! (mut b))
+    0))
+
+;;; Which type T is, as a number: the address of storage of its own.
+(defn tag-cell [T] [] (-> (ptr u8))
+  (primitive/alloc-static u8))
+
+(defn tag-of [T] [] (-> i64)
+  (primitive/cast i64 (tag-cell [T])))
+
+;;; Where the byte at OFFSET of a T as it was is in a T as it is; WHOLE is the
+;;; tag of what the pointer to it points at (`moved-offset`).
+(defn shift-of :cc (cc/C) [(T Repoint)] [(offset i64) (whole i64)] (-> i64)
+  (moved-offset (Of [T]) offset whole))
+
+;;; `shift-of`, for storage of Ts one after another, as a list keeps them.
+(defn element-shift :cc (cc/C) [(T Repoint)] [(offset i64) (whole i64)] (-> i64)
+  (let [slot (primitive/alloc-stack T)
+        old (was-size slot)
+        new (primitive/cast i64 (primitive/sizeof T))
+        i (/ offset old)
+        inner (moved-offset (Of [T]) (- offset (* i old)) whole)]
+    (if (< inner 0) inner (+ (* i new) inner))))
+
+;;; Whether OFFSET is inside the SIZE bytes at AT.
+(defn within? [(offset i64) (at i64) (size i64)] (-> bool)
+  (and (>= offset at) (< offset (+ at size))))
+
+;;; How many bytes the value at P takes.
+(defn size-at [V] [(p (ptr V))] (-> i64)
+  (primitive/cast i64 (primitive/sizeof V)))
+
+;;; How far P, a place in the value at BASE, is from its start.
+(defn offset-in [U V] [(base (ptr U)) (p (ptr V))] (-> i64)
+  (- (primitive/cast i64 p) (primitive/cast i64 base)))
+
+(impl [(T Reshape)] Repoint T
+  (repoint! [(of (Of T)) (at (ptr u8))] (-> i64) 0)
+  (repoint-was! [(of (Of T)) (was (ptr u8))] (-> i64) 0)
+  (moved-offset [(of (Of T)) (offset i64) (whole i64)] (-> i64)
+    (if (and (= offset 0) (= whole (tag-of [T]))) 0 -2))
+  (ends [(of (Of T))] (-> i64) (tag-of [T]))
+  (named [(of (Of T))] (-> (slice u8)) "a value"))
+
+(impl [(T Repoint)] Repoint (ptr T)
+  (repoint! [(of (Of (ptr T))) (at (ptr u8))] (-> i64)
+    (visit! [T] (primitive/cast (ptr (ptr u8)) at)))
+  (repoint-was! [(of (Of (ptr T))) (was (ptr u8))] (-> i64)
+    (visit! [T] (primitive/cast (ptr (ptr u8)) was)))
+  (moved-offset [(of (Of (ptr T))) (offset i64) (whole i64)] (-> i64)
+    (if (and (= offset 0) (= whole (tag-of [(ptr T)]))) 0 -2))
+  (ends [(of (Of (ptr T)))] (-> i64) (tag-of [(ptr T)]))
+  (named [(of (Of (ptr T)))] (-> (slice u8)) "a pointer"))
+
+(impl [(T Repoint)] Repoint (slice T)
+  (repoint! [(of (Of (slice T))) (at (ptr u8))] (-> i64)
+    (let [place (primitive/cast (ptr (slice T)) at)
+          s (primitive/load place)]
+      (when (> (len s) 0)
+        (let [(mut p) (primitive/cast (ptr u8) (data s))]
+          (visit! [T] (mut p))
+          (primitive/store! place (slice::new (primitive/cast (ptr T) (load p)) (len s)))
+          0))
+      0))
+  (repoint-was! [(of (Of (slice T))) (was (ptr u8))] (-> i64)
+    (let [s (primitive/load (primitive/cast (ptr (slice T)) was))]
+      (when (> (len s) 0)
+        (let [(mut p) (primitive/cast (ptr u8) (data s))]
+          (visit! [T] (mut p))
+          0))
+      0))
+  (moved-offset [(of (Of (slice T))) (offset i64) (whole i64)] (-> i64)
+    (if (and (= offset 0) (= whole (tag-of [(slice T)]))) 0 -2))
+  (ends [(of (Of (slice T)))] (-> i64) (tag-of [(slice T)]))
+  (named [(of (Of (slice T)))] (-> (slice u8)) "a slice"))
+
+;;; A fixed array: each element, where an array of Ts puts it, as it is and as
+;;; it was.
+(impl [(T Repoint) (const N i64)] Repoint (array T N)
+  (repoint! [(of (Of (array T N))) (at (ptr u8))] (-> i64)
+    (for [i 0 N]
+      (repoint! (Of [T]) (primitive/index at (* i (primitive/cast i64 (primitive/sizeof T))))))
+    0)
+  (repoint-was! [(of (Of (array T N))) (was (ptr u8))] (-> i64)
+    (let [step (was-size (primitive/alloc-stack T))]
+      (for [i 0 N]
+        (repoint-was! (Of [T]) (primitive/index was (* i step))))
+      0))
+  (moved-offset [(of (Of (array T N))) (offset i64) (whole i64)] (-> i64)
+    (if (and (= offset 0) (= whole (tag-of [(array T N)])))
+        0
+        (element-shift [T] offset whole)))
+  (ends [(of (Of (array T N)))] (-> i64) (tag-of [T]))
+  (named [(of (Of (array T N)))] (-> (slice u8)) "an array"))
+
+;;; A list: each element. Built again, as an edit builds a list it holds (its
+;;; `Reshape`), its storage is a span.
+(impl [(T Repoint)] Repoint (ArrayList T)
+  (repoint! [(of (Of (ArrayList T))) (at (ptr u8))] (-> i64)
+    (let [l (primitive/load (primitive/cast (ptr (ArrayList T)) at))]
+      (for [i 0 (.len l)]
+        (repoint! (Of [T]) (primitive/cast (ptr u8) (primitive/index (.data l) i))))
+      0))
+  (repoint-was! [(of (Of (ArrayList T))) (was (ptr u8))] (-> i64)
+    (let [held (primitive/load (primitive/cast (ptr (ArrayList u8)) was))
+          step (was-size (primitive/alloc-stack T))]
+      (spans-elements! [T] (.data held) (.cap held))
+      (for [i 0 (.len held)]
+        (repoint-was! (Of [T]) (primitive/index (.data held) (* i step))))
+      0))
+  (moved-offset [(of (Of (ArrayList T))) (offset i64) (whole i64)] (-> i64)
+    (if (and (= offset 0) (= whole (tag-of [(ArrayList T)]))) 0 -2))
+  (ends [(of (Of (ArrayList T)))] (-> i64) (tag-of [(ArrayList T)]))
+  (named [(of (Of (ArrayList T)))] (-> (slice u8)) "a list"))
+
+;;; A library's value at AT keeps, behind a pointer of its own (a slice when
+;;; SLICE), values of T, a type the landing edit lays out anew, which live
+;;; does not build again (`live`'s `guard-repoint`). While the survey reads
+;;; what the program held, one that points at any refuses the edit, unless the
+;;; edit says how (ruling 2, 2026-11-28).
+(defn behind! [(T Repoint)] [(at (ptr u8)) (slice bool) (what (slice u8))] (-> i64)
+  (let [w (walk)
+        p (primitive/cast i64 (primitive/load (primitive/cast (ptr (ptr u8)) at)))
+        some (and (!= p 0)
+                  (or (not slice)
+                      (> (primitive/load (primitive/cast (ptr i64) (primitive/index at 8))) 0)))]
+    (when (and (= (.mode w) 1)
+               some
+               (not (.answered w))
+               (let [(mut said) false]
+                 (for [k 0 (len (.unreached w))]
+                   (when (= (get (.unreached w) k) (tag-of [T])) (set! said true) 0))
+                 (not (load said))))
+      (let [(mut b) (StrBuf::new (alloc/malloc-allocator))]
+        (push-str! (mut b) "a ")
+        (push-str! (mut b) what)
+        (push-str! (mut b) ", which keeps values of ")
+        (push-str! (mut b) (named (Of [T])))
+        (push-str! (mut b) " behind a pointer of its own, in memory live does not build again, and the edit lays that type out anew: read afterwards, they would be read with the layout they no longer have. Say how in a (live/migrate …) of the edit, which builds them again, or say none is read again with (live/unreached ")
+        (push-str! (mut b) (named (Of [T])))
+        (push-str! (mut b) ")")
+        (stale! (str (load b)))
+        (free! (mut b)))
+      0)
+    0))
+
+;;; Where a value of the type whose tag is WHOLE, at OFFSET of a map's entries
+;;; as they were, `(Entry K V0)` one after another, is in its entries as they
+;;; are, `(Entry K V)`: an entry is built again where it was (`rebuild-map!`).
+(defn entry-shift :cc (cc/C) [K (V Repoint) V0] [(offset i64) (whole i64)] (-> i64)
+  (let [old-size (primitive/cast i64 (primitive/sizeof (Entry K V0)))
+        new-size (primitive/cast i64 (primitive/sizeof (Entry K V)))
+        i (/ offset old-size)
+        r (- offset (* i old-size))
+        o (primitive/alloc-stack (Entry K V0))
+        n (primitive/alloc-stack (Entry K V))
+        old-val (offset-in o (primitive/field o val))
+        new-val (offset-in n (primitive/field n val))
+        old-key (offset-in o (primitive/field o key))
+        new-key (offset-in n (primitive/field n key))]
+    (cond (within? r old-val (primitive/cast i64 (primitive/sizeof V0)))
+            (let [inner (moved-offset (Of [V]) (- r old-val) whole)]
+              (if (< inner 0) inner (+ (* i new-size) (+ new-val inner))))
+          (within? r old-key (primitive/cast i64 (primitive/sizeof K)))
+            (let [inner (moved-offset (Of [K]) (- r old-key) whole)]
+              (if (< inner 0) inner (+ (* i new-size) (+ new-key inner))))
+          :else -2)))
+
+;;; A map at AT: each value, and each key, which is not made to point
+;;; elsewhere (`judge!`).
+(defn repoint-map! [K (V Repoint)] [(at (ptr u8))] (-> i64)
+  (let [m (primitive/load (primitive/cast (ptr (HashMap K V)) at))
+        w (walk)]
+    (for [i 0 (.cap m)]
+      (let [e (primitive/index (.slots m) i)]
+        (when (= (primitive/load (primitive/field e state)) 1)
+          (set! (.keys w) (+ (.keys w) 1))
+          (repoint! (Of [K]) (primitive/cast (ptr u8) (primitive/field e key)))
+          (set! (.keys w) (- (.keys w) 1))
+          (repoint! (Of [V]) (primitive/cast (ptr u8) (primitive/field e val)))
+          0)))
+    0))
+
+;;; The map at WAS, whose values were V0 and are V now, as the program held it
+;;; before the landing edit, which builds its entries again (`rebuild-map!`):
+;;; its keys, its values as they were, and its entries' storage, into which no
+;;; pointer can be placed.
+(defn survey-map! [K (V Repoint) V0] [(was (ptr u8))] (-> i64)
+  (let [m (primitive/load (primitive/cast (ptr (HashMap K V0)) was))
+        w (walk)]
+    (when (and (!= (primitive/cast i64 (.slots m)) 0) (> (.cap m) 0))
+      (push! (field w spans)
+             (Span :from (primitive/cast i64 (.slots m))
+                   :size (* (.cap m) (primitive/cast i64 (primitive/sizeof (Entry K V0))))
+                   :to 0
+                   :shift (primitive/fnptr-of entry-shift [K V V0])
+                   :tag (tag-of [(Entry K V)])
+                   :now-size 0
+                   :ends 0))
+      0)
+    (for [i 0 (.cap m)]
+      (let [e (primitive/index (.slots m) i)]
+        (when (= (primitive/load (primitive/field e state)) 1)
+          (set! (.keys w) (+ (.keys w) 1))
+          (repoint! (Of [K]) (primitive/cast (ptr u8) (primitive/field e key)))
+          (set! (.keys w) (- (.keys w) 1))
+          (repoint-was! (Of [V]) (primitive/cast (ptr u8) (primitive/field e val)))
+          0)))
+    0))
+
+(impl [K (V Repoint)] Repoint (HashMap K V)
+  (repoint! [(of (Of (HashMap K V))) (at (ptr u8))] (-> i64)
+    (repoint-map! [K V] at))
+  (repoint-was! [(of (Of (HashMap K V))) (was (ptr u8))] (-> i64)
+    (if (reshapes? (primitive/alloc-stack V))
+        ; a map of a changed type is built by the impl `live` writes for it
+        (stale! "a map of a value the edit lays out anew that live's walk does not read: this is a fault of live")
+        (repoint-map! [K V] was)))
+  (moved-offset [(of (Of (HashMap K V))) (offset i64) (whole i64)] (-> i64)
+    (if (and (= offset 0) (= whole (tag-of [(HashMap K V)]))) 0 -2))
+  (ends [(of (Of (HashMap K V)))] (-> i64) (tag-of [(HashMap K V)]))
+  (named [(of (Of (HashMap K V)))] (-> (slice u8)) "a map"))
+
+;;; A `Var`: the cell it is a reference to, one pointer.
+(impl [(T Repoint)] Repoint (Var T)
+  (repoint! [(of (Of (Var T))) (at (ptr u8))] (-> i64)
+    (visit! [T] (primitive/cast (ptr (ptr u8)) at)))
+  (repoint-was! [(of (Of (Var T))) (was (ptr u8))] (-> i64)
+    (visit! [T] (primitive/cast (ptr (ptr u8)) was)))
+  (moved-offset [(of (Of (Var T))) (offset i64) (whole i64)] (-> i64)
+    (if (and (= offset 0) (= whole (tag-of [(Var T)]))) 0 -2))
+  (ends [(of (Of (Var T)))] (-> i64) (tag-of [(Var T)]))
+  (named [(of (Of (Var T)))] (-> (slice u8)) "a var"))
+
+;;; A `FixedList`: the storage it is over, a slice its caller owns.
+(impl [(T Repoint)] Repoint (FixedList T)
+  (repoint! [(of (Of (FixedList T))) (at (ptr u8))] (-> i64)
+    (repoint! (Of [(slice T)]) (bytes-of (primitive/field (at-bytes [(FixedList T)] at) storage))))
+  (repoint-was! [(of (Of (FixedList T))) (was (ptr u8))] (-> i64)
+    (repoint-was! (Of [(slice T)]) (bytes-of (primitive/field (at-bytes [(FixedList T)] was) storage))))
+  (moved-offset [(of (Of (FixedList T))) (offset i64) (whole i64)] (-> i64)
+    (if (and (= offset 0) (= whole (tag-of [(FixedList T)]))) 0 -2))
+  (ends [(of (Of (FixedList T)))] (-> i64) (tag-of [(FixedList T)]))
+  (named [(of (Of (FixedList T)))] (-> (slice u8)) "a fixed list"))
+
+;;; An option: what it holds.
+(impl [(T Repoint)] Repoint (Option T)
+  (repoint! [(of (Of (Option T))) (at (ptr u8))] (-> i64)
+    (let [place (primitive/cast (ptr (Option T)) at)]
+      (match (primitive/load place)
+        (Some [v]
+              (let [(mut held) v]
+                (repoint! (Of [T]) (primitive/cast (ptr u8) (mut held)))
+                (primitive/store! place (Some (load held)))
+                0))
+        (None [] 0))))
+  (repoint-was! [(of (Of (Option T))) (was (ptr u8))] (-> i64)
+    (if (reshapes? (primitive/alloc-stack T))
+        ; an option of a changed type is built by the impl `live` writes for it
+        (stale! "an option of a value the edit lays out anew that live's walk does not read: this is a fault of live")
+        (repoint! (Of [(Option T)]) was)))
+  (moved-offset [(of (Of (Option T))) (offset i64) (whole i64)] (-> i64)
+    (cond (and (= offset 0) (= whole (tag-of [(Option T)]))) 0
+          (reshapes? (primitive/alloc-stack T)) -1
+          ; what the option holds is where it was
+          (> offset 0) offset
+          :else -2))
+  (ends [(of (Of (Option T)))] (-> i64) (tag-of [(Option T)]))
+  (named [(of (Of (Option T)))] (-> (slice u8)) "an option"))
 
 ; ---- functions compiled when they are called ----------------------------------
 ; An edit that changes a type leaves most of the functions that use it to be

@@ -1,0 +1,242 @@
+; Ported from live-research's second round of probes (experiments/live-coil-2/probes2.scn,
+; 2026-11-28), with what each now does. Its `report SHOW` steps, which only printed the
+; reply, are left out.
+
+;;@ scenario research.behind-unchanged: a pointer to a global's struct held inside a struct of an UNCHANGED type that lives in the program's own memory (alloc/create, no cast anywhere); the global's struct grows; a write through it must reach the global, or the edit must be refused: live does not follow a pointer into the program's own memory, so it is refused, and nothing changes
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(defstruct Holder [(p (ptr Point)) (tag i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(def hold (var-static (Option (ptr Holder)) (None)))
+(defn link [] (-> i64)
+  (match (alloc/create [Holder] (malloc-allocator))
+    (Some [h] (do (set! (.p h) (.cell kept)) (set! (.tag h) 1)
+                  (primitive/store! (.cell hold) (Some h)) 0))
+    (None [] -1)))
+(defn via-holder-set [(v i64)] (-> i64)
+  (match (primitive/load (.cell hold)) (Some [h] (do (set! (.x (.p h)) v) v)) (None [] -1)))
+(defn kept-x [] (-> i64) (.x (.cell kept)))
+;;@ expect (link) = 0
+;;@ expect (via-holder-set 5) = 5
+;;@ expect (kept-x) = 5
+;;@ reject `app.hold` holds a pointer to app.Holder, in memory live does not build again
+(module app)
+(defstruct Point [(x i64) (y i64) (z i64)])
+(live/init Point z 0)
+(def kept (var-static Point (Point :x 0 :y 0 :z 0)))
+;;@ expect (via-holder-set 9) = 9
+;;@ expect (kept-x) = 9
+
+;;@ scenario research.library-var: a pointer held by a library struct (coil.var's Var, which is `(cell (ptr T))`) stored in a global, pointing at another global's struct, which grows
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(def wrap (var-static (Option (Var Point)) (None)))
+(defn link [] (-> i64) (primitive/store! (.cell wrap) (Some (Var :cell (.cell kept)))) 0)
+(defn via-var-set [(v i64)] (-> i64)
+  (match (primitive/load (.cell wrap)) (Some [w] (do (set! (.x (.cell w)) v) v)) (None [] -1)))
+(defn kept-x [] (-> i64) (.x (.cell kept)))
+;;@ expect (link) = 0
+;;@ expect (via-var-set 5) = 5
+;;@ expect (kept-x) = 5
+;;@ edit
+(module app)
+(defstruct Point [(x i64) (y i64) (z i64)])
+(live/init Point z 0)
+(def kept (var-static Point (Point :x 0 :y 0 :z 0)))
+;;@ expect (via-var-set 9) = 9
+;;@ expect (kept-x) = 9
+
+;;@ scenario research.fn-static: a pointer to a global's struct kept in storage a function owns (alloc-static in a defn body, which live makes a global of its own); the struct grows
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defn slot [] (-> (ptr (Option (ptr Point)))) (primitive/alloc-static (Option (ptr Point))))
+(defn link [] (-> i64) (primitive/store! (slot) (Some (.cell kept))) 0)
+(defn via-slot-set [(v i64)] (-> i64)
+  (match (primitive/load (slot)) (Some [p] (do (set! (.x p) v) v)) (None [] -1)))
+(defn kept-x [] (-> i64) (.x (.cell kept)))
+;;@ expect (link) = 0
+;;@ expect (via-slot-set 5) = 5
+;;@ expect (kept-x) = 5
+;;@ edit
+(module app)
+(defstruct Point [(x i64) (y i64) (z i64)])
+(live/init Point z 0)
+(def kept (var-static Point (Point :x 0 :y 0 :z 0)))
+;;@ expect (via-slot-set 9) = 9
+;;@ expect (kept-x) = 9
+
+;;@ scenario research.twice: the same alias survives two layout edits in a row, and an unrelated function edit between them
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(def alias (var-static (Option (ptr Point)) (None)))
+(defn link [] (-> i64) (primitive/store! (.cell alias) (Some (.cell kept))) 0)
+(defn via-alias-set [(v i64)] (-> i64)
+  (match (primitive/load (.cell alias)) (Some [p] (do (set! (.x p) v) v)) (None [] -1)))
+(defn kept-x [] (-> i64) (.x (.cell kept)))
+;;@ expect (link) = 0
+;;@ edit
+(module app)
+(defstruct Point [(x i64) (y i64) (z i64)])
+(live/init Point z 0)
+(def kept (var-static Point (Point :x 0 :y 0 :z 0)))
+;;@ edit
+(module app)
+(defn kept-x [] (-> i64) (+ 0 (.x (.cell kept))))
+;;@ edit
+(module app)
+(defstruct Point [(q i64) (z i64) (x i64) (y i64)])
+(live/init Point q 0)
+(def kept (var-static Point (Point :q 0 :x 0 :y 0 :z 0)))
+;;@ expect (via-alias-set 9) = 9
+;;@ expect (kept-x) = 9
+
+;;@ scenario research.slice-into-list: a slice of a global ArrayList's storage, of a struct that grows (the storage moves); the slice must cover the same elements afterwards
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use *)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def pts (Var :cell (primitive/alloc-static (ArrayList Point))))
+(def view (var-static (Option (slice Point)) (None)))
+(defn link [] (-> i64)
+  (primitive/store! (.cell pts) (ArrayList::new [Point] (malloc-allocator)))
+  (push! (.cell pts) (Point :x 1 :y 0))
+  (push! (.cell pts) (Point :x 2 :y 0))
+  (push! (.cell pts) (Point :x 3 :y 0))
+  (primitive/store! (.cell view) (Some (slice (.cell pts))))
+  0)
+(defn view-sum [] (-> i64)
+  (match (primitive/load (.cell view))
+    (Some [s] (+ (.x (get s 1)) (.x (get s 2))))
+    (None [] -1)))
+;;@ expect (link) = 0
+;;@ expect (view-sum) = 5
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 100)
+;;@ expect (view-sum) = 5
+
+;;@ scenario research.end-sentinel: a one-past-the-end pointer of a global array (the C/C++ `end()` idiom), with a begin pointer, both in globals; the element struct grows; end - 1 must still be the last element
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def arr (var-static (array Point 2) (primitive/zeroed (array Point 2))))
+(def ends (var-static (Option (ptr Point)) (None)))
+(defn base [] (-> (ptr Point)) (primitive/cast (ptr Point) (.cell arr)))
+(defn link [] (-> i64)
+  (set! (.x (primitive/index (base) 0)) 1) (set! (.y (primitive/index (base) 0)) 10)
+  (set! (.x (primitive/index (base) 1)) 2) (set! (.y (primitive/index (base) 1)) 20)
+  (primitive/store! (.cell ends) (Some (primitive/index (base) 2)))
+  0)
+(defn last-x [] (-> i64)
+  (match (primitive/load (.cell ends)) (Some [e] (.x (primitive/index e -1))) (None [] -1)))
+;;@ expect (link) = 0
+;;@ expect (last-x) = 2
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 0)
+(def arr (var-static (array Point 2) (primitive/zeroed (array Point 2))))
+;;@ expect (last-x) = 2
+
+;;@ scenario research.fixedlist-over-global: a library FixedList whose storage is a slice of a global array (FixedList does not own it); the element struct grows; writing through the list must be seen in the array
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.fixedlist" :use *)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def arr (var-static (array Point 4) (primitive/zeroed (array Point 4))))
+(def fl (var-static (Option (FixedList Point)) (None)))
+(defn link [] (-> i64)
+  (primitive/store! (.cell fl) (Some (FixedList::new (slice::new (primitive/cast (ptr Point) (.cell arr)) 4))))
+  0)
+(defn fl-push [(v i64)] (-> i64)
+  (match (primitive/load (.cell fl))
+    (Some [l] (let [(mut m) l] (push! (mut m) (Point :x v :y 0)) (primitive/store! (.cell fl) (Some m)) v))
+    (None [] -1)))
+(defn arr-x [(i i64)] (-> i64) (.x (primitive/index (primitive/cast (ptr Point) (.cell arr)) i)))
+;;@ expect (link) = 0
+;;@ expect (fl-push 5) = 5
+;;@ expect (arr-x 0) = 5
+;;@ edit
+(module app)
+(defstruct Point [(x i64) (y i64) (z i64)])
+(live/init Point z 0)
+(def arr (var-static (array Point 4) (primitive/zeroed (array Point 4))))
+(defn fl-push [(v i64)] (-> i64)
+  (match (primitive/load (.cell fl))
+    (Some [l] (let [(mut m) l] (push! (mut m) (Point :x v :y 0 :z 0)) (primitive/store! (.cell fl) (Some m)) v))
+    (None [] -1)))
+;;@ expect (fl-push 9) = 9
+;;@ expect (arr-x 1) = 9
+
+;;@ scenario research.end-sentinel-nocast: one past the end of a single global struct (no cast anywhere), kept in a global; the struct grows; end - 1 must be the global
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(def ends (var-static (Option (ptr Point)) (None)))
+(defn link [] (-> i64) (primitive/store! (.cell ends) (Some (primitive/index (.cell kept) 1))) 0)
+(defn last-x [] (-> i64)
+  (match (primitive/load (.cell ends)) (Some [e] (.x (primitive/index e -1))) (None [] -1)))
+(defn set-last [(v i64)] (-> i64)
+  (match (primitive/load (.cell ends)) (Some [e] (do (set! (.x (primitive/index e -1)) v) v)) (None [] -1)))
+(defn kept-x [] (-> i64) (.x (.cell kept)))
+;;@ expect (link) = 0
+;;@ expect (last-x) = 3
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 0)
+(def kept (var-static Point (Point :w 0 :x 0 :y 0)))
+;;@ expect (last-x) = 3
+;;@ expect (set-last 9) = 9
+;;@ expect (kept-x) = 9
+
+;;@ scenario research.end-sentinel-array-nocast: as r2.end-sentinel, indexing the array without a cast
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def arr (var-static (array Point 2) (primitive/zeroed (array Point 2))))
+(def ends (var-static (Option (ptr Point)) (None)))
+(defn link [] (-> i64)
+  (set! (.x (primitive/index (.cell arr) 1)) 2)
+  (primitive/store! (.cell ends) (Some (primitive/index (.cell arr) 2)))
+  0)
+(defn last-x [] (-> i64)
+  (match (primitive/load (.cell ends)) (Some [e] (.x (primitive/index e -1))) (None [] -1)))
+;;@ expect (link) = 0
+;;@ expect (last-x) = 2
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 0)
+(def arr (var-static (array Point 2) (primitive/zeroed (array Point 2))))
+;;@ expect (last-x) = 2

@@ -1,4 +1,4 @@
-;;@ scenario type.later: an edit that changes a type compiles as many of the functions that use it as it says and leaves the rest; one left is compiled when it is first called, the others when the program's compiler gets to them, and one that no longer typechecks is paused then
+;;@ scenario type.later: an edit that changes a type compiles as many of the functions that use it as it says and leaves the rest; one left is compiled when it is first called, the others when the program's compiler gets to them, and one that no longer typechecks is paused by the edit, which says so (Jimmy, 2026-11-28: every dependent is checked as the edit lands)
 ;;@ edit
 (module app) (import "live")
 (import "coil.primitive" :as primitive)
@@ -31,7 +31,7 @@
 (live/eager 0)
 (defstruct Point [(x i64) (z i64)])
 (def kept (var-static Point (Point :x 0 :z 0)))
-;;@ reports (deferred ys)
+;;@ reports (paused ys
 ;;@ wait
 ;;@ expect (xs) = 3
 ;;@ edit

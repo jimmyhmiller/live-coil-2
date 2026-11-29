@@ -19,6 +19,10 @@
 ;;;     ;;@ fails EXPR ~ TEXT        EXPR does not compile; the diagnostic contains TEXT
 ;;;     ;;@ wait                     let the program's threads run for a moment
 ;;;
+;;; A step that does not finish within LIVE_STEP_TIMEOUT seconds (300 when it is
+;;; not set) fails, and the run ends: an expression that calls a paused function
+;;; waits for its redefinition, as A1 says, and would wait for ever here.
+;;;
 ;;; Exit 0 when every step of every scenario held.
 (module live.tests.scenarios)
 (import "coil.alloc" :use *)
@@ -30,6 +34,48 @@
 (import "coil.time" :as time)
 (import "coil.jit" :as jit)
 (import "live.edit" :as edit)
+(import "coil.thread" :as thread)
+(import "coil.os" :as os)
+(import "coil.cc" :as cc)
+
+;;; The step under way, for the watchdog: where it is and when it began.
+(defstruct Watch
+  [(busy bool) (started i64) (line i64) (limit i64) (file (slice u8)) (scenario (slice u8))])
+
+(defn watch [] (-> (ptr Watch))
+  (primitive/alloc-static Watch))
+
+(defn now-ms [] (-> i64)
+  (match (time/monotonic-now-ms) (Ok [ms] ms) (Err [_] 0)))
+
+;;; Once a second, end the run when a step has gone on longer than its limit.
+(defn* watchdog :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (loop
+    (match (time/Duration::millis 1000)
+      (Ok [d] (match (time/sleep d) (Ok [_] 0) (Err [_] 0)))
+      (Err [_] 0))
+    (let [w (watch)]
+      (when (and (.busy w) (> (- (now-ms) (.started w)) (.limit w)))
+        (println "FAIL {} [{}] line {}: the step did not finish in {} s"
+                 (.file w)
+                 (.scenario w)
+                 (.line w)
+                 (/ (.limit w) 1000))
+        (os/exit (: 1 i32))
+        0)))
+  argument)
+
+;;; The limit a step has, in ms: LIVE_STEP_TIMEOUT seconds, or 300.
+(defn step-limit [] (-> i64)
+  (let [v (os/getenv (primitive/cast (ptr i8) (data "LIVE_STEP_TIMEOUT\0")))]
+    (if (= (primitive/cast i64 v) 0)
+        300000
+        (let [text (from-cstr v)
+              (mut n) 0]
+          (for [i 0 (len text)]
+            (let [c (primitive/cast i64 (get text i))]
+              (when (and (>= c 48) (<= c 57)) (set! n (+ (* (load n) 10) (- c 48))) 0)))
+          (if (> (load n) 0) (* (load n) 1000) 300000)))))
 
 (defstruct Run
   [(a (dyn Allocator))
@@ -96,17 +142,17 @@
                   (fail! r
                          line
                          "the edit was rejected"
-                         (jit/jit-diagnostic (field r session)))))
+                         (edit/why (field r session)))))
           (starts-with directive "reject ")
             (let [want (trim (subslice directive 7 (len directive)))
                   rc
                     (edit/submit! (field r session) a source)]
               (cond (= rc 0) (fail! r line "the edit was accepted" "")
-                    (not (has? (jit/jit-diagnostic (field r session)) want))
+                    (not (has? (edit/why (field r session)) want))
                       (fail! r
                              line
                              "the rejection does not say what was expected"
-                             (jit/jit-diagnostic (field r session)))
+                             (edit/why (field r session)))
                     :else 0))
           (starts-with directive "unsupported ")
             (let [want (trim (subslice directive 12 (len directive)))
@@ -181,6 +227,20 @@
       (when (= (subslice text i (+ i n)) part) (set! found (Some i)) 0))
     (load found)))
 
+;;; `step!`, with the watchdog told where it is.
+(defn watched-step! [(r (ptr Run)) (line i64) (directive (slice u8)) (source (slice u8))]
+  (-> i64)
+  (let [w (watch)]
+    (set! (.file w) (.file r))
+    (set! (.line w) line)
+    (set! (.started w) (now-ms))
+    (set! (.busy w) true)
+    (step! r line directive source)
+    ; a step that begins a scenario names it
+    (set! (.scenario w) (.scenario r))
+    (set! (.busy w) false)
+    0))
+
 (defn run-file! [(r (ptr Run)) (path (slice u8))] (-> i64)
   (let [a (.a r)]
     (set! (.file r) path)
@@ -196,7 +256,7 @@
                 (if (starts-with line ";;@ ")
                     (do
                       (when (> (len (load directive)) 0)
-                        (step! r (load at) (load directive) (str (load source)))
+                        (watched-step! r (load at) (load directive) (str (load source)))
                         0)
                       (set! directive (trim (subslice line 4 (len line))))
                       (set! at (+ i 1))
@@ -207,7 +267,7 @@
                       (push-str! (mut source) "\n")
                       0))))
             (when (> (len (load directive)) 0)
-              (step! r (load at) (load directive) (str (load source)))
+              (watched-step! r (load at) (load directive) (str (load source)))
               0)
             (close! r)
             0)))))
@@ -223,6 +283,10 @@
             :scenario ""
             :failed 0
             :scenarios 0)]
+    (set! (.limit (watch)) (step-limit))
+    (let [(mut t) (primitive/zeroed thread/Thread)]
+      (thread/Thread::spawn (mut t) (primitive/fnptr-of watchdog) (primitive/cast (ptr i8) 0))
+      0)
     (for [i 1 (primitive/cast i64 argc)]
       (run-file! (mut r) (from-cstr (primitive/load (primitive/index argv i)))))
     (println "{} scenarios, {} failed steps" (.scenarios r) (.failed r))

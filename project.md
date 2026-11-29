@@ -77,7 +77,9 @@ the server):
 - A refused edit replies `eval-error` with `ex` its category: `does-not-compile`
   with Coil's diagnostic, or `not-implemented` for a change to an alias the
   program already defines (a constant is defined again, and what reads it is
-  compiled again). When the
+  compiled again). `needs-migration` is an edit a pointer the program holds
+  refuses (see "Pointers" below), and `old-code-in-use` one a thread parked on
+  a paused function refuses (see "Threads"). When the
   program's state file is missing or is another build's, every `eval` replies
   `state-unavailable` and says where it looked.
 
@@ -275,7 +277,8 @@ other generic. Every type of the program that names the
 changed one is laid out again with it, in whatever module it is. A generic struct or sum is edited the same way,
 and each of its instances is built again.
 
-- A field the struct keeps (same name, same type) keeps its value.
+- A field the struct keeps (same name, same type) keeps its value. A global
+  whose type is a fixed array of the struct is built again element by element.
 - A field the edit adds, or gives another type, takes what the edit says:
 
       (defstruct Particle [(x i64) (y i64) (hue i64) (visible Visibility)])
@@ -309,16 +312,73 @@ and each of its instances is built again.
   it points at built again as its type is now: where the edit has put it,
   when it is a global's cell, and otherwise in memory of its own from
   `malloc`. Two trait objects of one object are of one object still. The
-  memory the object had is left as it is: nothing says who owns it.
+  memory the object had is left as it is: nothing says who owns it (Jimmy,
+  2026-11-28: it stays so, and what points at the object is made to point
+  where it is now).
+
+#### Pointers
+
+An edit that builds values again moves them: a global's new cell, a list's
+new storage, a trait object's object. Every pointer the program holds where
+live can see it by its type, in any global and in whatever a global holds by
+value (fields, fixed arrays, lists, maps' values, options, `coil.var`'s
+`Var`, `coil.fixedlist`'s `FixedList`, the program's own generics and sums, a
+trait object's object), points afterwards at the same part of the value where
+it is now: a pointer to a whole struct at the struct, one to a field (`(ptr
+i64)` to `.y`, `(ptr Inner)` to a struct inside it) at that field, a slice at
+the same elements, and one past the end of a value (the end of an array, as C
+writes it) past its end (Jimmy, 2026-11-28, rulings 1 and 8). Where a pointer
+points is told by its type as well as its address: one past the end of a
+value is where the next begins, and is placed as the value of its type that
+is there.
+Each struct and sum of the program has an impl of `live.rt/Repoint` that
+visits its pointers, and each module that has globals a function that visits
+theirs (`live--walk`); an edit that moves values walks them twice: before
+anything is built again, a survey that reads every value as it was, then,
+once all is built, the walk that rewrites. The edit's reply says
+`(repointed app.alias)` for each global a pointer of which it made point
+elsewhere. The storage values had is given back once the rewrite is done.
+
+The survey refuses the edit, with nothing written, as `needs-migration`, when
+a pointer it finds cannot be placed (ruling 2):
+
+- one to a value of a type the edit lays out anew, in memory live does not
+  build again: the program's own, from `malloc`, an arena or `alloc/create`.
+  Read afterwards it would be read with the layout it no longer has. The edit
+  says how with a `(live/migrate BODY…)`, code of the edit that runs once as
+  it lands and builds such values again, or says no such value is read again,
+  `(live/unreached TYPE)`, and lands;
+- one to a part of a value the edit takes away or gives another type;
+- one into a trait object's object other than to the whole of it: the object
+  is built again by its trait's method, after the survey;
+- a map's key that points into what the edit moves: a map finds a key by its
+  hash;
+- a library's generic that keeps values of a type the edit lays out anew
+  behind a pointer of its own (`Rc`, `Arc`, `PVec`, `PMap` …), when the
+  program holds one that keeps any: live does not build that memory again.
+  A pointer into a map's values is placed, as each entry is built again where
+  it was.
+
+A `live/migrate` answers only for the first; for the others the pointer is
+pointed elsewhere first (an expression can), or the map's entry taken out.
+
+What live cannot see by type it does not find, and the edit lands (Jimmy,
+2026-11-28): a pointer in bytes (a `(ptr u8)` buffer, an integer, a cast), of
+which an edit that lays out anew a struct some pointer cast of the program
+converts to or from says `(cast-reaches app.Inner)` (`coil.meta/cast-structs`)
+and lands; a pointer of a type the edit does not change kept in the program's
+own memory behind another pointer (live does not follow a pointer into memory
+it did not build: one the program still holds to freed memory would fault the
+walk); the pointers inside a library's types other than those above (a
+library generic whose fields name the library's own types is not walked into
+by live, and a pointer into one of its values is refused); what a
+generic of the program's own that says how its values are built (below)
+keeps behind its pointer.
 
 What an edit cannot reach, it does not build again:
 
-- a value the program reaches only through a raw pointer (`(ptr T)` fields are
-  copied as pointers). `(live/migrate BODY…)`, code of the edit that runs once
-  as the edit lands, is for those. An edit that lays out anew a struct some
-  pointer cast of the program converts to or from says so in its reply,
-  `(cast-reaches app.Inner)` (`coil.meta/cast-structs`): such a struct may be
-  held where only the cast reaches it;
+- a value the program reaches only through a raw pointer, which the survey
+  above refuses the edit for, unless the edit says how;
 - what a generic keeps behind a pointer of its own. An instance that holds
   the changed type in its fields is built again field by field, or variant by
   variant; a list and a map build their storage again. A generic of the
@@ -337,15 +397,21 @@ type (`shapes/Point`, a `:use`d `Point`, `shapes.Point`). One that reaches the
 type through a name live does not follow, as an alias, is refused as
 `not-implemented`.
 
-A migration that calls a paused function waits there, as any thread does; the
-edit that redefines the function has to come over another connection.
+An edit whose code that runs as it lands calls a paused function, directly or
+through what it calls, is refused, naming the way to it (Jimmy, 2026-11-28):
+the call would wait for the function's redefinition with the program held. A
+migration (`live/migrate`) runs once the edit's functions are in their cells,
+so redefining the function in the same edit is enough; a `live/init` or
+`live/becomes` builds values before they are, so the function is redefined
+first, in an edit of its own.
 
-An edit to a type compiles at most sixteen of the functions that use it
-itself (`(live/eager N)` in the edit says another number) and reports the rest
-as `(deferred f)`. Each of those is compiled when it is first called, or when
-the nREPL server's own thread gets to it, a module's together; one that no
-longer typechecks is paused then, which the program says on standard error. A
-program that does not serve edits compiles everything in the edit.
+An edit to a type checks every function that uses it, and compiles at most
+sixteen of them itself (`(live/eager N)` in the edit says another number); it
+reports the rest as `(deferred f)`, and each of those is compiled when it is
+first called, or when the nREPL server's own thread gets to it, a module's
+together. One that no longer typechecks is paused by the edit, and the edit's
+reply says so, as for any other (A1; Jimmy, 2026-11-28). A program that does
+not serve edits compiles everything in the edit.
 
 ### Changing a trait
 
@@ -394,7 +460,10 @@ What the program has to do for that to be sound:
   `defn*` too (`game/src/game/canvas.coil`, `rest`).
 - Nothing an edit can change is carried from one region to the next. What the
   program holds is in its globals, which an edit builds again; a local of the
-  loop's function is not.
+  loop's function is not. A `defn*` of the program that binds a local of a live
+  type (one that names a struct or sum of the program, by value or behind a
+  pointer) outside a region and reads it inside one is warned of as it is
+  built: `live: `p` holds a app.Point from outside this region (live/steady)…`.
 - A callback is a region. `(live/around-callbacks SETTER)` makes every
   callback of a framework that brackets its callbacks one: Veneer's
   `around-callbacks!` takes what to run as a callback begins and ends, and the
@@ -425,20 +494,41 @@ So when a type changes, each live function that reaches the type only through
 `defn*`s is compiled again too (`recheck-through-fixed!`).
 
 A module that imports `live` has each of its functions said, once, on standard
-error, when it runs with no thread inside a region: `live: NAME ran outside a
-region`. The check is one load in the function's stub (a billion calls measured
-the same with and without it) and sees a stray call only when no other thread
-is inside a region at that moment, which a program whose threads rest between
-frames reaches within a few frames. A library the program uses, which does not
-import `live`, is live and edited like any other module, and is not checked.
+error, when it runs on a thread that is outside every region and does not
+have the program to itself (an edit, an expression): `live: NAME ran outside
+a region`. The check is the calling thread's own, whatever other threads do:
+a load of the gate and of the thread's place at it (`pthread_getspecific`),
+in the function's stub, about a nanosecond a call in a release build. A
+library the program uses, which does not import `live`, is live and edited
+like any other module, and is not checked.
 
 An expression sent over nREPL runs with the program to itself, as an edit
 lands: it and a thread's region never run at once, so it may change what a
 frame reads. One that blocks wraps the wait in `live/blocking`.
 
-Not done: a thread parked on a paused function is not waited for, as before.
-A library's functions that run outside its callbacks (Veneer's event loop
-itself) run outside every region.
+A thread parked on a paused function has left its region, inside the
+functions that called it, as a thread in a blocking call is, and records
+where it is the same way (Jimmy, 2026-11-28, rulings 3, 5 and 6). An edit
+that lays out anew what those functions hold:
+
+- when it defines the paused function again itself, lands that definition
+  first, alone, against the program as it is; the thread goes on, runs out of
+  its region with the values as it had them, and then the rest of the edit
+  lands. When that definition does not compile alone (it needs the change),
+  the edit is refused as `old-code-in-use`, naming the thread's function, with
+  Coil's diagnostic: the function is sent on its own first;
+- otherwise waits for the thread, as for one in a blocking call, and says it
+  waits on the paused function. Meanwhile an edit another client sends that
+  only defines paused functions again lands ahead of it, though the waiting
+  edit holds the edits' turn (the server tries it with the entry
+  `(live/commit-fix)`, which refuses anything else; that edit then waits for
+  its turn).
+
+A woken thread goes back into its region ahead of an edit that waits, as one
+back from a blocking call does.
+
+Not done: a library's functions that run outside its callbacks (Veneer's
+event loop itself) run outside every region.
 
 An edit may write several modules. One entry, `(live/commit)`, lands all of it.
 
@@ -473,6 +563,14 @@ are Coil on Veneer (`../veneer`).
 - the same scenario files against built programs over nREPL
   (`tests/running/run.py`: a scenario's first edit is the program), and the
   ones that need a built program (`tests/running/scenarios/*.scn`);
+- memory across many edits (`tests/running/soak.py`): a function defined again
+  costs a few KB an edit, the compiler state each submission keeps. A type laid
+  out anew costs about 120 KB an edit, the generic instances Coil keeps of each
+  retired version of the type (`live-coil-factory-bugs`; reproduction
+  `bugs/retired_type_instances.coil`), and is held to a budget until Coil gives
+  them back. What live defines for an edit only to land it (the types' values
+  as they were, a global's old cell accessor, a module's part of the edit, a
+  migration) is retired by the next submission;
 - Coil's example programs built as live programs, which must behave as their
   plain builds do (`tests/running/examples.py`, when `../coil` is there).
 

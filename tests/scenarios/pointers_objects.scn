@@ -1,0 +1,83 @@
+;;@ scenario pointers.to-an-object: a trait object's object in the program's own memory is built again in memory of its own (ruling 7, 2026-11-28), and a pointer to the whole of it, held in a global, points at it where it is now
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.var" :use [Var var-static])
+(deftrait Speak [Self] (speak [(self (ptr Self))] (-> i64)))
+(defstruct Dog [(age i64)])
+(impl Speak Dog (speak [(self (ptr Dog))] (-> i64) (.age self)))
+(def pet (Var :cell (primitive/alloc-static (dyn Speak))))
+(def same-dog (var-static (ptr Dog) (primitive/cast (ptr Dog) 0)))
+(defn fill [] (-> i64)
+  (let [dog (alloc/box! (malloc-allocator) Dog (Dog :age 3))]
+    (primitive/store! (.cell pet) (primitive/make-dyn Speak dog))
+    (primitive/store! (.cell same-dog) dog)
+    0))
+(defn heard [] (-> i64) (speak (primitive/load (.cell pet))))
+(defn age-through [] (-> i64) (.age (primitive/load (.cell same-dog))))
+(defn grow-through [] (-> i64) (set! (.age (primitive/load (.cell same-dog))) 30) 0)
+;;@ expect (fill) = 0
+;;@ expect (heard) = 3
+;;@ edit
+(module app)
+(defstruct Dog [(name i64 :default 7) (age i64)])
+(impl Speak Dog (speak [(self (ptr Dog))] (-> i64) (+ (.age self) (.name self))))
+;;@ reports (changed Dog)
+;;@ expect (heard) = 10
+;;@ expect (age-through) = 3
+;;@ expect (grow-through) = 0
+;;@ expect (heard) = 37
+
+;;@ scenario pointers.into-an-object: a pointer to a field of a trait object's object cannot be placed before the object is built again by its trait's method: the edit is refused, and nothing changes
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.var" :use [Var var-static])
+(deftrait Speak [Self] (speak [(self (ptr Self))] (-> i64)))
+(defstruct Dog [(age i64) (legs i64)])
+(impl Speak Dog (speak [(self (ptr Dog))] (-> i64) (.age self)))
+(def pet (Var :cell (primitive/alloc-static (dyn Speak))))
+(def legs (var-static (ptr i64) (primitive/cast (ptr i64) 0)))
+(defn fill [] (-> i64)
+  (let [dog (alloc/box! (malloc-allocator) Dog (Dog :age 3 :legs 4))]
+    (primitive/store! (.cell pet) (primitive/make-dyn Speak dog))
+    (primitive/store! (.cell legs) (primitive/field dog legs))
+    0))
+(defn heard [] (-> i64) (speak (primitive/load (.cell pet))))
+;;@ expect (fill) = 0
+;;@ reject `app.legs` holds a pointer to
+(module app)
+(defstruct Dog [(name i64 :default 7) (age i64) (legs i64)])
+(impl Speak Dog (speak [(self (ptr Dog))] (-> i64) (+ (.age self) (.name self))))
+;;@ expect (heard) = 3
+
+;;@ scenario pointers.in-a-map: a pointer to a global, held as a map's value, points at the global where it is now
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.hashmap" :use *)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(def named (Var :cell (primitive/alloc-static (HashMap i64 (ptr Point)))))
+(defn fill [] (-> i64)
+  (primitive/store! (.cell named) (HashMap::new-scalar [i64 (ptr Point)] (malloc-allocator)))
+  (set! (.cell named) 1 (.cell kept))
+  0)
+(defn via-set [(v i64)] (-> i64)
+  (match (get (primitive/load (.cell named)) 1) (Some [p] (do (set! (.x p) v) v)) (None [] -1)))
+(defn kept-x [] (-> i64) (.x (.cell kept)))
+;;@ expect (fill) = 0
+;;@ expect (via-set 5) = 5
+;;@ edit
+(module app)
+(defstruct Point [(w i64 :default 1) (x i64) (y i64)])
+(def kept (var-static Point (Point :w 0 :x 0 :y 0)))
+;;@ expect (kept-x) = 5
+;;@ expect (via-set 9) = 9
+;;@ expect (kept-x) = 9

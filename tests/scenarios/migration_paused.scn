@@ -1,0 +1,93 @@
+;;@ scenario migrate.calls-paused: a migration that calls a paused function is refused and names it, and the edit lands once the function is redefined with it (ruling 4, 2026-11-28)
+;;@ edit
+(module app) (import "live")
+(import "coil.var" :use [Var var-static])
+(defn damage [(hp i64)] (-> i64) (- hp 10))
+(defn hit [] (-> i64) (damage 100))
+(def total (var-static i64 0))
+(defn total-now [] (-> i64) (get total))
+;;@ expect (hit) = 90
+;;@ edit
+(module app)
+(defn damage [(hp i64) (armor i64)] (-> i64) (- hp (- 10 armor)))
+;;@ reports (paused hit
+;;@ reject calls `app.hit`, which is paused
+(module app)
+(live/migrate (set total (hit)))
+;;@ expect (total-now) = 0
+;;@ edit
+(module app)
+(defn hit [] (-> i64) (damage 100 3))
+(live/migrate (set total (hit)))
+;;@ expect (total-now) = 93
+
+;;@ scenario migrate.reaches-paused: a migration that reaches a paused function through a function it calls is refused, and says the way
+;;@ edit
+(module app) (import "live")
+(import "coil.var" :use [Var var-static])
+(defn damage [(hp i64)] (-> i64) (- hp 10))
+(defn hit [] (-> i64) (damage 100))
+(defn round [] (-> i64) (+ (hit) 1))
+(def total (var-static i64 0))
+(defn total-now [] (-> i64) (get total))
+;;@ edit
+(module app)
+(defn damage [(hp i64) (armor i64)] (-> i64) (- hp (- 10 armor)))
+;;@ reports (paused hit
+;;@ reject calls `app.round`, which calls `app.hit`, which is paused
+(module app)
+(live/migrate (set total (round)))
+;;@ expect (total-now) = 0
+
+;;@ scenario migrate.paused-by-its-edit: a migration that calls a function its own edit pauses is refused
+;;@ edit
+(module app) (import "live")
+(import "coil.var" :use [Var var-static])
+(defn damage [(hp i64)] (-> i64) (- hp 10))
+(defn hit [] (-> i64) (damage 100))
+(def total (var-static i64 0))
+(defn total-now [] (-> i64) (get total))
+;;@ reject calls `app.hit`, which is paused
+(module app)
+(defn damage [(hp i64) (armor i64)] (-> i64) (- hp (- 10 armor)))
+(live/migrate (set total (hit)))
+;;@ expect (hit) = 90
+;;@ expect (total-now) = 0
+
+;;@ scenario migrate.init-calls-paused: a live/init whose value calls a paused function is refused: the values are built again before the edit's functions are in their cells, so the function is redefined before the edit, not with it
+;;@ edit
+(module app) (import "live")
+(import "coil.var" :use [Var var-static])
+(defstruct Player [(hp i64)])
+(def p1 (var-static Player (Player :hp 7)))
+(defn hp [] (-> i64) (.hp (get p1)))
+(defn armor-of [(hp i64)] (-> i64) (* hp 2))
+(defn starting-armor [] (-> i64) (armor-of 3))
+;;@ edit
+(module app)
+(defn armor-of [(hp i64) (bonus i64)] (-> i64) (+ (* hp 2) bonus))
+;;@ reports (paused starting-armor
+;;@ reject builds the program's values again as the edit lands, and calls `app.starting-armor`, which is paused
+(module app)
+(defstruct Player [(hp i64) (armor i64)])
+(def p1 (var-static Player (Player :hp 0 :armor 0)))
+(live/init Player armor (starting-armor))
+;;@ expect (hp) = 7
+;;@ reject Redefine `starting-armor` before this edit
+(module app)
+(defn starting-armor [] (-> i64) (armor-of 3 1))
+(defstruct Player [(hp i64) (armor i64)])
+(def p1 (var-static Player (Player :hp 0 :armor 0)))
+(live/init Player armor (starting-armor))
+;;@ expect (hp) = 7
+;;@ edit
+(module app)
+(defn starting-armor [] (-> i64) (armor-of 3 1))
+;;@ edit
+(module app)
+(defstruct Player [(hp i64) (armor i64)])
+(def p1 (var-static Player (Player :hp 0 :armor 0)))
+(live/init Player armor (starting-armor))
+(defn armor [] (-> i64) (let [p (get p1)] (.armor p)))
+;;@ expect (hp) = 7
+;;@ expect (armor) = 7
