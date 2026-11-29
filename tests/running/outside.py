@@ -15,7 +15,8 @@ Each program is built with its state, as a live program is, and checked:
 - one that calls it inside `live/blocking`, which leaves the region: warned of;
 - one that calls a live method with no region: warned of, naming the method,
   and one that calls it through a trait object, naming the trait's;
-- one that calls it inside `live/steady`: not warned of.
+- one that calls it inside `live/steady`: not warned of;
+- a closure made outside a region: warned of, as its `NAME-new` is live.
 
 A warning is not an error: each builds. Exit 0 when all hold.
 """
@@ -89,13 +90,15 @@ PROGRAMS = {
   (let [c (stepper-new 1)] (loop (stepper-call c 0) (nap 1)))
   argument)
 """, "live: `app.stepper--live-body` is live"),
+    # a closure is made by a live function, `NAME-new` (Jimmy, 2026-11-29: an edit
+    # that lays its environment out anew while it runs would leave it as it was)
     "a live closure made outside a region and called inside one": ("""
 (import "coil.closure" :use [defclosure])
 (defclosure stepper [(by i64)] [(z i64)] i64 (step))
 (defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
   (let [c (stepper-new 1)] (loop (live/steady (stepper-call c 0)) (nap 1)))
   argument)
-""", False),
+""", "live: `app.stepper-new` is live"),
     "a call inside live/steady": ("""
 (defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
   (loop (live/steady (step)) (nap 1))

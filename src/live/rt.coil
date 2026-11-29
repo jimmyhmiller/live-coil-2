@@ -92,6 +92,10 @@
         walk-end!
         walking-root!
         migration-reaches!
+        env-reshapes?
+        closure-again!
+        closure-survey!
+        closure-walk!
         refusal
         refusal-address-of-program
         refusal-length-of-program
@@ -1773,6 +1777,80 @@
                                    (primitive/cast (ptr u8) fresh))
                         fresh)))))))
 
+; ---- closures -----------------------------------------------------------------------
+; A closure `live` writes (`live-closures`) is an object of two pointers, its
+; code and its environment, which `NAME-new` makes in memory of its own; the
+; environment, an `E`, holds its captures, and only the object points at it.
+; An edit that lays E out anew builds each environment again, once, in memory
+; of the size it takes now, and points the object at it: the object stays where
+; it is, so whatever points at it still does. The impls of `Reshape` and
+; `Repoint` live writes for a pointer to the object call these.
+
+;;; Whether the landing edit lays E, a closure's environment, out anew.
+(defn env-reshapes? [(E Reshape)] [] (-> bool)
+  (reshapes? (primitive/alloc-stack E)))
+
+;;; The closure object at OBJECT, whose environment's address is at ENV-AT, as
+;;; the landing edit leaves it: its environment, an E as it was, built again
+;;; as an E is now, once however many pointers reach the object, and the
+;;; memory it had given back once the edit is done.
+(defn closure-again! [(E Reshape) (E Repoint)] [(object (ptr u8)) (env-at (ptr (ptr E)))] (-> i64)
+  (when (and (!= (primitive/cast i64 object) 0) (env-reshapes? [E]))
+    (match (get (.to (moves)) (primitive/cast i64 object))
+      (Some [_] 0)
+      (None []
+            (let [at (primitive/cast (ptr (ptr u8)) env-at)
+                  old (primitive/load at)]
+              (forward! object object)
+              (when (!= (primitive/cast i64 old) 0)
+                (match (alloc/alloc [E] (alloc/malloc-allocator) 1)
+                  (None [] (panic "live: no memory to build a closure's environment again"))
+                  (Some [memory]
+                        (let [fresh (data memory)
+                              size (was-size fresh)
+                              align (was-align fresh)]
+                          (reshape! fresh old)
+                          (forward! old (primitive/cast (ptr u8) fresh))
+                          (built-at! old (primitive/cast (ptr u8) fresh))
+                          (primitive/store! at (primitive/cast (ptr u8) fresh))
+                          (give-back! (alloc/malloc-allocator) (slice::new old size) align)
+                          0)))
+                0)
+              0))))
+  0)
+
+;;; The survey reaches a closure whose environment's address is at ENV-AT:
+;;; what the environment, an E as it was, holds is surveyed, as live builds the
+;;; environment; and when the edit lays E out anew, what points into it is
+;;; placed where it is built again. Each environment once.
+(defn closure-survey! [(E Reshape) (E Repoint)] [(env-at (ptr (ptr E)))] (-> i64)
+  (let [w (walk)
+        env (primitive/load (primitive/cast (ptr (ptr u8)) env-at))]
+    (when (and (= (.mode w) 1)
+               (!= (primitive/cast i64 env) 0)
+               (match (get (.envs w) (primitive/cast i64 env)) (Some [_] false) (None [] true)))
+      (set! (field w envs) (primitive/cast i64 env) 1)
+      (when (env-reshapes? [E])
+        (spans-whole! env (was-size (primitive/alloc-stack E)))
+        0)
+      (repoint-was! (Of [E]) env)
+      0)
+    0))
+
+;;; The rewrite reaches a closure whose environment's address is at ENV-AT:
+;;; what the environment holds, as it is now, is made to point where what it
+;;; pointed at is. Each environment once.
+(defn closure-walk! [(E Repoint)] [(env-at (ptr (ptr E)))] (-> i64)
+  (let [w (walk)
+        env (primitive/load (primitive/cast (ptr (ptr u8)) env-at))]
+    (when (and (= (.mode w) 2)
+               (!= (primitive/cast i64 env) 0)
+               (match (get (.envs w) (primitive/cast i64 env)) (Some [_] false) (None [] true)))
+      (set! (field w envs) (primitive/cast i64 env) 1)
+      (repoint! (Of [E]) env)
+      0)
+    0))
+
 ;;; HELD, a value as the program held it before the edit, as a T is now. T is
 ;;; whatever the place the answer goes to takes: a variant of a generic sum
 ;;; built from the fields it had.
@@ -1947,6 +2025,9 @@
    (refused bool)
    (answered bool)
    (reached (ArrayList (slice u8)))
+   ; the closures' environments the survey, or the rewrite, has been into,
+   ; each once
+   (envs (HashMap i64 i64))
    (unreached (ArrayList i64))
    (refusal (slice u8))
    ; the globals the rewrite made a pointer of point elsewhere, each once
@@ -1966,6 +2047,7 @@
       (set! (.stale w) (StrBuf::new (alloc/malloc-allocator)))
       (set! (.unreached w) (ArrayList::new [i64] (alloc/malloc-allocator)))
       (set! (.reached w) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
+      (set! (.envs w) (HashMap::new-scalar [i64 i64] (alloc/malloc-allocator)))
       (set! (.repointed w) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
       (set! (.later w) (ArrayList::new [Later-free] (alloc/malloc-allocator)))
       (set! (.told w) "")
@@ -1981,6 +2063,7 @@
     (clear! (field w found))
     (clear! (field w unreached))
     (clear! (field w reached))
+    (clear! (field w envs))
     (clear! (field w repointed))
     (free! (field w stale))
     (set! (.stale w) (StrBuf::new (alloc/malloc-allocator)))
@@ -2051,6 +2134,7 @@
 ;;; Every value is built again: rewrite what points into one.
 (defn walk-rewrite! [] (-> i64)
   (set! (.mode (walk)) 2)
+  (clear! (field (walk) envs))
   0)
 
 (defn walk-end! [] (-> i64)

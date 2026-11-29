@@ -723,9 +723,13 @@
 ;;; A new name for an implementation of the live function NAME. It is spelled as
 ;;; NAME is and is a different identifier, so Coil's diagnostics for the body the
 ;;; user submitted name the function the user wrote, and nothing the user writes
-;;; can name it.
+;;; can name it. A method `call` (`coil.core.Callable`'s) is the one name an
+;;; impl may give that Coil keeps for a form of its own, which no function may
+;;; be named: its implementation is `call--method`.
 (defn implementation-name [(name Code)] (-> Code)
-  (primitive/fresh-identifier (primitive/code-source name)))
+  (primitive/fresh-identifier (if (= (primitive/code-source name) "call")
+                                  "call--method"
+                                  (primitive/code-source name))))
 
 ;;; The names F's type parameters bind: `T` of `T` and of `(T Bound)`, and `N`
 ;;; of `(const N T)`.
@@ -1894,7 +1898,10 @@
 ;;; NAME of L's module, which this submission changes: the accepted ones went
 ;;; with the struct they were declared for. One this submission writes itself
 ;;; is declared by that.
-(defn declare-again! [(l (ptr Lowering)) (entries (ptr Table)) (name Code)]
+(defn declare-again! [(l (ptr Lowering))
+                      (entries (ptr Table))
+                      (name Code)
+                      (names (ptr (ArrayList (slice u8))))]
   (-> i64)
   (let [wanted (primitive/code-source (qualified (.module l) name))
         kept (records-list (.kept l))]
@@ -1918,7 +1925,55 @@
                                                     1
                                                     (primitive/code-count header)))
                                 wanted))
-          (cond (and home (impl-form? form))
+          (cond ; a closure's record: its impls for the walk, of its types now
+                (closure-record? form)
+                  (let [object (written-at (primitive/code-nth form 1) name)
+                        key (primitive/code-str "closure " (form-key module form))
+                        again (match (get (load (.handled l)) key) (Some [_] true) (None [] false))
+                        readers (code-readers module (primitive/code-nth form 1))
+                        setters (code-setters module (primitive/code-nth form 1))
+                        walk (if again
+                                 `()
+                                 `((retire-defn ~(suffixed object "--code"))
+                                   ~(closure-code-form object
+                                                       (written-at (primitive/code-nth form 3) name)
+                                                       (written-at (primitive/code-nth form 4) name))
+                                   (retire-impl rt/Reshape (ptr ~object))
+                                   (retire-impl rt/Repoint (ptr ~object))
+                                   ~@(closure-walk-impls object)))]
+                    (set! (.handled l) key 1)
+                    ; code a function of the program's gave an object is
+                    ; compiled for the types as they were
+                    (when (and (not again) (> (primitive/code-count setters) 0))
+                      (primitive/code-session-condition! (not-implemented))
+                      (primitive/report name
+                                        (primitive/code-str "live: `"
+                                                            (primitive/code-source (primitive/code-nth setters 0))
+                                                            "` gives the closure `"
+                                                            (primitive/code-source (qualified module (primitive/code-nth form 1)))
+                                                            "` code of its own, compiled for the closure's types as they are, and this edit lays one of them out anew: that code would be called with values as they were. Make the change when the program starts again"))
+                      0)
+                    ; its code is compiled once and for all: one that a
+                    ; function of the program's reads may be called with
+                    ; values of types it had (Jimmy, 2026-11-29)
+                    (when (and (not again)
+                               (> (primitive/code-count readers) 0)
+                               (code-holds-changed? module (primitive/code-nth form 1) names))
+                      (primitive/code-session-condition! (not-implemented))
+                      (primitive/report name
+                                        (primitive/code-str "live: `"
+                                                            (primitive/code-source (primitive/code-nth readers 0))
+                                                            "` reads the code of the closure `"
+                                                            (primitive/code-source (qualified module (primitive/code-nth form 1)))
+                                                            "`, which live compiles once and for all for the types its parameters and return have, and this edit lays one of them out anew: what calls that code would pass values as they were. Call the closure with `"
+                                                            (primitive/code-source (primitive/code-nth form 1))
+                                                            "-call`, or make the change when the program starts again"))
+                      0)
+                    (for [k 0 (primitive/code-count walk)]
+                      (if home
+                          (primitive/code-list-push! (.out l) (primitive/code-nth walk k))
+                          (primitive/code-list-push! (.elsewhere l) `(~module ~(primitive/code-nth walk k))))))
+                (and home (impl-form? form))
                   (lower-impl! l entries (with-again l module form) true)
                 home
                   (do
@@ -4600,14 +4655,14 @@
                     (reshape-sum! l this old new names)
                     (reshape-struct! l this old new names))
                 (records-put! (.types l) where `(~module ~this ~new))
-                (declare-again! l entries this))
+                (declare-again! l entries this names))
               :else
               (let [(mut there) (lowering-there l module)]
                 (if (sum-form? old)
                     (reshape-sum! (mut there) this old new names)
                     (reshape-struct! (mut there) this old new names))
                 (records-put! (.types l) where `(~module ~this ~new))
-                (declare-again! (mut there) entries this)
+                (declare-again! (mut there) entries this names)
                 (there-done! l (mut there) this)))
           (unless (trait-form? old) (push! laid q) 0)
           0))))
@@ -5051,12 +5106,13 @@
               (const-form? f) (lower-const! (mut l) entries f)
               (or (member-form? f `live/init) (member-form? f `live/becomes)) 0
               (eager-form? f) 0
-              ; a closure as live has it is kept as written, so that one sent
-              ; again as it is is left out (`live-closures`)
-              (live-closure-form? f)
-                (do
+              ; a closure's record is kept, and compiles to nothing: one sent
+              ; again as it is is written as its body (`live-closures`)
+              (closure-record? f)
+                (let [walk (closure-walk-impls (primitive/code-nth f 1))]
                   (keep-form! (mut l) f)
-                  (primitive/code-list-push! (.out l) f)
+                  (for [k 0 (primitive/code-count walk)]
+                    (primitive/code-list-push! (.out l) (primitive/code-nth walk k)))
                   0)
               ; a defn* or a macro the program has is not given again: live
               ; compiles the one once and for all, and the other's uses are
@@ -5569,9 +5625,9 @@
     (load found)))
 
 ;;; Whether ACCEPTED, the forms the program keeps by `form-key`, has a closure
-;;; NAME of MODULE as live has it.
+;;; NAME of MODULE as live has it: its record, `closure-record`.
 (defn has-closure? [(accepted (ptr (ArrayList (slice u8)))) (module Code) (name Code)] (-> bool)
-  (let [prefix (primitive/code-str (primitive/code-source module) " (defclosure " (primitive/code-source name) " ")
+  (let [prefix (primitive/code-str (primitive/code-source module) " (live/closure " (primitive/code-source name) " ")
         (mut found) false]
     (for [i 0 (len (load accepted))]
       (when (starts-with (get (load accepted) i) prefix) (set! found true) 0))
@@ -5593,43 +5649,292 @@
 (defn closure-body-name [(name Code)] (-> Code)
   (primitive/datum->syntax name (primitive/code-str (primitive/code-source name) "--live-body")))
 
-;;; Whether F is a closure as `live-closures` writes it: its body a call of
-;;; its live function.
-(defn live-closure-form? [(f Code)] (-> bool)
+;;; Whether F is the record `live-closures` keeps of a closure, `(live/closure
+;;; NAME [CAPTURE…] [PARAMETER…] RETURN)`: what it is laid out by.
+(defn closure-record? [(f Code)] (-> bool)
   (and (primitive/code-list? f)
-       (= (primitive/code-count f) 6)
+       (= (primitive/code-count f) 5)
        (primitive/code-sym? (primitive/code-nth f 0))
-       (= (primitive/code-source (primitive/code-nth f 0)) "defclosure")
-       (primitive/code-sym? (primitive/code-nth f 1))
-       (primitive/code-list? (primitive/code-nth f 5))
-       (> (primitive/code-count (primitive/code-nth f 5)) 0)
-       (same-text? (primitive/code-nth (primitive/code-nth f 5) 0) (closure-body-name (primitive/code-nth f 1)))))
+       (= (primitive/code-source (primitive/code-nth f 0)) "live/closure")))
 
-;;; The closure F, a `closure-form?`, as live has it: `(CLOSURE BODY)`. Its
+;;; The record of the closure F, a `closure-form?`.
+(defn closure-record [(f Code)] (-> Code)
+  `(live/closure ~(primitive/code-nth f 1) ~(primitive/code-nth f 2) ~(primitive/code-nth f 3) ~(primitive/code-nth f 4)))
+
+;;; NAME followed by SUFFIX, a name of NAME's module.
+(defn suffixed [(name Code) (suffix (slice u8))] (-> Code)
+  (primitive/datum->syntax name (primitive/code-str (primitive/code-source name) suffix)))
+
+;;; The closure F, a `closure-form?`, as live writes it in place of what
+;;; `coil.closure` would: the same definitions, `NAME-env` its captures,
+;;; `NAME` its object, `NAME-new`, `NAME-call`, `NAME-set-code!`, `NAME-free`
+;;; and `Callable` for `(ptr NAME)`, each live, so that an edit to a type they
+;;; hold lays them out anew and compiles them again (Jimmy, 2026-11-29). Its
 ;;; body is the live function `NAME--live-body` of its captures and its
-;;; parameters, which CLOSURE, F with that body, calls: the closure's code is
-;;; a `defn*` that `coil.closure` writes, compiled once and for all, and what
-;;; it runs can be edited (Jimmy, 2026-11-29; the research's round 17).
-(defn live-closure [(f Code)] (-> Code)
+;;; parameters, which `NAME--live-call` calls with the captures its
+;;; environment holds. Its code, the `defn*` `NAME--code` an object holds, is
+;;; compiled once and for all and calls `NAME--live-call`; `NAME-call` calls
+;;; `NAME--live-call` itself when the object holds that code, so the code is
+;;; what a caller outside the program runs. WITH-RECORD says the forms begin
+;;; with the closure's record, which a session keeps, and which lowering
+;;; writes as the closure's impls for the walk (`closure-walk-impls`); without
+;;; one they are among the forms.
+(defn closure-forms [(f Code) (with-record bool)] (-> Code)
   (let [name (primitive/code-nth f 1)
         caps (primitive/code-nth f 2)
         params (primitive/code-nth f 3)
         ret (primitive/code-nth f 4)
+        env (suffixed name "-env")
         body-name (closure-body-name name)
-        arguments (primitive/code-list-new)
-        parameters (primitive/code-list-new)
-        body (primitive/code-list-new)]
+        live-call (suffixed name "--live-call")
+        code (suffixed name "--code")
+        new (suffixed name "-new")
+        call (suffixed name "-call")
+        set-code (suffixed name "-set-code!")
+        free-name (suffixed name "-free")
+        defn (primitive/datum->syntax name "defn")
+        self (primitive/gensym)
+        object (primitive/gensym)
+        made (primitive/gensym)
+        given (primitive/gensym)
+        was (primitive/gensym)
+        of (primitive/gensym)
+        at (primitive/gensym)
+        offset (primitive/gensym)
+        whole (primitive/gensym)
+        empty (= (primitive/code-count caps) 0)
+        cap-names (primitive/code-list-new)
+        cap-loads (primitive/code-list-new)
+        cap-stores (primitive/code-list-new)
+        param-names (primitive/code-list-new)
+        param-types (primitive/code-list-new)
+        body (primitive/code-list-new)
+        out (primitive/code-list-new)]
     (for [i 0 (primitive/code-count caps)]
-      (primitive/code-list-push! arguments (primitive/code-nth (primitive/code-nth caps i) 0))
-      (primitive/code-list-push! parameters (primitive/code-nth caps i)))
+      (let [c (primitive/code-nth (primitive/code-nth caps i) 0)]
+        (primitive/code-list-push! cap-names c)
+        (primitive/code-list-push! cap-loads `(primitive/load (primitive/field ~self ~c)))
+        (primitive/code-list-push! cap-stores `(primitive/store! (primitive/field ~made ~c) ~c))))
     (for [i 0 (primitive/code-count params)]
-      (primitive/code-list-push! arguments (primitive/code-nth (primitive/code-nth params i) 0))
-      (primitive/code-list-push! parameters (primitive/code-nth params i)))
+      (primitive/code-list-push! param-names (primitive/code-nth (primitive/code-nth params i) 0))
+      (primitive/code-list-push! param-types (primitive/code-nth (primitive/code-nth params i) 1)))
     (for [i 5 (primitive/code-count f)]
       (primitive/code-list-push! body (primitive/code-nth f i)))
-    (let [vector (primitive/code-nth `([~@(primitive/code-list-done parameters)]) 0)]
-      `((~(primitive/code-nth f 0) ~name ~caps ~params ~ret (~body-name ~@(primitive/code-list-done arguments)))
-        (~(primitive/datum->syntax name "defn") ~body-name ~vector (-> ~ret) ~@(primitive/code-list-done body))))))
+    (let [cap-names (primitive/code-list-done cap-names)
+          cap-loads (primitive/code-list-done cap-loads)
+          cap-stores (primitive/code-list-done cap-stores)
+          param-names (primitive/code-list-done param-names)
+          param-types (primitive/code-list-done param-types)
+          ; the convention is named in the closure's module, by the import
+          ; the forms begin with: the struct is written again there when an
+          ; edit lays it out anew
+          code-type `(fnptr (~(primitive/datum->syntax name "live--cc/C")) [(ptr ~env) ~@param-types] ~ret)
+          both (primitive/code-nth `([~@(reload/rr-body caps 0 (primitive/code-count caps))
+                                      ~@(reload/rr-body params 0 (primitive/code-count params))]) 0)
+          self-params (primitive/code-nth `([(~self (ptr ~env))
+                                             ~@(reload/rr-body params 0 (primitive/code-count params))]) 0)
+          object-params (primitive/code-nth `([(~object (ptr ~name))
+                                               ~@(reload/rr-body params 0 (primitive/code-count params))]) 0)]
+      (when with-record (primitive/code-list-push! out (closure-record f)) 0)
+      (primitive/code-list-push! out `(~(primitive/datum->syntax name "import") "coil.cc" :as ~(primitive/datum->syntax name "live--cc")))
+      (primitive/code-list-push! out `(~(primitive/datum->syntax name "defstruct") ~env ~caps))
+      (primitive/code-list-push! out
+                                 `(~(primitive/datum->syntax name "defstruct") ~name
+                                     [(code ~code-type) (env (ptr ~env))]))
+      (primitive/code-list-push! out `(~defn ~body-name ~both (-> ~ret) ~@(primitive/code-list-done body)))
+      (primitive/code-list-push! out
+                                 `(~defn ~live-call ~self-params (-> ~ret)
+                                     (~body-name ~@cap-loads ~@param-names)))
+      (primitive/code-list-push! out (closure-code-form name params ret))
+      (primitive/code-list-push! out
+                                 `(~defn ~new ~caps (-> (ptr ~name))
+                                     (let [~made ~(if empty
+                                                      `(primitive/cast (ptr ~env) 0)
+                                                      `(alloc/box! (alloc/malloc-allocator) ~env (primitive/zeroed ~env)))
+                                           ~object (alloc/box! (alloc/malloc-allocator) ~name (primitive/zeroed ~name))]
+                                       ~@cap-stores
+                                       (primitive/store! (primitive/field ~object code) (primitive/fnptr-of ~code))
+                                       (primitive/store! (primitive/field ~object env) ~made)
+                                       ~object)))
+      (primitive/code-list-push! out
+                                 `(~defn ~call ~object-params (-> ~ret)
+                                     (primitive/call-ptr (primitive/load (primitive/field ~object code))
+                                                         (primitive/load (primitive/field ~object env))
+                                                         ~@param-names)))
+      (primitive/code-list-push! out
+                                 `(impl coil.core.Callable (ptr ~name)
+                                    (call ~object-params (-> ~ret) (~call ~object ~@param-names))))
+      (primitive/code-list-push! out
+                                 `(~defn ~set-code [(~object (ptr ~name)) (~given ~code-type)] (-> i64)
+                                     (do (primitive/store! (primitive/field ~object code) ~given) 0)))
+      (primitive/code-list-push! out
+                                 `(~defn ~free-name [(~object (ptr ~name))] (-> i64)
+                                     (do
+                                       ~(if empty
+                                            `0
+                                            `(alloc/destroy (alloc/malloc-allocator) (primitive/load (primitive/field ~object env))))
+                                       (alloc/destroy (alloc/malloc-allocator) ~object))))
+      (unless with-record
+        (let [walk (closure-walk-impls name)]
+          (for [i 0 (primitive/code-count walk)]
+            (primitive/code-list-push! out (primitive/code-nth walk i))))
+        0)
+      (primitive/code-list-done out))))
+
+;;; The code of the closure NAME whose parameters are PARAMS and whose return
+;;; is RET: `NAME--code`, a `defn*`, which an object holds (in the C
+;;; convention its `code` field has, which Coil gives it as it is stored) and
+;;; `NAME-call` calls through, and which calls `NAME--live-call`. It is
+;;; compiled once for the types it is given, and again, in place of the one
+;;; it was, by an edit that lays one of the closure's types out anew
+;;; (`declare-again!`), which points each object at it as it builds the
+;;; object's environment again.
+(defn closure-code-form [(name Code) (params Code) (ret Code)] (-> Code)
+  (let [env (suffixed name "-env")
+        self (primitive/gensym)
+        names (primitive/code-list-new)]
+    (for [i 0 (primitive/code-count params)]
+      (primitive/code-list-push! names (primitive/code-nth (primitive/code-nth params i) 0)))
+    `(~(primitive/datum->syntax name "defn*") ~(suffixed name "--code")
+        [(~self (ptr ~env)) ~@(reload/rr-body params 0 (primitive/code-count params))]
+        (-> ~ret)
+        (~(suffixed name "--live-call") ~self ~@(primitive/code-list-done names)))))
+
+;;; The impls of `live.rt/Reshape` and `live.rt/Repoint` for `(ptr NAME)`, a
+;;; closure live writes (`closure-forms`): an edit that lays its environment
+;;; out anew builds each again (`live.rt/closure-again!`), and the walk goes
+;;; into what an environment holds. They are written again with the closure's
+;;; types, by live, never lowered as the program's impls are: their methods are
+;;; the walk's, not the program's.
+(defn closure-walk-impls [(name Code)] (-> Code)
+  (let [env (suffixed name "-env")
+        self (primitive/gensym)
+        object (primitive/gensym)
+        was (primitive/gensym)
+        of (primitive/gensym)
+        at (primitive/gensym)
+        offset (primitive/gensym)
+        whole (primitive/gensym)
+        out (primitive/code-list-new)]
+      (primitive/code-list-push! out
+                                 `(impl rt/Reshape (ptr ~name)
+                                    (was-size [(~self (ptr (ptr ~name)))] (-> i64)
+                                      (primitive/cast i64 (primitive/sizeof (ptr ~name))))
+                                    (was-align [(~self (ptr (ptr ~name)))] (-> i64)
+                                      (primitive/cast i64 (primitive/alignof (ptr ~name))))
+                                    (reshape! [(~self (ptr (ptr ~name))) (~was (ptr u8))] (-> i64)
+                                      (let [~object (primitive/load (rt/at-bytes [(ptr ~name)] ~was))]
+                                        (unless (rt/null? ~object)
+                                          (rt/closure-again! (rt/bytes-of ~object)
+                                                             (primitive/cast (ptr (ptr ~env)) (primitive/field ~object env)))
+                                          ; the code as it is compiled now
+                                          (primitive/store! (primitive/field ~object code)
+                                                            (primitive/fnptr-of ~(suffixed name "--code")))
+                                          0)
+                                        (primitive/store! ~self ~object)
+                                        0))
+                                    (reshapes? [(~self (ptr (ptr ~name)))] (-> bool)
+                                      (rt/env-reshapes? [~env]))))
+      (primitive/code-list-push! out
+                                 `(impl rt/Repoint (ptr ~name)
+                                    (repoint! [(~of (rt/Of (ptr ~name))) (~at (ptr u8))] (-> i64)
+                                      (let [~object (primitive/load (rt/at-bytes [(ptr ~name)] ~at))]
+                                        (if (rt/null? ~object)
+                                            0
+                                            (rt/closure-walk! (primitive/cast (ptr (ptr ~env)) (primitive/field ~object env))))))
+                                    (repoint-was! [(~of (rt/Of (ptr ~name))) (~at (ptr u8))] (-> i64)
+                                      (let [~object (primitive/load (rt/at-bytes [(ptr ~name)] ~at))]
+                                        (if (rt/null? ~object)
+                                            0
+                                            (rt/closure-survey! (primitive/cast (ptr (ptr ~env)) (primitive/field ~object env))))))
+                                    (moved-offset [(~of (rt/Of (ptr ~name))) (~offset i64) (~whole i64)] (-> i64)
+                                      (if (and (= ~offset 0) (= ~whole (rt/tag-of [(ptr ~name)]))) 0 -2))
+                                    (ends [(~of (rt/Of (ptr ~name)))] (-> i64) (rt/tag-of [(ptr ~name)]))
+                                    (named [(~of (rt/Of (ptr ~name)))] (-> (slice u8)) "a closure")))
+    (primitive/code-list-done out)))
+
+;;; The functions, besides the closure's own `NAME-new`, `NAME-call` and
+;;; `NAME-set-code!`, that read or write the `code` field of NAME, a closure
+;;; of MODULE live writes, as the compiler says: what may call the code an
+;;; object holds.
+(defn code-readers [(module Code) (name Code)] (-> Code)
+  (let [own `(~(suffixed name "-new") ~(suffixed name "-call") ~(suffixed name "-set-code!"))
+        out (primitive/code-list-new)
+        owners
+          (match (meta/dependents `(~(qualified module name) code))
+            (primitive/Answer [records] records)
+            (primitive/NotInProgram [] `())
+            (primitive/NoProgram [] `()))]
+    (for [i 0 (primitive/code-count owners)]
+      (let [owner (primitive/code-nth (primitive/code-nth owners i) 0)
+            spelled (last-part (primitive/code-source owner))
+            (mut mine) false]
+        (for [k 0 (primitive/code-count own)]
+          (when (= (primitive/code-source (primitive/code-nth own k)) spelled) (set! mine true) 0))
+        ; the walk's impls for a pointer to the object
+        (unless (or (load mine)
+                    (starts-with (primitive/code-source owner) "live.rt.Reshape$")
+                    (starts-with (primitive/code-source owner) "live.rt.Repoint$"))
+          (primitive/code-list-push! out owner)
+          0)))
+    (primitive/code-list-done out)))
+
+;;; The functions of the program that call `NAME-set-code!` of the closure
+;;; NAME of MODULE, as the compiler says: what gives an object code of its
+;;; own.
+(defn code-setters [(module Code) (name Code)] (-> Code)
+  (match (meta/dependents (qualified module (suffixed name "-set-code!")))
+    (primitive/Answer [records]
+                      (let [out (primitive/code-list-new)]
+                        (for [i 0 (primitive/code-count records)]
+                          (primitive/code-list-push! out (primitive/code-nth (primitive/code-nth records i) 0)))
+                        (primitive/code-list-done out)))
+    (primitive/NotInProgram [] `())
+    (primitive/NoProgram [] `())))
+
+;;; Whether the code of the closure NAME of MODULE, `NAME--code`, is declared
+;;; with one of NAMES (qualified types the edit lays out anew) besides its
+;;; environment: a parameter or its return, as the compiler's dependencies of
+;;; it say.
+(defn code-holds-changed? [(module Code)
+                           (name Code)
+                           (names (ptr (ArrayList (slice u8))))] (-> bool)
+  (let [env (primitive/code-source (qualified module (suffixed name "-env")))
+        (mut found) false
+        records
+          (match (meta/dependencies (qualified module (suffixed name "--code")))
+            (primitive/Answer [records] records)
+            (primitive/NotInProgram [] `())
+            (primitive/NoProgram [] `()))]
+    (for [i 0 (primitive/code-count records)]
+      (let [r (primitive/code-nth records i)
+            kind (primitive/code-source (primitive/code-nth r 0))
+            target (primitive/code-source (primitive/code-nth r 1))
+            (mut declared) false]
+        (for [k 2 (primitive/code-count r)]
+          (when (= (primitive/code-source (primitive/code-nth r k)) "declaration") (set! declared true) 0))
+        (when (and (load declared)
+                   (or (= kind "struct") (= kind "sum"))
+                   (!= target env)
+                   (named? names target))
+          (set! found true)
+          0)))
+    (load found)))
+
+;;; The body of the closure F, a `closure-form?`: `NAME--live-body`, a live
+;;; function of its captures and parameters.
+(defn closure-body-form [(f Code)] (-> Code)
+  (let [forms (closure-forms f false)
+        wanted (primitive/code-source (closure-body-name (primitive/code-nth f 1)))
+        (mut found) `()]
+    (for [i 0 (primitive/code-count forms)]
+      (let [form (primitive/code-nth forms i)]
+        (when (and (primitive/code-list? form)
+                   (>= (primitive/code-count form) 2)
+                   (= (primitive/code-source (primitive/code-nth form 1)) wanted))
+          (set! found form)
+          0)))
+    (load found)))
 
 ;;; MODULES with each closure of a module that imports `live` as live has it
 ;;; (`live-closure`), in a session. A closure the program has, written as it
@@ -5660,16 +5965,18 @@
                     (let [f (primitive/code-nth m i)]
                       (if (not (closure-form? m f (mut accepted)))
                           (primitive/code-list-push! forms f)
-                          (let [both (live-closure f)
-                                closure (primitive/code-nth both 0)
+                          (let [record (closure-record f)
                                 name (primitive/code-nth f 1)
-                                code (primitive/datum->syntax name (primitive/code-str (primitive/code-source name) "-code"))]
-                            (cond (named? (mut accepted) (form-key module closure))
-                                    0
-                                  (match (primitive/definition-kind (qualified module code))
-                                    (primitive/KindIs [_] true)
-                                    (primitive/KindNotInProgram [] false)
-                                    (primitive/KindNoProgram [] false))
+                                code (suffixed name "--code")]
+                            (cond ; laid out as the program has it: its body
+                                  ; is what may be new
+                                  (named? (mut accepted) (form-key module record))
+                                    (do (primitive/code-list-push! forms (closure-body-form f)) 0)
+                                  (or (has-closure? (mut accepted) module name)
+                                      (match (primitive/definition-kind (qualified module code))
+                                        (primitive/KindIs [_] true)
+                                        (primitive/KindNotInProgram [] false)
+                                        (primitive/KindNoProgram [] false)))
                                     ; the form's own mistake, as a struct that
                                     ; needs an init is: a sync leaves it out and
                                     ; lands the rest
@@ -5678,9 +5985,13 @@
                                                         (primitive/code-str "live: the closure `"
                                                                             (primitive/code-source name)
                                                                             "` is given other captures, parameters or another return: its values are laid out by them, and its code is compiled once and for all, so the change takes effect when the program starts again. What its body does is live: send it with the captures, parameters and return it has"))
+                                      (primitive/code-list-push! forms (closure-body-form f))
                                       0)
-                                  :else (do (primitive/code-list-push! forms closure) 0))
-                            (primitive/code-list-push! forms (primitive/code-nth both 1))))))
+                                  :else
+                                    (let [all (closure-forms f (primitive/code-session-active?))]
+                                      (for [k 0 (primitive/code-count all)]
+                                        (primitive/code-list-push! forms (primitive/code-nth all k)))
+                                      0))))))
                   (primitive/code-list-push! out (primitive/code-list-like m (primitive/code-list-done forms)))))))
         (free! (mut accepted))
         (primitive/code-list-like modules (primitive/code-list-done out)))))

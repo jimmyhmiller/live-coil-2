@@ -549,22 +549,44 @@ A constant computed from a type, `(sizeof T)`, is defined again with it, and
 what reads it is compiled again. A constant that sizes a struct's array is
 not changed under it (refused, `not-implemented`).
 
-A closure's body is live (Jimmy, 2026-11-29). `coil.closure`'s
-`(defclosure NAME [CAPTURE…] [PARAMETER…] RETURN BODY…)` writes the closure's
-code as a `defn*`, compiled once and for all; live writes its body as a live
-function, `NAME--live-body`, of the captures and the parameters, which that
-code calls (`live-closures`). An edit of the body redefines it, and a
-closure made before runs the new body: `(redefined NAME--live-body)`. The
-`defclosure` itself, sent again as it is, is left out; one given other
-captures, parameters or another return is refused, as the closure's values
-are laid out by them: the form's own mistake, so a sync leaves it out and
-lands the rest of the save. A closure's call (`NAME-call`) runs its body,
-for the outside-region warning; taking a function's address is not a call
-of it. A closure's struct and environment are not warned of as carried
-into a region: no edit lays them out anew. A capture of a type an edit lays out anew is refused
-as other storage live does not build again is. Each capture and parameter
-is `(name type)`; a closure that binds one by a pattern is compiled as
-written, and its body is not live.
+A closure is live (Jimmy, 2026-11-29). live writes
+`(defclosure NAME [CAPTURE…] [PARAMETER…] RETURN BODY…)` itself, in place of
+what `coil.closure` would write, with the same definitions: `NAME-env` its
+captures, `NAME` its object (its `code` and its `env`), `NAME-new`,
+`NAME-call`, `NAME-set-code!`, `NAME-free` and `Callable` for `(ptr NAME)`,
+each live; its body is the live function `NAME--live-body` of its captures
+and parameters, which `NAME--live-call` calls with what the environment
+holds. The object's code is `NAME--code`, a `defn*` that `NAME-call` calls
+through and that calls `NAME--live-call` (`live-closures`). A record of the
+closure, `(live/closure NAME CAPTURES PARAMETERS RETURN)`, is kept with the
+program's forms and compiles to nothing.
+
+An edit of the body redefines it, and a closure made before runs the new
+body: `(redefined NAME--live-body)`. The `defclosure` sent again as it is is
+written as its body alone; one given other captures, parameters or another
+return is refused, as the closure's values are laid out by them: the form's
+own mistake, so a sync leaves it out and lands the rest of the save.
+
+An edit to a type the closure's captures, parameters or return hold lays its
+environment and object out anew and compiles its functions again. Its code is
+compiled again in place of the one it was. Each object the program holds
+stays where it is: its environment, which only the object points at, is
+built again once in memory of the size it takes now, the memory it had given
+back, and the object is pointed at it and at the code as it is now (the
+impls of `live.rt/Reshape` and `live.rt/Repoint` for `(ptr NAME)`, and
+`live.rt/closure-again!`). What an environment holds is walked as a global's
+value is. Two things refuse such an edit, `not-implemented`, as the code
+they hold or give is compiled once for the types as they were: a function of
+the program's that reads an object's `code` itself, when the edit lays out
+anew a type the closure's parameters or return hold (the compiler's
+dependents of the field, and its dependencies of `NAME--code`); and one that
+calls `NAME-set-code!`. A closure is made by a live function, so making one
+outside a region is warned of as any live call there is.
+
+A closure's call (`NAME-call`) runs its body, for the outside-region
+warning; taking a function's address is not a call of it. Each capture and
+parameter is `(name type)`; a closure that binds one by a pattern is compiled
+by `coil.closure` as written, and is not live.
 
 A macro, or a function macros call (a `defn` that takes or returns Code), is
 not given again: what uses it is expanded already, and Coil gives no static

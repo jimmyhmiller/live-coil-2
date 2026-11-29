@@ -1,0 +1,212 @@
+; A closure over a type an edit lays out anew (Jimmy, 2026-11-29): live writes the
+; closure itself, its object, environment and functions live; an edit to a type its
+; captures, parameters or return hold lands, each environment the program holds is
+; built again once, and what calls the closure runs it with the values as they are now.
+
+;;@ scenario closure-types.capture-grows: a closure in a global captures a Point; Point gains a field in front: the closure reads the Point it captured, and one made after reads the new field
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.closure" :use [defclosure])
+(defstruct Point [(x i64) (y i64)])
+(defclosure shift [(p Point)] [(d i64)] i64 (+ (.x p) (* 10 (.y p)) d))
+(def c (Var :cell (primitive/alloc-static (ptr shift))))
+(defn link [] (-> i64) (primitive/store! (.cell c) (shift-new (Point :x 3 :y 4))) 0)
+(defn run [] (-> i64) (shift-call (primitive/load (.cell c)) 100))
+;;@ expect (link) = 0
+;;@ expect (run) = 143
+;;@ edit
+(module app)
+(defstruct Point [(z i64 :default 9) (x i64) (y i64)])
+;;@ reports (changed Point)
+;;@ expect (run) = 143
+;;@ edit
+(module app)
+(defclosure shift [(p Point)] [(d i64)] i64 (+ (.x p) (* 10 (.y p)) (* 1000 (.z p)) d))
+;;@ expect (run) = 9143
+;;@ expect (link) = 0
+;;@ expect (run) = 9143
+
+;;@ scenario closure-types.param-grows: a closure takes a Point by value; Point gains a field in front: callers pass the Point as it is now
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.closure" :use [defclosure])
+(defstruct Point [(x i64) (y i64)])
+(defclosure measure [(k i64)] [(p Point)] i64 (+ (.x p) (* 10 (.y p)) k))
+(def c (Var :cell (primitive/alloc-static (ptr measure))))
+(defn link [] (-> i64) (primitive/store! (.cell c) (measure-new 500)) 0)
+(defn run [] (-> i64) (measure-call (primitive/load (.cell c)) (Point :x 3 :y 4)))
+;;@ expect (link) = 0
+;;@ expect (run) = 543
+;;@ edit
+(module app)
+(defstruct Point [(z i64 :default 9) (x i64) (y i64)])
+;;@ expect (run) = 543
+
+;;@ scenario closure-types.return-grows: a closure returns a Point; Point gains a field in front
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.closure" :use [defclosure])
+(defstruct Point [(x i64) (y i64)])
+(defclosure make [(k i64)] [(d i64)] Point (Point :x k :y d))
+(def c (Var :cell (primitive/alloc-static (ptr make))))
+(defn link [] (-> i64) (primitive/store! (.cell c) (make-new 3)) 0)
+(defn run [] (-> i64) (let [p (make-call (primitive/load (.cell c)) 4)] (+ (.x p) (* 10 (.y p)))))
+;;@ expect (link) = 0
+;;@ expect (run) = 43
+;;@ edit
+(module app)
+(defstruct Point [(z i64 :default 9) (x i64) (y i64)])
+;;@ expect (run) = 43
+
+;;@ scenario closure-types.shared: two globals hold the same closure; its captured Point grows: the environment is built again once, and both run it
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.closure" :use [defclosure])
+(defstruct Point [(x i64) (y i64)])
+(defclosure shift [(p Point)] [(d i64)] i64 (+ (.x p) (* 10 (.y p)) d))
+(def a (Var :cell (primitive/alloc-static (ptr shift))))
+(def b (Var :cell (primitive/alloc-static (ptr shift))))
+(defn link [] (-> i64) (let [s (shift-new (Point :x 3 :y 4))] (primitive/store! (.cell a) s) (primitive/store! (.cell b) s)) 0)
+(defn run [] (-> i64) (+ (shift-call (primitive/load (.cell a)) 100) (shift-call (primitive/load (.cell b)) 1000)))
+(defn same [] (-> i64) (if (= (primitive/cast i64 (primitive/load (.cell a))) (primitive/cast i64 (primitive/load (.cell b)))) 1 0))
+;;@ expect (link) = 0
+;;@ expect (run) = 1186
+;;@ edit
+(module app)
+(defstruct Point [(z i64 :default 9) (x i64) (y i64)])
+;;@ expect (run) = 1186
+;;@ expect (same) = 1
+
+;;@ scenario closure-types.in-list: a list of closures, each capturing a Point; Point gains a field in front
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use *)
+(import "coil.closure" :use [defclosure])
+(defstruct Point [(x i64) (y i64)])
+(defclosure shift [(p Point)] [(d i64)] i64 (+ (.x p) (* 10 (.y p)) d))
+(def fs (Var :cell (primitive/alloc-static (ArrayList (ptr shift)))))
+(defn link [] (-> i64)
+  (primitive/store! (.cell fs) (ArrayList::new [(ptr shift)] (malloc-allocator)))
+  (for [i 0 5] (push! (.cell fs) (shift-new (Point :x i :y (* 2 i)))))
+  0)
+(defn run [] (-> i64) (let [(mut t) 0] (for [i 0 5] (set! t (+ (load t) (shift-call (get (primitive/load (.cell fs)) i) 0)))) (load t)))
+;;@ expect (link) = 0
+;;@ expect (run) = 210
+;;@ edit
+(module app)
+(defstruct Point [(z i64 :default 9) (x i64) (y i64)])
+;;@ expect (run) = 210
+
+;;@ scenario closure-types.captures-closure: a closure captures another closure, whose captured Point grows
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.closure" :use [defclosure])
+(defstruct Point [(x i64) (y i64)])
+(defclosure inner [(p Point)] [(d i64)] i64 (+ (.x p) (* 10 (.y p)) d))
+(defclosure outer [(f (ptr inner)) (n i64)] [(d i64)] i64 (+ n (inner-call f d)))
+(def c (Var :cell (primitive/alloc-static (ptr outer))))
+(defn link [] (-> i64) (primitive/store! (.cell c) (outer-new (inner-new (Point :x 3 :y 4)) 7000)) 0)
+(defn run [] (-> i64) (outer-call (primitive/load (.cell c)) 100))
+;;@ expect (link) = 0
+;;@ expect (run) = 7143
+;;@ edit
+(module app)
+(defstruct Point [(z i64 :default 9) (x i64) (y i64)])
+;;@ expect (run) = 7143
+
+;;@ scenario closure-types.captured-pointer: a closure captures a pointer to a global Point; Point gains a field in front, so the global's value is built again elsewhere: the pointer the closure holds points there
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.closure" :use [defclosure])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defclosure poke [(p (ptr Point))] [(v i64)] i64 (do (set! (.x p) v) v))
+(def c (Var :cell (primitive/alloc-static (ptr poke))))
+(defn link [] (-> i64) (primitive/store! (.cell c) (poke-new (.cell kept))) 0)
+(defn run [(v i64)] (-> i64) (poke-call (primitive/load (.cell c)) v))
+(defn kept-x [] (-> i64) (.x (.cell kept)))
+;;@ expect (link) = 0
+;;@ expect (run 5) = 5
+;;@ expect (kept-x) = 5
+;;@ edit
+(module app)
+(defstruct Point [(z i64 :default 9) (x i64) (y i64)])
+(def kept (var-static Point (Point :z 0 :x 0 :y 0)))
+;;@ expect (run 6) = 6
+;;@ expect (kept-x) = 6
+
+;;@ scenario closure-types.code-read-elsewhere: a function of the program reads a closure's code to call it itself; an edit to a type the closure returns is refused, and says why
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.closure" :use [defclosure])
+(defstruct Point [(x i64) (y i64)])
+(defclosure make [(k i64)] [(d i64)] Point (Point :x k :y d))
+(def c (Var :cell (primitive/alloc-static (ptr make))))
+(defn link [] (-> i64) (primitive/store! (.cell c) (make-new 3)) 0)
+(defn direct [] (-> i64)
+  (let [m (primitive/load (.cell c))
+        p (primitive/call-ptr (primitive/load (primitive/field m code)) (primitive/load (primitive/field m env)) 4)]
+    (+ (.x p) (* 10 (.y p)))))
+;;@ expect (link) = 0
+;;@ expect (direct) = 43
+;;@ reject live: `app.direct` reads the code of the closure `app.make`
+(module app)
+(defstruct Point [(z i64 :default 9) (x i64) (y i64)])
+;;@ expect (direct) = 43
+
+;;@ scenario closure-types.code-read-captures-only: a function reads a closure's code, and the edit changes only what the closure captures: its code takes the environment by pointer, so the edit lands
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.closure" :use [defclosure])
+(defstruct Point [(x i64) (y i64)])
+(defclosure shift [(p Point)] [(d i64)] i64 (+ (.x p) (* 10 (.y p)) d))
+(def c (Var :cell (primitive/alloc-static (ptr shift))))
+(defn link [] (-> i64) (primitive/store! (.cell c) (shift-new (Point :x 3 :y 4))) 0)
+(defn direct [] (-> i64)
+  (let [m (primitive/load (.cell c))]
+    (primitive/call-ptr (primitive/load (primitive/field m code)) (primitive/load (primitive/field m env)) 100)))
+;;@ expect (link) = 0
+;;@ expect (direct) = 143
+;;@ edit
+(module app)
+(defstruct Point [(z i64 :default 9) (x i64) (y i64)])
+;;@ expect (direct) = 143
+
+;;@ scenario closure-types.code-read-param: a function of the program reads a closure's code to call it itself; an edit to a type the closure's parameter takes by value is refused
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.closure" :use [defclosure])
+(defstruct Point [(x i64) (y i64)])
+(defclosure measure [(k i64)] [(p Point)] i64 (+ (.x p) (* 10 (.y p)) k))
+(def c (Var :cell (primitive/alloc-static (ptr measure))))
+(defn link [] (-> i64) (primitive/store! (.cell c) (measure-new 500)) 0)
+(defn direct [] (-> i64)
+  (let [m (primitive/load (.cell c))]
+    (primitive/call-ptr (primitive/load (primitive/field m code)) (primitive/load (primitive/field m env)) (Point :x 3 :y 4))))
+;;@ expect (link) = 0
+;;@ expect (direct) = 543
+;;@ reject live: `app.direct` reads the code of the closure `app.measure`
+(module app)
+(defstruct Point [(z i64 :default 9) (x i64) (y i64)])
+;;@ expect (direct) = 543

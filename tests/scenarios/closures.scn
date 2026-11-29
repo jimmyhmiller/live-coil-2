@@ -1,7 +1,7 @@
 ; From live-research's seventeenth round (r17/, 2026-11-29): a closure's body is live
 ; (Jimmy, 2026-11-29). live writes it as a live function, `NAME--live-body`, of the
-; closure's captures and parameters, which the closure's code (a defn* coil.closure
-; writes, compiled once and for all) calls.
+; closure's captures and parameters, which the closure's code calls; live writes the
+; closure's other definitions itself, live too (tests/scenarios/closure_types.scn).
 
 ;;@ scenario closure.body: a closure's body is edited: a closure made before runs the new body
 ;;@ edit
@@ -69,7 +69,7 @@
 (defn bump [(k i64)] (-> i64) (* 100 k))
 ;;@ expect (run) = 1002
 
-;;@ scenario closure.closure-captured-type: a closure in a global captures a Point by value; Point grows at the front; must refuse or read y right — refused: its environment holds the Point by value, which live does not follow
+;;@ scenario closure.closure-captured-type: a closure in a global captures a Point by value; Point grows at the front; must refuse or read y right — it reads y right: live builds the closure's environment again (Jimmy, 2026-11-29)
 ;;@ edit
 (module app) (import "live")
 (import "coil.primitive" :as primitive)
@@ -82,7 +82,7 @@
 (defn run [] (-> i64) (offset-call (primitive/load (.cell c)) 10))
 ;;@ expect (link) = 0
 ;;@ expect (run) = 12
-;;@ reject live: not implemented: `app.offset-env` holds a `app.Point` under a name live does not follow to it
+;;@ edit
 (module app)
 (defstruct Point [(w i64 :default 0) (x i64) (y i64)])
 ;;@ expect (run) = 12
