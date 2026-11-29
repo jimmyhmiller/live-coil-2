@@ -13,7 +13,8 @@ Each program is built with its state, as a live program is, and checked:
 - one that calls it between regions, through a `defn*` of the program's:
   warned of, at the call in that `defn*`;
 - one that calls it inside `live/blocking`, which leaves the region: warned of;
-- one that calls a live method with no region: warned of, naming the method;
+- one that calls a live method with no region: warned of, naming the method,
+  and one that calls it through a trait object, naming the trait's;
 - one that calls it inside `live/steady`: not warned of.
 
 A warning is not an error: each builds. Exit 0 when all hold.
@@ -73,6 +74,14 @@ PROGRAMS = {
   (loop (Point::bump (.cell kept)) (nap 1))
   argument)
 """, "live: `app.Point::bump` is live"),
+    "a live trait method called through a trait object with no region": ("""
+(deftrait Steps [Self] (go [(s (ptr Self))] (-> i64)))
+(impl Steps Point (go [(s (ptr Point))] (-> i64) (step)))
+(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (let [d (primitive/make-dyn Steps (.cell kept))]
+    (loop (go d) (nap 1)))
+  argument)
+""", "live: `app.Steps::go` is live"),
     "a call inside live/steady": ("""
 (defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
   (loop (live/steady (step)) (nap 1))

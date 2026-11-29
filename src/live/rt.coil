@@ -57,6 +57,7 @@
         landed-clear?
         edit-begin!
         affects!
+        lays-out?
         replaces-named!
         survey!
         Repoint
@@ -611,6 +612,19 @@
     (lock-gate! g)
     (push! (field (edit) types) (kept-text name))
     (unlock-gate! g)))
+
+;;; Whether the landing edit lays the type NAME out anew (`affects!`): a
+;;; trait's, whose objects it makes again. Asked as it lands, of whichever
+;;; edit that is, by code an earlier edit compiled.
+(defn lays-out? [(name (slice u8))] (-> bool)
+  (let [g (gate)
+        e (edit)
+        (mut found) false]
+    (lock-gate! g)
+    (for [i 0 (len (.types e))]
+      (when (= (get (.types e) i) name) (set! found true) 0))
+    (unlock-gate! g)
+    (load found)))
 
 ;;; The edit compiles the function NAME again, one that is no cell's.
 (defn replaces-named! [(name (slice u8))] (-> i64)

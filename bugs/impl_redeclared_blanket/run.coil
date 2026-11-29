@@ -1,0 +1,44 @@
+;;; Reproduction: after `retire-impl` and a new impl of a trait for a type that
+;;; is not itself retired, does a generic's instance at that type call the new
+;;; impl, or the blanket impl `(impl [T] Tr T …)`?
+;;;
+;;;     cd bugs/impl_redeclared_blanket && coil run run.coil
+(module repro)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.jit" :use *)
+(import "coil.io" :use *)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(defn show [(session (ptr JitSession)) (what (slice u8)) (code (slice u8))] (-> i64)
+  (println "{}: compiled {}" what (jit-compile! session code))
+  0)
+(defn call-it [(session (ptr JitSession))] (-> i64)
+  (let [at (jit-symbol-address session "app.call-g")]
+    (if (= (primitive/cast i64 at) 0)
+        -100
+        (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] i64) at)))))
+(defn main [] (-> i64)
+  (let [a (malloc-allocator)
+        (mut session) (jit-session-new a)]
+    (show (mut session) "first"
+          "(module app)
+           (deftrait Tr [Self] (val [(s (ptr Self))] (-> i64)))
+           (impl [T] Tr T (val [(s (ptr T))] (-> i64) -1))
+           (import \"coil.primitive\" :as primitive)
+           (import \"coil.cc\" :as cc)
+           (defstruct Foo [(x i64)])
+           (impl Tr Foo (val [(s (ptr Foo))] (-> i64) 1))
+           (defn g [T] [(p (ptr T))] (-> i64) (val p))
+           (def foo (primitive/alloc-static app.Foo))
+           (defn* call-g :cc (cc/C) [] (-> i64) (g foo))")
+    (println "g before: {}" (call-it (mut session)))
+    (show (mut session) "again"
+          "(module app)
+           (import \"coil.cc\" :as cc)
+           (retire-impl Tr Foo)
+           (impl Tr Foo (val [(s (ptr Foo))] (-> i64) 2))
+           (retire-defn call-g)
+           (defn* call-g :cc (cc/C) [] (-> i64) (g foo))")
+    (println "g after a new impl: {} (2 expected)" (call-it (mut session)))
+    (jit-reset! (mut session))
+    0))

@@ -480,9 +480,8 @@ What the program has to do for that to be sound:
   program's that it calls between regions, is warned of as the program is
   built and by `coil check`: `live: `app.step` is live, and `work` (a
   thread's entry or a callback…) calls it outside every region`. A live
-  method counts as a live function (`app.Point::bump`). A trait's method
-  called through a trait object is not warned of yet: Coil does not say what
-  such a call reaches (filed). Edits still land (Jimmy, 2026-11-29).
+  method counts as a live function (`app.Point::bump`), and so does a trait's
+  method called through a trait object (`app.Steps::go`). Edits still land (Jimmy, 2026-11-29).
 - A thread does not block for long inside a region. `(live/blocking BODY…)`
   leaves the region for BODY, a call that calls nothing of the program's.
   Blocking between two regions costs nothing and holds nothing up.

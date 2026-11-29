@@ -1,0 +1,124 @@
+; From live-research's eleventh round (r11/, 2026-11-29): a trait object in one module of a struct of another, laid out anew edit after edit. Its impls of live.rt/Reshape and Repoint are declared once, and ask the landing edit whether it makes the trait's objects again: retired and declared again, an instance compiled since did not reach them.
+;;@ scenario dyn.cross-dyn-global: app holds a (dyn Norm) to shapes' global Point; shapes/Point grows twice
+;;@ module shapes
+(module shapes) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defn origin [] (-> (ptr Point)) (.cell kept))
+;;@ edit
+(module app) (import "live")
+(import "shapes" :as shapes)
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(deftrait Norm [Self] (norm [(p (ptr Self))] (-> i64)))
+(impl Norm shapes/Point (norm [(p (ptr shapes/Point))] (-> i64) (* (.x p) (.x p))))
+(def d (Var :cell (primitive/alloc-static (dyn Norm))))
+(defn link [] (-> i64) (primitive/store! (.cell d) (primitive/make-dyn Norm (shapes/origin))) 0)
+(defn via [] (-> i64) (norm (primitive/load (.cell d))))
+;;@ expect (link) = 0
+;;@ edit
+(module shapes)
+(defstruct Point [(w i64 :default 100) (x i64) (y i64)])
+;;@ expect (via) = 9
+;;@ edit
+(module shapes)
+(defstruct Point [(v i64 :default 200) (w i64 :default 100) (x i64) (y i64)])
+;;@ expect (via) = 9
+
+;;@ scenario dyn.cross-dyn-global-write: (after edits, a write through shapes' global must be seen through the dyn) app holds a (dyn Norm) to shapes' global Point; shapes/Point grows twice
+;;@ module shapes
+(module shapes) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defn origin [] (-> (ptr Point)) (.cell kept))
+;;@ edit
+(module app) (import "live")
+(import "shapes" :as shapes)
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(deftrait Norm [Self] (norm [(p (ptr Self))] (-> i64)))
+(impl Norm shapes/Point (norm [(p (ptr shapes/Point))] (-> i64) (* (.x p) (.x p))))
+(def d (Var :cell (primitive/alloc-static (dyn Norm))))
+(defn link [] (-> i64) (primitive/store! (.cell d) (primitive/make-dyn Norm (shapes/origin))) 0)
+(defn via [] (-> i64) (norm (primitive/load (.cell d))))
+(defn same [] (-> i64) (if (= (primitive/cast i64 (shapes/origin)) (primitive/cast i64 (primitive/load (primitive/cast (ptr (ptr i8)) (.cell d))))) 1 0))
+;;@ expect (link) = 0
+;;@ expect (same) = 1
+;;@ edit
+(module shapes)
+(defstruct Point [(w i64 :default 100) (x i64) (y i64)])
+;;@ expect (same) = 1
+;;@ expect (via) = 9
+;;@ edit
+(module shapes)
+(defstruct Point [(v i64 :default 200) (w i64 :default 100) (x i64) (y i64)])
+;;@ expect (same) = 1
+;;@ expect (via) = 9
+
+;;@ scenario dyn.cross-dyn-global-onemod: as dyn-global, everything in one module: a (dyn Norm) global pointing at a global Point; Point grows twice
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(deftrait Norm [Self] (norm [(p (ptr Self))] (-> i64)))
+(impl Norm Point (norm [(p (ptr Point))] (-> i64) (* (.x p) (.x p))))
+(def d (Var :cell (primitive/alloc-static (dyn Norm))))
+(defn link [] (-> i64) (primitive/store! (.cell d) (primitive/make-dyn Norm (.cell kept))) 0)
+(defn via [] (-> i64) (norm (primitive/load (.cell d))))
+(defn setx [(v i64)] (-> i64) (set! (.x (.cell kept)) v) v)
+;;@ expect (link) = 0
+;;@ expect (via) = 9
+;;@ edit
+(module app)
+(defstruct Point [(w i64 :default 100) (x i64) (y i64)])
+;;@ expect (via) = 9
+;;@ edit
+(module app)
+(defstruct Point [(v i64 :default 200) (w i64 :default 100) (x i64) (y i64)])
+;;@ expect (via) = 9
+;;@ expect (setx 5) = 5
+;;@ expect (via) = 25
+
+;;@ scenario dyn.cross-four: as dyn.cross-dyn-global, through four edits of the struct, and linked again after them
+;;@ module shapes
+(module shapes) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defn origin [] (-> (ptr Point)) (.cell kept))
+;;@ edit
+(module app) (import "live")
+(import "shapes" :as shapes)
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(deftrait Norm [Self] (norm [(p (ptr Self))] (-> i64)))
+(impl Norm shapes/Point (norm [(p (ptr shapes/Point))] (-> i64) (* (.x p) (.x p))))
+(def d (Var :cell (primitive/alloc-static (dyn Norm))))
+(defn link [] (-> i64) (primitive/store! (.cell d) (primitive/make-dyn Norm (shapes/origin))) 0)
+(defn via [] (-> i64) (norm (primitive/load (.cell d))))
+;;@ expect (link) = 0
+;;@ edit
+(module shapes)
+(defstruct Point [(w i64 :default 100) (x i64) (y i64)])
+;;@ expect (via) = 9
+;;@ edit
+(module shapes)
+(defstruct Point [(v i64 :default 200) (w i64 :default 100) (x i64) (y i64)])
+;;@ expect (via) = 9
+;;@ edit
+(module shapes)
+(defstruct Point [(u i64 :default 300) (v i64 :default 200) (w i64 :default 100) (x i64) (y i64)])
+;;@ expect (via) = 9
+;;@ edit
+(module shapes)
+(defstruct Point [(t i64 :default 400) (u i64 :default 300) (v i64 :default 200) (w i64 :default 100) (x i64) (y i64)])
+;;@ expect (via) = 9
+;;@ expect (link) = 0
+;;@ expect (via) = 9

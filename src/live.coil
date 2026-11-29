@@ -3632,6 +3632,22 @@
           (break))))
     0))
 
+;;; The impl of `live.rt/TRAIT` (`Reshape`, `Repoint`) for NOW among IMPLS, a
+;;; module's impls, or `()`.
+(defn instance-impl-of [(impls Code) (trait (slice u8)) (now Code)] (-> Code)
+  (let [text (primitive/code-source now)
+        (mut found) `()]
+    (for [i 0 (primitive/code-count impls)]
+      (let [f (primitive/code-nth impls i)]
+        (when (and (primitive/code-list? f)
+                   (>= (primitive/code-count f) 3)
+                   (= (primitive/code-source (primitive/code-nth f 0)) "impl")
+                   (ends-with (primitive/code-source (primitive/code-nth f 1)) trait)
+                   (= (primitive/code-source (primitive/code-nth f 2)) text))
+          (set! found f)
+          0)))
+    (load found)))
+
 ;;; Retire the impl of `live.rt/Repoint` an earlier edit wrote for the
 ;;; instance NOW, when the module has one: IMPLS is the module's impls.
 (defn retire-instance-repoint! [(l (ptr Lowering)) (impls Code) (now Code)] (-> i64)
@@ -4394,24 +4410,57 @@
 ;;; Say how a trait object of the trait NAME of L's module is made again
 ;;; while this edit lands: by the method `live` gave the trait, through the
 ;;; table of methods the object has (`live.rt/redyn!`).
-(defn remake-objects! [(l (ptr Lowering)) (name Code)] (-> i64)
+(defn remake-objects! [(l (ptr Lowering)) (name Code) (redefined bool)] (-> i64)
   (let [self (primitive/gensym)
-        held (primitive/gensym)
         object `(dyn ~name)]
     (let [impls
             (match (primitive/module-impls (.module l))
               (primitive/Answer [forms] forms)
               (primitive/NotInProgram [] `())
-              (primitive/NoProgram [] `()))]
-      (retire-instance-reshape! l impls object)
-      (retire-instance-repoint! l impls object))
-    (primitive/code-list-push! (.out l)
-                               (instance-reshape object
-                                                 object
-                                                 self
-                                                 held
-                                                 `(rt/redyn! (rt/bytes-of ~self)
-                                                             (rt/bytes-of ~held))))
+              (primitive/NoProgram [] `()))
+          had (instance-impl-of impls "Reshape" object)]
+      ; The impls below are alike in every edit: they ask the landing edit
+      ; what it does. Declared once, they stay: one retired and declared
+      ; again is not what an instance of a generic compiled since reaches,
+      ; which reaches `live.rt`'s own for any type (research round 11). One
+      ; an earlier live wrote, which asked its own edit, is written anew.
+      ; (a trait the edit defines again has a trait object of its own, which
+      ; has none yet)
+      (if (and (not redefined)
+               (entry? had)
+               (match (find (primitive/code-source had) "rt/lays-out?") (Some [_] true) (None [] false)))
+          0
+          (do
+            (retire-instance-reshape! l impls object)
+            (retire-instance-repoint! l impls object)
+            (remake-impls! l name object self)
+            0)))
+    0))
+
+;;; The impls of `live.rt/Reshape` and `live.rt/Repoint` that make OBJECT, a
+;;; trait object of the trait NAME of L's module, again, and walk what it
+;;; holds: both ask the landing edit whether it makes NAME's objects again.
+(defn remake-impls! [(l (ptr Lowering)) (name Code) (object Code) (self Code)] (-> i64)
+    ; A trait object is laid out alike in every edit, so what makes it again
+    ; asks the landing edit, not the one that compiled it, whether it makes
+    ; the trait's objects again: a generic's instance that holds one, such as
+    ; a global's `(Var (dyn T))`, is compiled once and calls this impl of the
+    ; edit that made it (research round 11)
+    (let [trait (primitive/code-nth `(~(primitive/code-source (qualified (.module l) name))) 0)
+          was (primitive/gensym)]
+      (primitive/code-list-push! (.out l)
+                                 `(impl rt/Reshape ~object
+                                    (was-size [(~self (ptr ~object))] (-> i64)
+                                      (primitive/cast i64 (primitive/sizeof ~object)))
+                                    (was-align [(~self (ptr ~object))] (-> i64)
+                                      (primitive/cast i64 (primitive/alignof ~object)))
+                                    (reshape! [(~self (ptr ~object)) (~was (ptr u8))] (-> i64)
+                                      (if (rt/lays-out? ~trait)
+                                          (rt/redyn! (rt/bytes-of ~self) ~was)
+                                          (rt/same! ~self ~was)))
+                                    (reshapes? [(~self (ptr ~object))] (-> bool)
+                                      (rt/lays-out? ~trait))))
+      0)
     ; what its object holds is walked by the method that makes it again
     ; (`live.rt/moved!`)
     (let [of (primitive/gensym)
@@ -4428,7 +4477,7 @@
                                       (if (and (= ~offset 0) (= ~whole (rt/tag-of [~object]))) 0 -2))
                                     (ends [(~of (rt/Of ~object))] (-> i64) (rt/tag-of [~object]))
                                     (named [(~of (rt/Of ~object))] (-> (slice u8)) "a trait object"))))
-    0))
+    0)
 
 ;;; Lay out anew, each in its own module, the types NAMES from FIRST on: the
 ;;; qualified names an edit to NAME of L's module changes. F is the edit's
@@ -4462,9 +4511,9 @@
           (cond (trait-form? old)
                   ; the trait is as it was; its trait objects are made again
                   (if home
-                      (remake-objects! l this)
+                      (remake-objects! l this false)
                       (let [(mut there) (lowering-there l module)]
-                        (remake-objects! (mut there) this)
+                        (remake-objects! (mut there) this false)
                         (there-done! l (mut there) this)))
                 home
               (do
@@ -4545,7 +4594,7 @@
     ; A trait object the program holds was made of the trait as it was: each
     ; is made again, wherever it is held.
     (when (again-trait? f)
-      (remake-objects! l name)
+      (remake-objects! l name true)
       (lay-out! l entries name `() (mut names) 1 (mut laid))
       ; An object is made again by its impl's method as the edit leaves it, so
       ; what the globals hold is carried over once the edit's cells are
@@ -6422,7 +6471,11 @@
                                       ; a method by its type: `app.Point::bump`
                                       (let [callee (if (and (match kind (primitive/MethodDecl [] true) (_ false))
                                                             (>= (primitive/code-count signature) 3))
-                                                       (primitive/code-str (primitive/code-source (primitive/code-nth signature 2))
+                                                       ; through a trait object, by its trait
+                                                       (primitive/code-str (if (and (= (primitive/code-source (primitive/code-nth signature 2)) "Self")
+                                                                                    (= (primitive/code-count signature) 4))
+                                                                               (primitive/code-source (primitive/code-nth signature 3))
+                                                                               (primitive/code-source (primitive/code-nth signature 2)))
                                                                            "::"
                                                                            (last-part (primitive/code-source name)))
                                                        (primitive/code-source name))]
