@@ -1,0 +1,124 @@
+; From live-research's eighth and tenth rounds (r8/, r10/, 2026-11-29): what a live/init
+; may read. A global the edit builds again is half built while values are carried into
+; their new layout, so an init that reads it is refused; two inits for one member in one
+; edit are refused; one that reads `old`, or a global the edit leaves, lands.
+
+;;@ scenario init.init-reads-global: a live/init reads the very global being migrated ((.y (.cell kept)), not old); it must see the old value 4, or the edit be refused, not a half-built cell — refused, and the global keeps what it held
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defn kw [] (-> i64) 0)
+;;@ expect (kw) = 0
+;;@ reject live: a live/init or live/becomes reads `app.kept`, a global this edit builds again
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w (.y (.cell kept)))
+(def kept (var-static Point (Point :w 0 :x 0 :y 0)))
+(defn kw [] (-> i64) (.w (.cell kept)))
+;;@ expect (kw) = 0
+;;@ expect (.x (.cell kept)) = 3
+
+;;@ scenario init.init-reads-other-changed: two structs change in one edit; Point's live/init reads a global of the OTHER changed struct (Cfg, which gains a field in front); it must read Cfg's value (7), migrated or not, never the half-built or re-laid cell — refused, whichever order the forms are in
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defstruct Cfg [(scale i64)])
+(def cfg (var-static Cfg (Cfg :scale 7)))
+(defn kw [] (-> i64) 0)
+;;@ expect (kw) = 0
+;;@ reject live: a live/init or live/becomes reads `app.cfg`, a global this edit builds again
+(module app)
+(defstruct Cfg [(pad i64) (scale i64)])
+(live/init Cfg pad 99)
+(def cfg (var-static Cfg (Cfg :pad 0 :scale 0)))
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w (.scale (.cell cfg)))
+(def kept (var-static Point (Point :w 0 :x 0 :y 0)))
+(defn kw [] (-> i64) (.w (.cell kept)))
+;;@ expect (kw) = 0
+;;@ expect (.x (.cell kept)) = 3
+
+;;@ scenario init.init-reads-other-changed-rev: (Point written BEFORE Cfg in the edit) two structs change in one edit; Point's live/init reads a global of the OTHER changed struct (Cfg, which gains a field in front); it must read Cfg's value (7), migrated or not, never the half-built or re-laid cell — refused, whichever order the forms are in
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defstruct Cfg [(scale i64)])
+(def cfg (var-static Cfg (Cfg :scale 7)))
+(defn kw [] (-> i64) 0)
+;;@ expect (kw) = 0
+;;@ reject live: a live/init or live/becomes reads `app.cfg`, a global this edit builds again
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w (.scale (.cell cfg)))
+(def kept (var-static Point (Point :w 0 :x 0 :y 0)))
+(defstruct Cfg [(pad i64) (scale i64)])
+(live/init Cfg pad 99)
+(def cfg (var-static Cfg (Cfg :pad 0 :scale 0)))
+(defn kw [] (-> i64) (.w (.cell kept)))
+;;@ expect (kw) = 0
+;;@ expect (.x (.cell kept)) = 3
+
+;;@ scenario init.init-reads-old: a live/init computed from the old object's fields, put IN FRONT of them; w = x*10 + y
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defn kw [] (-> i64) 0)
+;;@ expect (kw) = 0
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w (+ (* 10 (.x old)) (.y old)))
+(def kept (var-static Point (Point :w 0 :x 0 :y 0)))
+(defn kw [] (-> i64) (.w (.cell kept)))
+;;@ expect (kw) = 34
+
+;;@ scenario init.reads-unchanged-global: a live/init reads a global the edit does not build again: it lands, with the value that global holds
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(def scale (var-static i64 7))
+(defn kw [] (-> i64) 0)
+;;@ expect (kw) = 0
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w (primitive/load (.cell scale)))
+(def kept (var-static Point (Point :w 0 :x 0 :y 0)))
+(defn kw [] (-> i64) (.w (.cell kept)))
+;;@ reports (changed Point)
+;;@ expect (kw) = 7
+;;@ expect (.x (.cell kept)) = 3
+
+;;@ scenario init.twice: two live/init for one field in one edit (as two migration files would give, research round 10): which was meant is not live's to choose, so the edit is refused
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Box [(w i64) (h i64)])
+(def the-box (var-static Box (Box :w 2 :h 3)))
+(defn area [] (-> i64) 0)
+;;@ expect (area) = 0
+;;@ reject live: `Box` is given `area` twice in this edit
+(module app)
+(defstruct Box [(area i64) (w i64) (h i64)])
+(live/init Box area 111)
+(live/init Box area 222)
+(def the-box (var-static Box (Box :area 0 :w 0 :h 0)))
+(defn area [] (-> i64) (.area (.cell the-box)))
+;;@ expect (area) = 0
+;;@ expect (.w (.cell the-box)) = 2

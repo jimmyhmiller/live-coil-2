@@ -1,0 +1,14 @@
+;;; Reproduction: `code-decl` of the field operand of `primitive/field` answers
+;;; the global of the same name.
+;;;
+;;;     cd bugs/field_name_decl && COIL_NAMESPACE_ROOTS=. coil check app.coil
+;;;
+;;; warns `code-decl of the field `state`: app.state`; expected unresolved (or
+;;; the field), as it is not a reference to the global.
+(module app)
+(import "look")
+(import "coil.primitive" :as primitive)
+(defstruct Cell [(state i64) (n i64)])
+(def state 5)
+(defn get-state [(c (ptr Cell))] (-> i64) (primitive/load (primitive/field c state)))
+(defn main [] (-> i64) 0)

@@ -1,0 +1,25 @@
+(module look)
+(import "coil.primitive" :as primitive)
+;;; A transform over the checked program that says what `code-decl` answers for
+;;; the field operand of each `(primitive/field X NAME)` in the module `app`.
+(defn say! [(f Code)] (-> i64)
+  (when (primitive/code-list? f)
+    (when (and (= (primitive/code-count f) 3)
+               (= (primitive/code-source (primitive/code-nth f 0)) "primitive/field"))
+      (primitive/warn (primitive/code-nth f 2)
+                      (primitive/code-str "code-decl of the field `"
+                                          (primitive/code-source (primitive/code-nth f 2))
+                                          "`: "
+                                          (match (primitive/code-decl (primitive/code-nth f 2))
+                                            (primitive/Declared [_ _ name _] (primitive/code-source name))
+                                            (primitive/DeclUnresolved [] "unresolved")
+                                            (primitive/DeclAmbiguous [] "ambiguous"))))
+      0)
+    (for [i 0 (primitive/code-count f)] (say! (primitive/code-nth f i))))
+  0)
+(defn look [(modules Code)] (-> Code)
+  (for [i 0 (primitive/code-count modules)]
+    (let [m (primitive/code-nth modules i)]
+      (when (= (primitive/code-source (primitive/code-nth m 0)) "app") (say! m) 0)))
+  `(do ~@modules))
+(transform-once look)

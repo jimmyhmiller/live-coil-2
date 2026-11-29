@@ -2131,7 +2131,24 @@
       (open-record! (mut report) "(rejected ")
       (push-quoted! (mut report) (load rejected-kind))
       (push-str! (mut report) " ")
-      (push-quoted! (mut report) (load rejected-why))
+      ; what an eval defined that no file says is compiled with what the
+      ; files change, as the program has it: the diagnostic may be about it,
+      ; at a place of live's own (research round 10)
+      (if (> (len (.drift s)) 0)
+          (let [(mut why) (StrBuf::new a)]
+            (push-str! (mut why) (load rejected-why))
+            (push-str! (mut why) "\nlive: the program also has what an eval defined and no file says (drift):")
+            (for [i 0 (len (.drift s))]
+              (let [d (get (.drift s) i)]
+                (push-str! (mut why) " ")
+                (push-str! (mut why) (.module d))
+                (push-str! (mut why) ".")
+                (push-str! (mut why) (if (> (len (.key d)) 0) (.key d) (.text d)))))
+            (push-str! (mut why) ". What the files change is compiled with it as the program has it, and what live builds again of it is built from what the eval said, so the diagnostic may be about that. Say it in the files as the program should have it, or send it from the files")
+            (let [text (finish! (mut why))]
+              (push-quoted! (mut report) text)
+              (alloc/free a text)))
+          (push-quoted! (mut report) (load rejected-why)))
       (push-str! (mut report) ")")
       (alloc/free a (load rejected-why))
       0)

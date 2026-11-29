@@ -1,0 +1,26 @@
+;;@ scenario type.modules.again: an impl another module has for a type is declared again with each edit of the type, and is the impl a call reaches after any number of them
+;;@ module shapes
+(module shapes) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defn origin [] (-> (ptr Point)) (.cell kept))
+;;@ edit
+(module app) (import "live")
+(import "shapes" :as shapes)
+(deftrait Norm [Self] (norm [(p (ptr Self))] (-> i64)))
+(impl [T] Norm T (norm [(p (ptr T))] (-> i64) -1))
+(impl Norm shapes/Point (norm [(p (ptr shapes/Point))] (-> i64) (* (.x p) (.x p))))
+(defn via [(T Norm)] [(p (ptr T))] (-> i64) (norm p))
+;;@ expect (via (shapes/origin)) = 9
+;;@ edit
+(module shapes)
+(defstruct Point [(x i64) (y i64) (z i64 :default 1)])
+;;@ expect (via (shapes/origin)) = 9
+;;@ edit
+(module shapes)
+(defstruct Point [(x i64) (y i64) (z i64 :default 1) (w i64 :default 2)])
+;;@ expect (via (shapes/origin)) = 9
+;;@ expect (norm (shapes/origin)) = 9
+

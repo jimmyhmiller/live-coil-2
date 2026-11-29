@@ -474,6 +474,13 @@ What the program has to do for that to be sound:
   game's handlers are plain live functions (`game/src/game/main.coil`). A
   callback that reaches the program any other way enters by a `defn*` that
   holds a `live/steady`.
+- A thread's entry or a callback (a `defn*` with a calling convention of its
+  own) calls live functions only inside a region. One it calls outside every
+  region, directly, inside `live/blocking`, or through a `defn*` of the
+  program's that it calls between regions, is warned of as the program is
+  built and by `coil check`: `live: `app.step` is live, and `work` (a
+  thread's entry or a callback…) calls it outside every region`. Edits still
+  land (Jimmy, 2026-11-29).
 - A thread does not block for long inside a region. `(live/blocking BODY…)`
   leaves the region for BODY, a call that calls nothing of the program's.
   Blocking between two regions costs nothing and holds nothing up.
@@ -512,6 +519,15 @@ retired and nothing is left running code that is gone:
 - One that calls a function given another signature is not refused: it goes
   on calling the function as it was, as a function value saved before the
   retype does (coexist §18.3).
+
+A `live/init` or `live/becomes` reads `old`, the value being carried, and
+may read a global the edit leaves as it is. One that reads a global the edit
+builds again is refused: until that global's own values are carried into
+its new cell, the cell holds what its initializer says, in an order the
+edit's forms set (research rounds 8 and 10). Two for one member in one edit,
+as two migration files would give, are refused: which was meant is not
+live's to choose. The compiler says what each node of the code that builds
+values again names (`refuse-rebuilt-reads!`).
 
 A constant computed from a type, `(sizeof T)`, is defined again with it, and
 what reads it is compiled again. A constant that sizes a struct's array is
