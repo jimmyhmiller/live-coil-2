@@ -1,0 +1,6 @@
+(module same)
+(import "coil.primitive" :as primitive)
+;;; A transform over the checked program that gives it back as it was.
+(defn same [(modules Code)] (-> Code)
+  `(do ~@modules))
+(transform-once same)

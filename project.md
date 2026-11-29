@@ -494,8 +494,16 @@ counts as one the edit replaces, so on a system whose `dladdr` does not name a
 program's own functions every such edit waits.
 
 A live function that calls a `defn*` is bound to the one it was compiled with.
-So when a type changes, each live function that reaches the type only through
-`defn*`s is compiled again too (`recheck-through-fixed!`).
+So when a type changes, each `defn*` (or function with a calling convention of
+its own) that depends on it, and each that depends on one of those, is
+defined again from its accepted source, and each live function that reaches
+the type only through them is compiled again too (`recheck-through-fixed!`;
+Jimmy, 2026-11-28). One that no longer compiles against the type refuses the
+edit with Coil's diagnostic: a `defn*` has no cell to pause. A thread running
+one, as its loop, goes on in the code it has: the edit's reply says
+`(restart app.run)` of it (named as the system names the program's own code,
+read as the thread enters its first region). A constant computed from the
+type, `(sizeof T)`, is defined again with it.
 
 A module that imports `live` has each of its functions said, once, on standard
 error, when it runs on a thread that is outside every region and does not

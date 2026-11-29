@@ -273,7 +273,12 @@
    (parked bool)
    (awaits i64)
    (pause i64)
-   (awaited (slice u8))])
+   (awaited (slice u8))
+   ; the functions it runs its regions from, outermost last, read once as it
+   ; enters its first: a thread's loop, which an edit compiles again but which
+   ; goes on in the code it has (`restarts`)
+   (outer (ArrayList Frame))
+   (outer-read bool)])
 
 ;;; `lock` guards every other field. `changed` is notified when an edit's cells
 ;;; are written and whenever the gate is let go, so a thread waiting on a
@@ -433,7 +438,9 @@
                               :parked false
                               :awaits 0
                               :pause 0
-                              :awaited ""))]
+                              :awaited ""
+                              :outer (ArrayList::new [Frame] (alloc/malloc-allocator))
+                              :outer-read false))]
           (when (!= (key-set! (.key g) (primitive/cast (ptr i8) m)) (: 0 i32))
             (panic "live: a thread's place at the gate could not be kept"))
           (push! (field g members) m)
@@ -770,6 +777,64 @@
       0)
     (unlock-gate! g)
     found))
+
+;;; Read, once, the functions the calling thread runs its regions from, M its
+;;; place at the gate: each named as the operating system names the program's
+;;; own code. Code an edit added is not named so, and is not said.
+(defn read-outer! [(g (ptr Gate)) (m (ptr Member))] (-> i64)
+  (let [(mut returns) (primitive/zeroed (array (ptr i8) 64))
+        depth
+          (primitive/cast i64
+                          (backtrace (primitive/cast (ptr (ptr i8)) (mut returns))
+                                     (primitive/cast i32 FRAMES-READ)))
+        image (program-image g)]
+    ; this function's frame and `steady-begin!`'s are the first two
+    (for [i 2 depth]
+      (let [inside (primitive/cast (ptr i8) (- (primitive/cast i64 (get returns i)) 1))
+            (mut info) (primitive/zeroed DlInfo)]
+        (when (and (!= (dladdr inside (mut info)) (: 0 i32))
+                   (= (primitive/cast i64 (.base info)) image)
+                   (!= (primitive/cast i64 (.start info)) 0)
+                   (!= (primitive/cast i64 (.name info)) 0))
+          (let [text (from-cstr (.name info))
+                name (if (and (> (len text) 0) (= (get text 0) 95)) (subslice text 1 (len text)) text)]
+            (push! (field m outer)
+                   (Frame :address (primitive/cast i64 (get returns i))
+                          :site (Program)
+                          :start (primitive/cast i64 (.start info))
+                          :name (kept-text name))))
+          0)))
+    (set! (.outer-read m) true)
+    0))
+
+;;; The functions a thread runs its regions from that the landing edit
+;;; compiles again, as `(restart NAME)` records: such a thread goes on in the
+;;; code it has (Jimmy, 2026-11-28), until the program starts again.
+(defn restarts [] (-> (slice u8))
+  (let [g (gate)
+        e (edit)
+        a (alloc/malloc-allocator)
+        (mut out) (StrBuf::new a)
+        (mut said) (ArrayList::new [(slice u8)] a)]
+    (when (.ready g)
+      (for [i 0 (len (.members g))]
+        (let [m (get (.members g) i)]
+          (for [k 0 (len (.outer m))]
+            (let [frame (elem (field m outer) k)]
+              (when (touched? e frame)
+                (let [name (written-name a (.name frame))
+                      (mut again) false]
+                  (for [j 0 (len said)] (when (= (get said j) name) (set! again true) 0))
+                  (unless (load again)
+                    (push! (mut said) name)
+                    (push-str! (mut out) " (restart ")
+                    (push-str! (mut out) name)
+                    (push-str! (mut out) ")")
+                    0))
+                0)))))
+      0)
+    (free! (mut said))
+    (finish! (mut out))))
 
 ;;; Whether a thread in a blocking call holds what the edit changes.
 (defn any-holding? [(g (ptr Gate))] (-> bool)
@@ -1252,6 +1317,7 @@
           (if (.inside m)
               false
               (do
+                (unless (.outer-read m) (read-outer! g m) 0)
                 (lock-gate! g)
                 (step-in! g m self (Region))
                 (set! (.region m) where)
@@ -2179,9 +2245,12 @@
 ;;; `(repointed GLOBAL)` record for each global the rewrite made a pointer of
 ;;; point where the value it pointed at is now.
 (defn with-repointed [(report (slice u8))] (-> (slice u8))
-  (let [w (walk)]
-    (if (or (= (len (.repointed w)) 0) (< (len report) 2))
-        report
+  (let [w (walk)
+        again (restarts)]
+    (if (or (and (= (len (.repointed w)) 0) (= (len again) 0)) (< (len report) 2))
+        (do
+          (when (> (len again) 0) (alloc/free (alloc/malloc-allocator) again) 0)
+          report)
         (let [a (alloc/malloc-allocator)
               (mut out) (StrBuf::new a)]
           (when (> (len (.told w)) 0) (alloc/free a (.told w)) 0)
@@ -2191,8 +2260,12 @@
             (push-str! (mut out) (if (= (len report) 2) "(repointed " " (repointed "))
             (push-str! (mut out) (get (.repointed w) i))
             (push-str! (mut out) ")"))
+          (push-str! (mut out) (if (and (= (len report) 2) (= (len (.repointed w)) 0))
+                                   (subslice again 1 (len again))
+                                   again))
           (push-str! (mut out) ")")
           (clear! (field w repointed))
+          (when (> (len again) 0) (alloc/free a again) 0)
           (set! (.told w) (finish! (mut out)))
           (.told w)))))
 

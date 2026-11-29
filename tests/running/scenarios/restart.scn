@@ -1,0 +1,32 @@
+;;@ scenario restart.loop: a defn* that depends on a type an edit lays out anew is compiled again from its source, and so is the defn* loop that calls it; the loop a thread is running goes on in the code it has, which the edit says (restart …) of (Jimmy, 2026-11-28; research round 6)
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.time" :as time)
+(import "coil.thread" :as thread)
+(import "coil.var" :use [Var var-static])
+(defstruct Stats [(frames i64)])
+(def stats (var-static Stats (Stats :frames 0)))
+(defn* nap [(ms i64)] (-> i64)
+  (match (time/Duration::millis ms)
+    (Ok [d] (match (time/sleep d) (Ok [_] 0) (Err [_] 0)))
+    (Err [_] 0)))
+(defn* tick [] (-> i64) (set! (.frames (.cell stats)) (+ (.frames (.cell stats)) 1)) 0)
+(defn frames [] (-> i64) (.frames (.cell stats)))
+(defn* run :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (loop (live/steady (tick)) (nap 2))
+  argument)
+(defn start [] (-> i64)
+  (let [(mut t) (primitive/zeroed thread/Thread)]
+    (thread/Thread::spawn (mut t) (primitive/fnptr-of run) (primitive/cast (ptr i8) 0)))
+  0)
+;;@ expect (start) = 0
+;;@ wait
+;;@ edit
+(module app)
+(defstruct Stats [(seen i64 :default 0) (frames i64)])
+(def stats (var-static Stats (Stats :seen 0 :frames 0)))
+;;@ reports (recompiled tick)
+;;@ reports (restart app.run)
+;;@ expect (do (tick) (if (> (frames) 0) 1 0)) = 1

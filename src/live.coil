@@ -3049,6 +3049,55 @@
           0)))
     0))
 
+;;; Each constant of the program that depends on the type TARGET, which this
+;;; edit lays out anew, as `(const N (sizeof T))` does, is defined again from
+;;; its source, in its own module: a constant is what its source says now. What
+;;; reads it is compiled again.
+(defn constants-again! [(l (ptr Lowering))
+                        (entries (ptr Table))
+                        (name Code)
+                        (target Code)
+                        (names (ptr (ArrayList (slice u8))))] (-> i64)
+  (let [owners
+          (match (meta/dependents target)
+            (primitive/Answer [records] records)
+            (primitive/NotInProgram [] `())
+            (primitive/NoProgram [] `()))]
+    (for [i 0 (primitive/code-count owners)]
+      (let [owner (primitive/code-nth (primitive/code-nth owners i) 0)
+            spelled (primitive/code-source owner)]
+        (when (match (primitive/definition-kind owner)
+                (primitive/KindIs [kind] (match kind (primitive/Const [] true) (_ false)))
+                (primitive/KindNotInProgram [] false)
+                (primitive/KindNoProgram [] false))
+          (let [where (primitive/code-str (module-of-name spelled) " " (last-part spelled))
+                key (primitive/code-str "const " where)
+                known (records-get (.roots l) key)]
+            (when (and (entry? known)
+                       (match (get (load (.handled l)) (primitive/code-str "again " key))
+                         (Some [_] false)
+                         (None [] true)))
+              (set! (.handled l) (primitive/code-str "again " key) 1)
+              (let [module (primitive/code-nth known 0)
+                    local (primitive/datum->syntax module (last-part spelled))
+                    form (written-at (primitive/code-nth known 3) name)]
+                (if (same-text? module (.module l))
+                    (do
+                      (primitive/code-list-push! (.out l) `(retire-const ~local))
+                      (primitive/code-list-push! (.out l) form)
+                      (recheck-dependents! l entries owner local names)
+                      0)
+                    (let [(mut there) (lowering-there l module)]
+                      (primitive/code-list-push! (.out there) `(retire-const ~local))
+                      (primitive/code-list-push! (.out there) form)
+                      (recheck-dependents! (mut there) entries owner local names)
+                      (there-done! l (mut there) local)))
+                (primitive/code-list-push! (.report l) `(redefined ~local))
+                0))
+            0))
+        0))
+    0))
+
 ;;; The form of L's edit that defines the global NAME, or `()`.
 (defn submitted-global [(l (ptr Lowering)) (name Code)] (-> Code)
   (let [(mut found) `()]
@@ -3211,9 +3260,47 @@
           (set! (.handled l) key 1)
           (primitive/code-list-push! (.notes l)
                                      `(rt/replaces-named! ~(primitive/code-nth `(~text) 0)))
+          ; it is compiled again from its accepted source, against the types
+          ; as the edit leaves them (Jimmy, 2026-11-28): a thread still
+          ; running it keeps it, and the edit says so (`live.rt/restarts`)
+          (define-fixed-again! l entries owner)
           (recheck-dependents! l entries owner self names)
           (recheck-through-fixed! l entries owner self names)
           0)))
+    0))
+
+;;; Define OWNER, a function that is no cell's (a `defn*`), again from its
+;;; accepted source, in its own module, as the edit's types leave it. One of
+;;; live's own (it names `--`) is written again by what wrote it.
+(defn define-fixed-again! [(l (ptr Lowering)) (entries (ptr Table)) (owner Code)] (-> i64)
+  (let [text (primitive/code-source owner)
+        module-text (module-of-name text)
+        short (last-part text)]
+    (when (and (match (find short "--") (Some [_] false) (None [] true))
+               ; a method is its impl's, declared again with it
+               (match (find text "$") (Some [_] false) (None [] true))
+               ; a live function is compiled again as live functions are
+               (not (entry? (entry-of entries
+                                      (primitive/datum->syntax (.module l) module-text)
+                                      (primitive/datum->syntax (.module l) short)))))
+      (match (primitive/definition-source owner)
+        (primitive/Answer [form]
+                          (let [module (primitive/datum->syntax (.module l) module-text)
+                                name (primitive/datum->syntax module short)]
+                            (if (same-text? module (.module l))
+                                (do
+                                  (primitive/code-list-push! (.out l) `(retire-defn ~name))
+                                  (primitive/code-list-push! (.out l) form)
+                                  0)
+                                (let [(mut there) (lowering-there l module)]
+                                  (primitive/code-list-push! (.out there) `(retire-defn ~name))
+                                  (primitive/code-list-push! (.out there) form)
+                                  (there-done! l (mut there) name)))
+                            (primitive/code-list-push! (.report l) `(recompiled ~name))
+                            0))
+        (primitive/NotInProgram [] 0)
+        (primitive/NoProgram [] 0))
+      0)
     0))
 
 (defn affected! [(l (ptr Lowering)) (names (ptr (ArrayList (slice u8))))] (-> i64)
@@ -3337,7 +3424,8 @@
               target (qualified-symbol name q)]
           (recheck-dependents! l entries target this (mut names))
           (recheck-through-fixed! l entries target this (mut names))
-          (reshape-globals! l entries name target (mut names))))
+          (reshape-globals! l entries name target (mut names))
+          (constants-again! l entries name target (mut names))))
       (for [i 0 (len names)]
         (when (trait-name? l (get names i))
           ; a global that holds a trait object depends on the struct one is
@@ -5279,8 +5367,12 @@
                             t)))
           (for [i 0 (primitive/code-count (state-roots state))]
             (let [r (primitive/code-nth (state-roots state) i)]
+              ; a constant is kept under a key of its own (`lower-const!`)
               (records-put! (mut roots)
-                            (key-of (primitive/code-nth r 0) (primitive/code-nth r 1))
+                            (if (const-form? (primitive/code-nth r 3))
+                                (primitive/code-str "const "
+                                                    (key-of (primitive/code-nth r 0) (primitive/code-nth r 1)))
+                                (key-of (primitive/code-nth r 0) (primitive/code-nth r 1)))
                             r)))
           (for [i 0 (primitive/code-count (state-forms state))]
             (let [k (primitive/code-nth (state-forms state) i)]

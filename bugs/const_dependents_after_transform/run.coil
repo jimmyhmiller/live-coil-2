@@ -1,0 +1,28 @@
+;;; Reproduction: after a transform over the checked program (`transform-once`),
+;;; even one that gives the program back as it was (`same.coil`), the dependents
+;;; of a constant leave out the struct whose array field it sizes again.
+;;;
+;;;     cd bugs/const_dependents_after_transform && COIL_NAMESPACE_ROOTS=. coil run run.coil
+;;;
+;;; prints `N is used by ((app.cap const body))`; without `(import \"same\")` in
+;;; the program it prints `((app.Buf const declaration) (app.cap const body))`.
+(module jdep2)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.jit" :use *)
+(import "coil.io" :use *)
+(defn main [] (-> i64)
+  (let [a (malloc-allocator)
+        (mut session) (jit-session-new a)]
+    (println "compiled {}" (jit-compile! (mut session)
+      "(module app)
+       (import \"same\") (import \"coil.primitive\" :as primitive)
+       (import \"coil.var\" :use [Var var-static])
+       (const N i64 2)
+       (defstruct Buf [(data (array i64 N)) (tag i64)])
+       (def buf (Var :cell (primitive/alloc-static Buf)))
+       (defn cap [] (-> i64) N)"))
+    (let [state (jit-env-current (mut session))]
+      (println "N is used by {}" (jit-env-dependents (mut session) state "app.N" a))
+      (jit-env-release! (mut session) state))
+    (jit-reset! (mut session))
+    0))
