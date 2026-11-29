@@ -2240,6 +2240,16 @@
                        (Some [_] false)
                        (None [] true)))
             (set! (.handled l) (primitive/code-str "twice " (primitive/int->str i)) 1)
+            ; at both, so that neither lands without the other: a sync holds
+            ; each form that does not compile, and would land the first
+            (primitive/report (load found)
+                              (primitive/code-str "live: `"
+                                                  (primitive/code-source (primitive/code-nth f 1))
+                                                  "` is given `"
+                                                  (primitive/code-source (primitive/code-nth f 2))
+                                                  "` twice in this edit: here and again by "
+                                                  (primitive/code-source f)
+                                                  ". Keep the one meant"))
             (primitive/report f
                               (primitive/code-str "live: `"
                                                   (primitive/code-source (primitive/code-nth f 1))
@@ -6325,12 +6335,16 @@
 ;;; lands.
 (defn say-outside! [(modules Code)] (-> i64)
   (let [(mut live) (live-stubs modules)
+        ; the modules whose methods and traits are live: the program's own
+        ; that import `live`, whose impls live makes live
+        (mut lowering) (ArrayList::new [(slice u8)] (malloc-allocator))
         ; the program's own functions that are no cell's, by qualified name,
         ; which a call outside every region runs outside every region too
         (mut fixed) (HashMap::new [(slice u8) Code] (malloc-allocator) (keyops))]
     (for [mi 0 (primitive/code-count modules)]
       (let [m (primitive/code-nth modules mi)]
         (when (own-module? m)
+          (when (lowers? m) (push! (mut lowering) (primitive/code-source (primitive/code-nth m 0))) 0)
           (for [i 1 (primitive/code-count m)]
             (let [f (primitive/code-nth m i)]
               (when (and (primitive/code-list? f)
@@ -6358,15 +6372,28 @@
                   (let [(mut said) (ArrayList::new [(slice u8)] (malloc-allocator))
                         (mut through) (ArrayList::new [(slice u8)] (malloc-allocator))]
                     (for [k (params-at f) (primitive/code-count f)]
-                      (calls-outside! f (primitive/code-nth f k) false (mut live) (mut fixed) (mut said) (mut through)))
+                      (calls-outside! f (primitive/code-nth f k) false (mut live) (mut lowering) (mut fixed) (mut said) (mut through)))
                     (free! (mut said))
                     (free! (mut through))
                     0)
                   0)))
             0))))
     (free! (mut live))
+    (free! (mut lowering))
     (free! (mut fixed))
     0))
+
+;;; Whether ANSWER, what `code-decl` says of a method's call, is a live
+;;; method's: one of a type a module of LOWERING declares, or of a trait one
+;;; declares, called through a trait object, whose impls are live.
+(defn live-method? [(answer primitive/DeclAnswer) (lowering (ptr (ArrayList (slice u8))))] (-> bool)
+  (match answer
+    (primitive/Declared [module _ _ signature]
+                        (or (named? lowering (primitive/code-source module))
+                            (and (= (primitive/code-count signature) 4)
+                                 (named? lowering (module-of-name (primitive/code-source (primitive/code-nth signature 3)))))))
+    (primitive/DeclUnresolved [] false)
+    (primitive/DeclAmbiguous [] false)))
 
 ;;; Warn of each call in F, a form of the function ENTRY, of one of LIVE that
 ;;; is outside every region: INSIDE says whether F is inside one. A call outside
@@ -6376,24 +6403,33 @@
                       (f Code)
                       (inside bool)
                       (live (ptr (ArrayList (slice u8))))
+                      (lowering (ptr (ArrayList (slice u8))))
                       (fixed (ptr (HashMap (slice u8) Code)))
                       (said (ptr (ArrayList (slice u8))))
                       (through (ptr (ArrayList (slice u8))))] (-> i64)
   (when (primitive/code-list? f)
     (cond (let-begun? f "live.rt.steady-begin!")
             (for [i 0 (primitive/code-count f)]
-              (calls-outside! entry (primitive/code-nth f i) true live fixed said through))
+              (calls-outside! entry (primitive/code-nth f i) true live lowering fixed said through))
           (let-begun? f "live.rt.blocking-begin!")
             (for [i 0 (primitive/code-count f)]
-              (calls-outside! entry (primitive/code-nth f i) false live fixed said through))
+              (calls-outside! entry (primitive/code-nth f i) false live lowering fixed said through))
           :else
             (do
               (unless inside
                 (match (primitive/code-decl f)
-                  (primitive/Declared [_ kind name _]
-                                      (let [callee (primitive/code-source name)]
-                                        (when (and (match kind (primitive/FunctionDecl [] true) (_ false))
-                                                   (named? live callee)
+                  (primitive/Declared [_ kind name signature]
+                                      ; a method by its type: `app.Point::bump`
+                                      (let [callee (if (and (match kind (primitive/MethodDecl [] true) (_ false))
+                                                            (>= (primitive/code-count signature) 3))
+                                                       (primitive/code-str (primitive/code-source (primitive/code-nth signature 2))
+                                                                           "::"
+                                                                           (last-part (primitive/code-source name)))
+                                                       (primitive/code-source name))]
+                                        (when (and (or (and (match kind (primitive/FunctionDecl [] true) (_ false))
+                                                            (named? live callee))
+                                                       (and (match kind (primitive/MethodDecl [] true) (_ false))
+                                                            (live-method? (primitive/code-decl f) lowering)))
                                                    (not (named? said callee)))
                                           (push! said callee)
                                           (primitive/warn f
@@ -6410,7 +6446,7 @@
                                                 (unless (named? through callee)
                                                   (push! through callee)
                                                   (for [k (params-at body) (primitive/code-count body)]
-                                                    (calls-outside! entry (primitive/code-nth body k) false live fixed said through))
+                                                    (calls-outside! entry (primitive/code-nth body k) false live lowering fixed said through))
                                                   0))
                                           (None [] 0))
                                         0))
@@ -6418,7 +6454,7 @@
                   (primitive/DeclAmbiguous [] 0))
                 0)
               (for [i 0 (primitive/code-count f)]
-                (calls-outside! entry (primitive/code-nth f i) inside live fixed said through))
+                (calls-outside! entry (primitive/code-nth f i) inside live lowering fixed said through))
               0))
     0)
   0)

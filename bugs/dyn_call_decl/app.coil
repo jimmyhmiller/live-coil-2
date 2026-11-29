@@ -1,0 +1,20 @@
+;;; Reproduction: `code-decl` of a trait method's call through a trait object
+;;; answers DeclUnresolved; the call on the struct itself answers the method.
+;;;
+;;;     cd bugs/dyn_call_decl && COIL_NAMESPACE_ROOTS=. coil check app.coil
+;;;
+;;; warns `code-decl of (go d): unresolved`, where the call on the struct,
+;;; `(go p)`, answers `app.go ([(ptr app.Point)] i64 app.Point app.Steps)`.
+;;; Expected for `(go d)` the trait's method: `go` of `app.Steps`, its owner the
+;;; trait object's type.
+(module app)
+(import "look")
+(import "coil.primitive" :as primitive)
+(defstruct Point [(x i64)])
+(deftrait Steps [Self] (go [(s (ptr Self))] (-> i64)))
+(impl Steps Point (go [(s (ptr Point))] (-> i64) (.x s)))
+(defn through [(p (ptr Point))] (-> i64)
+  (let [d (primitive/make-dyn Steps p)]
+    (go d)))
+(defn direct [(p (ptr Point))] (-> i64) (go p))
+(defn main [] (-> i64) 0)

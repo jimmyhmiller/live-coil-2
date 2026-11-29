@@ -479,8 +479,10 @@ What the program has to do for that to be sound:
   region, directly, inside `live/blocking`, or through a `defn*` of the
   program's that it calls between regions, is warned of as the program is
   built and by `coil check`: `live: `app.step` is live, and `work` (a
-  thread's entry or a callback…) calls it outside every region`. Edits still
-  land (Jimmy, 2026-11-29).
+  thread's entry or a callback…) calls it outside every region`. A live
+  method counts as a live function (`app.Point::bump`). A trait's method
+  called through a trait object is not warned of yet: Coil does not say what
+  such a call reaches (filed). Edits still land (Jimmy, 2026-11-29).
 - A thread does not block for long inside a region. `(live/blocking BODY…)`
   leaves the region for BODY, a call that calls nothing of the program's.
   Blocking between two regions costs nothing and holds nothing up.
@@ -525,8 +527,8 @@ may read a global the edit leaves as it is. One that reads a global the edit
 builds again is refused: until that global's own values are carried into
 its new cell, the cell holds what its initializer says, in an order the
 edit's forms set (research rounds 8 and 10). Two for one member in one edit,
-as two migration files would give, are refused: which was meant is not
-live's to choose. The compiler says what each node of the code that builds
+as two migration files would give, are refused, at both: which was meant is
+not live's to choose, and a sync holds both files. The compiler says what each node of the code that builds
 values again names (`refuse-rebuilt-reads!`).
 
 A constant computed from a type, `(sizeof T)`, is defined again with it, and

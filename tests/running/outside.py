@@ -13,6 +13,7 @@ Each program is built with its state, as a live program is, and checked:
 - one that calls it between regions, through a `defn*` of the program's:
   warned of, at the call in that `defn*`;
 - one that calls it inside `live/blocking`, which leaves the region: warned of;
+- one that calls a live method with no region: warned of, naming the method;
 - one that calls it inside `live/steady`: not warned of.
 
 A warning is not an error: each builds. Exit 0 when all hold.
@@ -66,6 +67,12 @@ PROGRAMS = {
   (loop (live/steady (live/blocking (do (nap 1) (step)))) (nap 1))
   argument)
 """, True),
+    "a live method called with no region": ("""
+(impl Point (bump [(p (ptr Point))] (-> i64) (step)))
+(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (loop (Point::bump (.cell kept)) (nap 1))
+  argument)
+""", "live: `app.Point::bump` is live"),
     "a call inside live/steady": ("""
 (defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
   (loop (live/steady (step)) (nap 1))
@@ -94,17 +101,20 @@ def main() -> int:
             print(f"     {seen[-1500:]}")
             failures.append(what)
 
-    for what, (body, warned) in PROGRAMS.items():
+    for what, (body, expected) in PROGRAMS.items():
         source = HEAD + body
+        # True: the warning of `step`; a text: a warning that starts so
+        warned = expected is not False
+        wanted = WARNING if expected is True else (expected or WARNING)
         built = compile_with(source, ["build", "app.coil", "-o", "app", "--emit-state", "app.state"])
         said = built.stdout + built.stderr
         check(f"{what}: builds", built.returncode == 0, said)
         check(f"{what}: {'is' if warned else 'is not'} warned of as it is built",
-              (WARNING in said) == warned, said)
+              (wanted in said) == warned, said)
         looked = compile_with(source, ["check", "app.coil"])
         said = looked.stdout + looked.stderr
         check(f"{what}: {'is' if warned else 'is not'} warned of by `coil check`",
-              looked.returncode == 0 and (WARNING in said) == warned, said)
+              looked.returncode == 0 and (wanted in said) == warned, said)
     print(f"outside: {len(failures)} failed")
     return 1 if failures else 0
 
