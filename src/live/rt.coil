@@ -91,6 +91,7 @@
         walk-rewrite!
         walk-end!
         walking-root!
+        migration-reaches!
         refusal
         refusal-address-of-program
         refusal-length-of-program
@@ -121,6 +122,8 @@
         uncovered!
         arm!
         set-notice!
+        set-stop!
+        running!
         last-report
         held
         answer-text
@@ -274,7 +277,10 @@
    (parked bool)
    (awaits i64)
    (pause i64)
-   (awaited (slice u8))])
+   (awaited (slice u8))
+   ; what the thread runs for a client, an expression, as the nREPL server
+   ; keeps it, or null: a call of a paused function ends it (`stop-of`)
+   (running (ptr i8))])
 
 ;;; `lock` guards every other field. `changed` is notified when an edit's cells
 ;;; are written and whenever the gate is let go, so a thread waiting on a
@@ -307,6 +313,8 @@
    (strays (ArrayList (slice u8)))
    ; what tells a client that its edit waits, or null
    (notice (ptr i8))
+   ; what ends an expression that calls a paused function, or null
+   (stop (ptr i8))
    ; where the program's own code is loaded: what tells its functions from
    ; the system's
    (image i64)])
@@ -434,7 +442,8 @@
                               :parked false
                               :awaits 0
                               :pause 0
-                              :awaited ""))]
+                              :awaited ""
+                              :running (primitive/cast (ptr i8) 0)))]
           (when (!= (key-set! (.key g) (primitive/cast (ptr i8) m)) (: 0 i32))
             (panic "live: a thread's place at the gate could not be kept"))
           (push! (field g members) m)
@@ -488,6 +497,23 @@
 (defn set-notice! [(f (fnptr (cc/C) [(ptr u8) i64] i64))] (-> i64)
   (set! (.notice (ready-gate)) (primitive/cast (ptr i8) f))
   0)
+
+;;; F ends the expression a thread runs for a client when it calls a paused
+;;; function: it is given what the thread runs (`running!`) and why, the text
+;;; and its length, answers the client, and ends the thread. It does not
+;;; return.
+(defn set-stop! [(f (fnptr (cc/C) [(ptr i8) (ptr u8) i64] i64))] (-> i64)
+  (set! (.stop (ready-gate)) (primitive/cast (ptr i8) f))
+  0)
+
+;;; The calling thread runs RUNNING, an expression a client sent, until it
+;;; says null: one that calls a paused function is ended (`set-stop!`).
+(defn running! [(running (ptr i8))] (-> i64)
+  (let [g (ready-gate)
+        m (member g)]
+    (lock-gate! g)
+    (set! (.running m) running)
+    (unlock-gate! g)))
 
 ;;; What M has of G. Called with the lock held.
 (defn hold [(g (ptr Gate)) (m (ptr Member)) (self i64)] (-> Hold)
@@ -1402,7 +1428,16 @@
 ;;; one, each holding what it held, as a thread in a blocking call is
 ;;; (`blocking-begin!`): an edit that lays out anew what they hold waits for it
 ;;; (ruling 6), and one that also defines NAME again lands NAME first (ruling 3).
-(defn await-redefinition [(cell (ptr (ptr i8))) (pause (ptr i8)) (name (slice u8))] (-> i64)
+;;;
+;;; A thread that runs an expression a client sent does not wait: the
+;;; function's redefinition is the client's to send, and the client waits for
+;;; the expression's value. It lets go of what it has, and its expression is
+;;; ended with RECORD, what the edit that paused the function said of it,
+;;; `(paused f "why")` (Jimmy, 2026-11-29).
+(defn await-redefinition [(cell (ptr (ptr i8)))
+                          (pause (ptr i8))
+                          (name (slice u8))
+                          (record (slice u8))] (-> i64)
   (let [g (ready-gate)
         self (thread/current-id)
         m (member g)
@@ -1411,6 +1446,10 @@
           (primitive/cast i64
                           (backtrace (primitive/cast (ptr (ptr i8)) (mut returns))
                                      (primitive/cast i32 FRAMES-READ)))]
+    (when (and (!= (primitive/cast i64 (.running m)) 0)
+               (!= (primitive/cast i64 (.stop g)) 0)
+               (= (primitive/cast i64 (primitive/load cell)) (primitive/cast i64 pause)))
+      (stop-expression! g m name record))
     (lock-gate! g)
     (let [h (hold g m self)
           (mut out) false]
@@ -1473,6 +1512,42 @@
         (wake! g)
         0))
     (unlock-gate! g)))
+
+;;; End the expression the calling thread, M, runs for a client: it called
+;;; NAME, which is paused, as RECORD says. It lets go of the program, or of
+;;; its region, and of what it holds in a blocking call, so nothing waits for
+;;; the thread, and the server answers the client and ends it.
+(defn stop-expression! [(g (ptr Gate)) (m (ptr Member)) (name (slice u8)) (record (slice u8))]
+  (-> i64)
+  (let [a (alloc/malloc-allocator)
+        (mut why) (StrBuf::new a)
+        running (.running m)]
+    (push-str! (mut why) "live: the expression called `")
+    (push-str! (mut why) name)
+    (push-str! (mut why) "`, which is paused: ")
+    (push-str! (mut why) record)
+    (push-str! (mut why) "\n  A thread of the program would wait there for `")
+    (push-str! (mut why) name)
+    (push-str! (mut why) "` to be defined again; an expression is stopped instead, and what it did before the call stays done. Define `")
+    (push-str! (mut why) name)
+    (push-str! (mut why) "` again, then send the expression again.")
+    (lock-gate! g)
+    (step-out! g m (hold g m (thread/current-id)))
+    (when (.blocked m)
+      (set! (.blocked m) false)
+      (set! (.blocked g) (- (.blocked g) 1))
+      0)
+    (drop-frames! m)
+    (set! (.running m) (primitive/cast (ptr i8) 0))
+    (wake! g)
+    (unlock-gate! g)
+    (let [text (finish! (mut why))]
+      (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr i8) (ptr u8) i64] i64)
+                                          (.stop g))
+                          running
+                          (data text)
+                          (len text)))
+    (panic "live: an expression that called a paused function went on")))
 
 ; ---- values across a type edit ----------------------------------------------------
 ; An edit that changes a struct or a sum lays it out anew, so every value of it
@@ -1856,8 +1931,9 @@
 ;;; The walk of the landing edit: MODE 0 when none is under way, 1 while it
 ;;; surveys and checks, 2 while it rewrites. ROOT names the global being
 ;;; walked, for what is said of it. A pointer that refuses the edit is said in
-;;; STALE; ANSWERED says the edit has a migration of its own, and UNREACHED
-;;; the tags of the types it says no such pointer is read through.
+;;; STALE; ANSWERED says the edit has a migration of its own, REACHED the
+;;; globals its migrations use, and UNREACHED the tags of the types it says no
+;;; such pointer is read through.
 (defstruct Walk
   [(ready bool)
    (mode i64)
@@ -1870,6 +1946,7 @@
    (stale StrBuf)
    (refused bool)
    (answered bool)
+   (reached (ArrayList (slice u8)))
    (unreached (ArrayList i64))
    (refusal (slice u8))
    ; the globals the rewrite made a pointer of point elsewhere, each once
@@ -1888,6 +1965,7 @@
       (set! (.found w) (ArrayList::new [Found] (alloc/malloc-allocator)))
       (set! (.stale w) (StrBuf::new (alloc/malloc-allocator)))
       (set! (.unreached w) (ArrayList::new [i64] (alloc/malloc-allocator)))
+      (set! (.reached w) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
       (set! (.repointed w) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
       (set! (.later w) (ArrayList::new [Later-free] (alloc/malloc-allocator)))
       (set! (.told w) "")
@@ -1902,6 +1980,7 @@
     (clear! (field w spans))
     (clear! (field w found))
     (clear! (field w unreached))
+    (clear! (field w reached))
     (clear! (field w repointed))
     (free! (field w stale))
     (set! (.stale w) (StrBuf::new (alloc/malloc-allocator)))
@@ -1916,6 +1995,29 @@
 (defn answered! [] (-> i64)
   (set! (.answered (walk)) true)
   0)
+
+;;; The globals the landing edit's migrations use, themselves or through what
+;;; they call, one to a line, as the compiler says (`live` writes NAMES once
+;;; the edit is checked): what they can build again. Each is a name the
+;;; program keeps, as `walking-root!` is given.
+(defn migration-reaches! [(names (slice u8))] (-> i64)
+  (let [w (walk)
+        (mut from) 0]
+    (for [i 0 (+ (len names) 1)]
+      (when (or (= i (len names)) (= (get names i) 10))
+        (when (> i (load from))
+          (push! (field w reached) (subslice names (load from) i))
+          0)
+        (set! from (+ i 1))
+        0))
+    0))
+
+;;; Whether a migration of the landing edit uses ROOT, a global.
+(defn reached? [(w (ptr Walk)) (root (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (len (.reached w))]
+      (when (= (get (.reached w) i) root) (set! found true) 0))
+    (load found)))
 
 ;;; The landing edit says no pointer to a T in memory live does not build again
 ;;; is read afterwards (`live/unreached`).
@@ -2400,12 +2502,15 @@
 ;;; A library's value keeps COUNT-AT's count of values of T, a type the landing
 ;;; edit lays out anew, where live does not build them again (a map whose keys
 ;;; change): while the survey reads what the program held, any refuses the
-;;; edit unless the edit says how (ruling 2).
+;;; edit unless the edit says how (ruling 2): with a migration that uses the
+;;; global the map is in, which can build it again, or `live/unreached`. A
+;;; migration that does not use it leaves the map as it was, whose keys are
+;;; found by bytes they no longer have.
 (defn counted-behind! [(T Repoint)] [(count-at (ptr u8)) (what (slice u8))] (-> i64)
   (let [w (walk)]
     (when (and (= (.mode w) 1)
                (> (primitive/load (primitive/cast (ptr i64) count-at)) 0)
-               (not (.answered w))
+               (not (and (.answered w) (reached? w (.root w))))
                (let [(mut said) false]
                  (for [k 0 (len (.unreached w))]
                    (when (= (get (.unreached w) k) (tag-of [T])) (set! said true) 0))
@@ -2415,7 +2520,15 @@
         (push-str! (mut b) what)
         (push-str! (mut b) " whose keys are of ")
         (push-str! (mut b) (named (Of [T])))
-        (push-str! (mut b) ", which the edit lays out anew: a map finds a key by its bytes and its hash, and live does not build its entries again. Say how in a (live/migrate …) of the edit, which builds the map again, or say none is read again with (live/unreached ")
+        (push-str! (mut b) ", which the edit lays out anew: a map finds a key by its bytes and its hash, and live does not build its entries again. ")
+        (when (.answered w)
+          (push-str! (mut b) "The edit's (live/migrate …) does not use `")
+          (push-str! (mut b) (.root w))
+          (push-str! (mut b) "`, itself or through what it calls, so it does not build the map again. ")
+          0)
+        (push-str! (mut b) "Say how in a (live/migrate …) of the edit that builds the map again from `")
+        (push-str! (mut b) (.root w))
+        (push-str! (mut b) "`, or say none is read again with (live/unreached ")
         (push-str! (mut b) (named (Of [T])))
         (push-str! (mut b) ")")
         (stale! (str (load b)))

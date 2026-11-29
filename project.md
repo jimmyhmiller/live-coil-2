@@ -366,6 +366,16 @@ a pointer it finds cannot be placed (ruling 2):
 A `live/migrate` answers only for the first; for the others the pointer is
 pointed elsewhere first (an expression can), or the map's entry taken out.
 
+A map whose keys are of a type the edit lays out anew is not built again:
+its entries are where their hash, of bytes they no longer have, says. One
+that holds any refuses the edit unless the edit says none is read again
+(`live/unreached`), or has a `live/migrate` that uses the global the map is
+in, itself or through what it calls, as the compiler says (`code-decl` in the
+migration, `coil.meta/dependents` up from the global, and a function the same
+edit defines as it is checked). A migration that does not use it would leave
+the map as it was, its lookups missing (Jimmy, 2026-11-29, after research
+round 14).
+
 What live cannot see by type it does not find, and the edit lands (Jimmy,
 2026-11-28): a pointer in bytes (a `(ptr u8)` buffer, an integer, a cast), of
 which an edit that lays out anew a struct some pointer cast of the program
@@ -588,6 +598,15 @@ that lays out anew what those functions hold:
 
 A woken thread goes back into its region ahead of an edit that waits, as one
 back from a blocking call does.
+
+An expression a client sends that calls a paused function does not wait
+(Jimmy, 2026-11-29, against A1's "parks the calling thread", which stays the
+rule for the program's threads): the redefinition is the client's to send,
+and the client waits for the expression. It lets go of the program, it is
+answered `eval-error` with `ex` `paused` and `err` saying the function and
+the record the edit that paused it gave, `(paused g "why")`, and its thread
+ends there (`pthread_exit`). What it did before the call stays done. What it
+held that live does not know of, a lock of the program's, it holds for good.
 
 Not done: a library's functions that run outside its callbacks (Veneer's
 event loop itself) run outside every region.

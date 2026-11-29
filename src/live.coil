@@ -1461,8 +1461,10 @@
     (primitive/code-list-push! (.migrations l)
                                `(rt/migration! (primitive/fnptr-of ~name)))
     (primitive/code-list-push! (.leftovers l) `(~(.module l) defn ~name))
-    ; it says itself what what points at the values it builds again is
+    ; it says itself what what points at the values it builds again is, and
+    ; the globals it uses are what it can build again (`migration-reach`)
     (primitive/code-list-push! (.notes l) `(rt/answered!))
+    (primitive/code-list-push! (.notes l) `(rt/migration-reaches! ~(reach-placeholder)))
     (primitive/code-list-push! (.report l) `(migrated))
     0))
 
@@ -4856,6 +4858,11 @@
 (defn report-placeholder [] (-> (slice u8))
   "<live report>")
 
+;;; The text an edit's migrations are lowered with where they say the globals
+;;; they use; the transform over the checked program puts those there.
+(defn reach-placeholder [] (-> (slice u8))
+  "<live reach>")
+
 ;;; M with each live definition lowered and its transaction entry made the cell
 ;;; updates.
 ;;; What the entry of an edit that lays values out anew says of itself before
@@ -5883,8 +5890,9 @@
 ;;; F, the checked definition of an implementation, as a pause: it parks the
 ;;; calling thread until the cell of the live function E holds something else,
 ;;; then calls what it holds (A1). It has F's signature, so it is a function the
-;;; cell may hold.
-(defn pause-of [(f Code) (e Code)] (-> Code)
+;;; cell may hold. RECORD is what the edit says of it, `(paused f "why")`,
+;;; which an expression a client sent that calls it is ended with.
+(defn pause-of [(f Code) (e Code) (record Code)] (-> Code)
   (let [implementation (primitive/code-nth f 1)
         source (entry-source e)
         instance (instance-of source)
@@ -5895,20 +5903,26 @@
         (do
           (rt/await-redefinition (~(entry-cell e) ~@instance)
                                  ~(code-of implementation source)
-                                 ~(type-text (entry-module e) (entry-name e)))
+                                 ~(type-text (entry-module e) (entry-name e))
+                                 ~(primitive/code-nth `(~(primitive/code-source record)) 0))
           ~(call-through (entry-cell e) implementation source params)))))
 
 ;;; F with the report's placeholder replaced by TEXT, a string.
 (defn with-report [(f Code) (text Code)] (-> Code)
+  (with-placeholder f (report-placeholder) text))
+
+;;; F with each string PLACEHOLDER replaced by TEXT, a string.
+(defn with-placeholder [(f Code) (placeholder (slice u8)) (text Code)] (-> Code)
   (cond (and (primitive/code-string? f)
-             (= (primitive/code-str f) (report-placeholder)))
+             (= (primitive/code-str f) placeholder))
           text
         (primitive/code-list? f)
           (let [out (primitive/code-list-new)]
             (for [i 0 (primitive/code-count f)]
               (primitive/code-list-push! out
-                                         (with-report (primitive/code-nth f i)
-                                                      text)))
+                                         (with-placeholder (primitive/code-nth f i)
+                                                           placeholder
+                                                           text)))
             (primitive/code-list-like f (primitive/code-list-done out)))
         :else f))
 
@@ -6253,6 +6267,113 @@
           0))
     0))
 
+;;; Push to DIRECT each global F, a checked form, or a form inside it, names,
+;;; and to CALLEES each function one of them calls, as the compiler resolves
+;;; each node (`code-decl`): the name a call of it resolves to.
+(defn uses! [(f Code)
+             (direct (ptr (ArrayList (slice u8))))
+             (callees (ptr (ArrayList (slice u8))))] (-> i64)
+  (let [global (global-named f)]
+    (when (and (> (len global) 0) (not (named? direct global)))
+      (push! direct global)
+      0)
+    (when (primitive/code-list? f)
+      ; the field a `primitive/field` names is no global, though a global of
+      ; that name resolves there (filed for Coil)
+      (let [field-at
+              (match (primitive/code-decl f)
+                (primitive/Declared [_ kind name _]
+                                    (do
+                                      (match kind
+                                        (primitive/FunctionDecl []
+                                                                (let [callee (primitive/code-source name)]
+                                                                  (unless (named? callees callee)
+                                                                    (push! callees callee)
+                                                                    0)
+                                                                  0))
+                                        (_ 0))
+                                      (if (= (primitive/code-source name) "coil.primitive.field") 2 -1)))
+                (primitive/DeclUnresolved [] -1)
+                (primitive/DeclAmbiguous [] -1))]
+        (for [i 0 (primitive/code-count f)]
+          (unless (= i field-at)
+            (uses! (primitive/code-nth f i) direct callees)
+            0)))
+      0)
+    0))
+
+;;; The globals the edit's migrations (`live/migrate`) use, themselves or
+;;; through what they call, one to a line, as a string: each of ROOTS (the
+;;; program's globals, `state-roots`) a migration names, or that a function
+;;; one calls depends on, however far down, as the compiler says
+;;; (`callers-of`). A function this submission defines is looked into as it
+;;; is checked. It is what a migration can build again, which the survey asks
+;;; of a map whose keys the edit changes (ruling 2): one whose migrations do
+;;; not use the global the map is in leaves the map as it was.
+(defn migration-reach [(t (ptr Table)) (modules Code) (roots Code)] (-> Code)
+  (let [(mut direct) (ArrayList::new [(slice u8)] (malloc-allocator))
+        (mut callees) (ArrayList::new [(slice u8)] (malloc-allocator))
+        (mut any) false
+        (mut out) (StrBuf::new (malloc-allocator))]
+    (for [mi 0 (primitive/code-count modules)]
+      (let [m (primitive/code-nth modules mi)]
+        (for [i 1 (if (own-module? m) (primitive/code-count m) 1)]
+          (let [f (primitive/code-nth m i)]
+            (when (migration-function? f)
+              (set! any true)
+              (uses! f (mut direct) (mut callees))
+              0)))))
+    ; what it calls that this submission defines, as it is checked
+    (let [(mut at) 0]
+      (loop (if (>= (load at) (len callees))
+                (break)
+                (let [callee (get callees (load at))
+                      module (module-of-name callee)
+                      short (last-part callee)]
+                  (set! at (+ (load at) 1))
+                  (for [mi 0 (primitive/code-count modules)]
+                    (let [m (primitive/code-nth modules mi)]
+                      (when (and (own-module? m)
+                                 (= (primitive/code-source (primitive/code-nth m 0)) module))
+                        (for [i 1 (primitive/code-count m)]
+                          (let [f (primitive/code-nth m i)]
+                            (when (and (primitive/code-list? f)
+                                       (>= (primitive/code-count f) 2)
+                                       (or (= (primitive/code-source (primitive/code-nth f 0)) "defn")
+                                           (= (primitive/code-source (primitive/code-nth f 0)) "defn*"))
+                                       (= (primitive/code-source (primitive/code-nth f 1)) short))
+                              (uses! f (mut direct) (mut callees))
+                              0)))
+                        0)))
+                  0))))
+    (when (and (load any) (> (primitive/code-count modules) 0))
+      (let [anchor (primitive/code-nth (primitive/code-nth modules 0) 0)]
+        (for [i 0 (primitive/code-count roots)]
+          (let [r (primitive/code-nth roots i)
+                global (primitive/code-source (qualified (primitive/code-nth r 0) (primitive/code-nth r 1)))
+                reached
+                  (or (named? (mut direct) global)
+                      (let [(mut start) (ArrayList::new [(slice u8)] (malloc-allocator))]
+                        (push! (mut start) global)
+                        (let [(mut way) (callers-of t (load start) `() anchor)
+                              (mut hit) false]
+                          (for [k 0 (len callees)]
+                            (match (get way (get callees k))
+                              (Some [_] (do (set! hit true) 0))
+                              (None [] 0)))
+                          (free! (mut way))
+                          (load hit))))]
+            (when reached
+              (push-str! (mut out) global)
+              (push-str! (mut out) "\n")
+              0)))
+        0))
+    (free! (mut direct))
+    (free! (mut callees))
+    (let [text (primitive/code-str (str (load out)))]
+      (free! (mut out))
+      (primitive/code-nth `(~text) 0))))
+
 ;;; The paused functions of X, and those of Y it does not have.
 (defn union-paused [(x Code) (y Code)] (-> Code)
   (let [out (primitive/code-list-new)]
@@ -6272,11 +6393,24 @@
 ;;; program's live functions.
 (defn callers-of-paused [(t (ptr Table)) (paused Code) (anchor Code)]
   (-> (HashMap (slice u8) (slice u8)))
-  (let [(mut way) (HashMap::new [(slice u8) (slice u8)] (malloc-allocator) (keyops))
-        (mut queue) (ArrayList::new [(slice u8)] (malloc-allocator))
-        (mut at) 0]
+  (let [(mut queue) (ArrayList::new [(slice u8)] (malloc-allocator))]
     (for [i 0 (primitive/code-count paused)]
       (push! (mut queue) (primitive/code-source (primitive/code-nth (primitive/code-nth paused i) 2))))
+    (callers-of t queue paused anchor)))
+
+;;; What depends on one of QUEUE's definitions (their names as the compiler
+;;; has them), however far up, through the functions that call what does:
+;;; each such function by its name (the name a call of it resolves to), to the
+;;; name of what it depends on on the way. One of PAUSED is not gone up
+;;; through. Takes QUEUE, and frees it.
+(defn callers-of [(t (ptr Table))
+                  (queue-in (ArrayList (slice u8)))
+                  (paused Code)
+                  (anchor Code)]
+  (-> (HashMap (slice u8) (slice u8)))
+  (let [(mut way) (HashMap::new [(slice u8) (slice u8)] (malloc-allocator) (keyops))
+        (mut queue) queue-in
+        (mut at) 0]
     (loop
       (if (>= (load at) (len queue))
           (break)
@@ -6959,7 +7093,8 @@
                                                        (pause-of f
                                                                  (entry-of (mut table)
                                                                            module
-                                                                           key)))))))))
+                                                                           key)
+                                                                 `(paused ~name ~@error)))))))))
             (primitive/code-list-push! pending (primitive/code-list-done forms))))
         ; what runs as the edit lands may not wait on a paused function: it
         ; would wait with the program held, or with nothing left to redefine it
@@ -7001,10 +7136,13 @@
         (let [done (primitive/code-list-done pending)
               words (primitive/code-source (primitive/code-list-done report))
               text (primitive/code-nth `(~words) 0)]
-          (let [dropped (primitive/code-list-done undeferred)]
+          (let [dropped (primitive/code-list-done undeferred)
+                reach (migration-reach (mut table) modules (state-roots state))]
             (for [mi 0 (primitive/code-count done)]
               (primitive/code-list-push! out
-                                         (without-deferrals (with-report (primitive/code-nth done mi) text)
+                                         (without-deferrals (with-placeholder (with-report (primitive/code-nth done mi) text)
+                                                                              (reach-placeholder)
+                                                                              reach)
                                                             dropped))))
           (table-free! (mut table))
           (free! (mut seen))

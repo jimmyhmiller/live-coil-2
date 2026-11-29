@@ -133,6 +133,13 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# An expression that calls a paused function is answered `paused`, not left
+# waiting; a thread of the program still waits.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/paused_eval.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # Memory across many edits: a function defined again keeps what it costs
 # bounded; a type laid out anew is held to a budget until Coil gives back the
 # instances made at its retired versions.

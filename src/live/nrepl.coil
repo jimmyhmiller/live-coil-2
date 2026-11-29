@@ -436,17 +436,38 @@
    (session (slice u8))
    (ns (slice u8))
    ; the function the expression was compiled as
-   (name (slice u8))])
+   (name (slice u8))
+   ; what it writes its value to
+   (out StrBuf)])
 
 (defn run-expression [(argument (ptr i8))] (-> (ptr i8))
-  (let [a (alloc/malloc-allocator)
-        run (primitive/cast (ptr Running) argument)
-        (mut out) (StrBuf::new a)]
+  (let [run (primitive/cast (ptr Running) argument)]
+    (rt/running! argument)
     (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr StrBuf)] i64)
                                         (.code run))
-                        (mut out))
-    (answer! (.connection run) (.id run) (.session run) (.ns run) (str (load out)))
-    (free! (mut out))
+                        (field run out))
+    (rt/running! (primitive/cast (ptr i8) 0))
+    (answer! (.connection run) (.id run) (.session run) (.ns run) (str (load (field run out))))
+    (ran! run)
+    (primitive/cast (ptr i8) 0)))
+
+;;; The expression RUNNING, a `Running`, called a paused function, which a
+;;; thread of the program would wait on: it is refused as `paused`, with WHY,
+;;; the text and its length, and its thread ends there (Jimmy, 2026-11-29).
+;;; What it did before the call stays done.
+(defn stop-run :cc (cc/C) [(running (ptr i8)) (why (ptr u8)) (length i64)] (-> i64)
+  (let [run (primitive/cast (ptr Running) running)]
+    (refuse! (.connection run) (.id run) (.session run) "paused" (slice::new why length))
+    (alloc/free (alloc/malloc-allocator) (slice::new why length))
+    (ran! run)
+    (pthread_exit (primitive/cast (ptr i8) 0))
+    0))
+
+;;; What RUN, an expression, holds once it has run or been stopped: its
+;;; client, and the function it was compiled as, which the next submission to
+;;; its module retires.
+(defn ran! [(run (ptr Running))] (-> i64)
+  (let [a (alloc/malloc-allocator)]
     (release! (.connection run))
     ; the function has run: the next submission to its module retires it
     (let [s (server)]
@@ -455,10 +476,11 @@
       (push! (mut (.finished s)) (.name run))
       (must "live.nrepl: the session's lock could not be released"
             (unlock! (field s lock))))
+    (free! (field run out))
     (alloc/free a (.id run))
     (alloc/free a (.session run))
     (alloc/free [Running] a (slice::new run 1))
-    (primitive/cast (ptr i8) 0)))
+    0))
 
 ;;; `(retire-defn NAME)` for each expression that has run in the module NS,
 ;;; which a submission carries so they are no longer defined. They stay on the
@@ -839,7 +861,8 @@
                         :id (copy id)
                         :session (copy session)
                         :ns (copy ns)
-                        :name (copy name)))
+                        :name (copy name)
+                        :out (StrBuf::new a)))
         (mut worker) (primitive/zeroed thread/Thread)]
     (retain! c)
     (when (!= (thread/Thread::spawn (mut worker)
@@ -2366,6 +2389,7 @@
           (unlock! (field s lock)))))
 
 (extern pthread_detach :cc (cc/C) [(ptr i8)] (-> i32))
+(extern pthread_exit :cc (cc/C) [(ptr i8)] (-> i32))
 
 ; ---- functions compiled when they are called -------------------------------------------
 
@@ -2743,6 +2767,7 @@
     (rt/ready-gate)
     (rt/set-realizer! (primitive/fnptr-of realize))
     (rt/set-notice! (primitive/fnptr-of notice))
+    (rt/set-stop! (primitive/fnptr-of stop-run))
     ; from here an edit can land: the program's threads run it inside regions
     (rt/arm!)
     (let [(mut worker) (primitive/zeroed thread/Thread)]
