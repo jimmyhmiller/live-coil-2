@@ -561,6 +561,18 @@
                                       `Code))
               (not (takes-code? (primitive/code-nth f at)))))))
 
+;;; Whether F is a `defn` that takes or returns Code: a macro, or a function
+;;; macros call, which the compiler runs as it expands, not the program.
+(defn code-defn? [(f Code)] (-> bool)
+  (and (reload/rr-defn? f)
+       (primitive/code-eq (primitive/code-nth f 0) `defn)
+       (let [at (params-at f)]
+         (and (< (+ at 1) (primitive/code-count f))
+              (primitive/code-vector? (primitive/code-nth f at))
+              (primitive/code-list? (primitive/code-nth f (+ at 1)))
+              (or (primitive/code-eq (primitive/code-nth (primitive/code-nth f (+ at 1)) 1) `Code)
+                  (takes-code? (primitive/code-nth f at)))))))
+
 (defn commit-marker? [(x Code)] (-> bool)
   (and (primitive/code-list? x)
        (= (primitive/code-count x) 1)
@@ -2973,6 +2985,8 @@
                                                                            (primitive/code-source (qualified (.module l)
                                                                                                              before))))))
     (recheck-dependents! l entries (qualified (.module l) name) name names)
+    ; a `defn*` that reads it reads the cell it had: it is defined again
+    (recheck-through-fixed! l entries (qualified (.module l) name) name names)
     0))
 
 ;;; Lower F, a global.
@@ -3086,12 +3100,14 @@
                       (primitive/code-list-push! (.out l) `(retire-const ~local))
                       (primitive/code-list-push! (.out l) form)
                       (recheck-dependents! l entries owner local names)
+                      (recheck-through-fixed! l entries owner local names)
                       0)
                     (let [(mut there) (lowering-there l module)]
                       (primitive/code-list-push! (.out there) `(retire-const ~local))
                       (primitive/code-list-push! (.out there) form)
                       (recheck-dependents! (mut there) entries owner local names)
-                      (there-done! l (mut there) local)))
+                      (there-done! l (mut there) local)
+                      (recheck-through-fixed! l entries owner local names)))
                 (primitive/code-list-push! (.report l) `(redefined ~local))
                 0))
             0))
@@ -3263,7 +3279,7 @@
           ; it is compiled again from its accepted source, against the types
           ; as the edit leaves them (Jimmy, 2026-11-28): a thread still
           ; running it keeps it, and the edit says so (`live.rt/restarts`)
-          (define-fixed-again! l entries owner)
+          (define-fixed-again! l entries owner names)
           (recheck-dependents! l entries owner self names)
           (recheck-through-fixed! l entries owner self names)
           0)))
@@ -3272,7 +3288,10 @@
 ;;; Define OWNER, a function that is no cell's (a `defn*`), again from its
 ;;; accepted source, in its own module, as the edit's types leave it. One of
 ;;; live's own (it names `--`) is written again by what wrote it.
-(defn define-fixed-again! [(l (ptr Lowering)) (entries (ptr Table)) (owner Code)] (-> i64)
+(defn define-fixed-again! [(l (ptr Lowering))
+                           (entries (ptr Table))
+                           (owner Code)
+                           (names (ptr (ArrayList (slice u8))))] (-> i64)
   (let [text (primitive/code-source owner)
         module-text (module-of-name text)
         short (last-part text)]
@@ -3286,7 +3305,33 @@
       (match (primitive/definition-source owner)
         (primitive/Answer [form]
                           (let [module (primitive/datum->syntax (.module l) module-text)
-                                name (primitive/datum->syntax module short)]
+                                name (primitive/datum->syntax module short)
+                                found (primitive/code-list-new)]
+                            (set! (.handled l) "keeps code" 1)
+                            ; storage of its own of a type the edit lays out
+                            ; anew is not built again: defined again, it would
+                            ; start from nothing (ruling 2, 2026-11-28)
+                            (statics-naming l form module names found)
+                            (let [types (primitive/code-list-done found)]
+                              (for [k 0 (primitive/code-count types)]
+                                (let [at (held-in l module (primitive/code-nth types k) names)]
+                                  ; a migration cannot reach what it held: only
+                                  ; saying it is not read again answers
+                                  (when (and (>= at 0) (not (said-unreached? l (get (load names) at))))
+                                    (primitive/code-session-condition! (needs-migration))
+                                    (primitive/report (primitive/code-nth (.forms l) 0)
+                                                      (primitive/code-str "live: `"
+                                                                          text
+                                                                          "` has storage of its own of `"
+                                                                          (primitive/code-source (primitive/code-nth types k))
+                                                                          "` (primitive/alloc-static), which live does not build again, and this edit lays `"
+                                                                          (get (load names) at)
+                                                                          "` out anew, so it compiles `"
+                                                                          text
+                                                                          "` again: it would start from nothing, and what that storage holds would be lost. Make it a `defn`, whose storage live carries over, or say it is not read again with (live/unreached "
+                                                                          (get (load names) at)
+                                                                          ")"))
+                                    0))))
                             (if (same-text? module (.module l))
                                 (do
                                   (primitive/code-list-push! (.out l) `(retire-defn ~name))
@@ -3320,6 +3365,18 @@
 ;;; Whether L's edit says how values of the type Q, a qualified name, in
 ;;; storage live does not build again are built (`live/migrate`), or that none
 ;;; is read again (`(live/unreached Q)`).
+;;; Whether the edit says the type Q is not read again: `(live/unreached Q)`.
+(defn said-unreached? [(l (ptr Lowering)) (q (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (for [i 1 (primitive/code-count (.forms l))]
+      (let [f (primitive/code-nth (.forms l) i)]
+        (when (and (unreached-form? f)
+                   (primitive/code-sym? (primitive/code-nth f 1))
+                   (denotes? l (.module l) (primitive/code-source (primitive/code-nth f 1)) q))
+          (set! found true)
+          0)))
+    (load found)))
+
 (defn answered? [(l (ptr Lowering)) (q (slice u8))] (-> bool)
   (let [(mut found) false]
     (for [i 1 (primitive/code-count (.forms l))]
@@ -3395,6 +3452,27 @@
           (let [(mut at) -1]
             (for [i 0 (primitive/code-count type)]
               (when (< (load at) 0) (set! at (denoted-in l module (primitive/code-nth type i) names)) 0))
+            (load at))
+        :else -1))
+
+;;; Which of NAMES the type TYPE, written in MODULE, holds by value: its place
+;;; among them, or -1. What a pointer, a slice or a function pointer points at
+;;; is not held: storage of such a type keeps its layout.
+(defn held-in [(l (ptr Lowering)) (module Code) (type Code) (names (ptr (ArrayList (slice u8))))] (-> i64)
+  (cond (primitive/code-sym? type) (denoted l module (primitive/code-source type) names)
+        (and (primitive/code-list? type) (> (primitive/code-count type) 0))
+          (let [head (primitive/code-source (primitive/code-nth type 0))
+                (mut at) -1]
+            (unless (or (= head "ptr") (= head "slice") (= head "ref") (= head "mut")
+                        (= head "fnptr"))
+              (for [i 1 (primitive/code-count type)]
+                (when (< (load at) 0) (set! at (held-in l module (primitive/code-nth type i) names)) 0))
+              0)
+            (load at))
+        (primitive/code-vector? type)
+          (let [(mut at) -1]
+            (for [i 0 (primitive/code-count type)]
+              (when (< (load at) 0) (set! at (held-in l module (primitive/code-nth type i) names)) 0))
             (load at))
         :else -1))
 
@@ -4664,6 +4742,9 @@
                 (primitive/code-list-push! (.out l) f)
                 (records-put! (.roots l) key `(~(.module l) ~name () ~f))
                 (recheck-dependents! l entries target name (no-types))
+                ; a `defn*` that reads it has the old value in its code: it
+                ; is defined again from its source (research round 7)
+                (recheck-through-fixed! l entries target name (no-types))
                 (reshape-globals! l entries name target (no-types))
                 (primitive/code-list-push! (.report l) `(redefined ~name))
                 0)
@@ -4805,6 +4886,13 @@
       0)
     (primitive/code-list-done out)))
 
+;;; What the entry says when the edit, in any of its modules, defines code that
+;;; is no cell's: the server keeps its generation (`live.nrepl/keep-code!`).
+(defn keeps-code-of [(l (ptr Lowering))] (-> Code)
+  (match (get (load (.handled l)) "keeps code")
+    (Some [_] `((rt/keeps-code!)))
+    (None [] `())))
+
 ;;; A call of each of FUNCTIONS, what an edit does in the modules its entry is
 ;;; not in, for its part PART.
 (defn parts-of [(functions Code) (part i64)] (-> Code)
@@ -4896,6 +4984,18 @@
       (when (migrate-form? (primitive/code-nth m i)) (set! migrates true) 0))
     (for [i 1 (primitive/code-count m)]
       (let [f (primitive/code-nth m i)]
+        ; code that is no cell's, which a thread's loop or a saved address can
+        ; go on running after it is retired, is kept (`live.rt/keeps-code!`)
+        ; (live's own, such as the edit's entry, name `--`, and are not)
+        (when (and (reload/rr-defn? f)
+                   (not (live-defn? f))
+                   (not (code-defn? f))
+                   (not (commit-entry? f))
+                   (match (find (primitive/code-source (primitive/code-nth f 1)) "--")
+                     (Some [_] false)
+                     (None [] true)))
+          (set! (.handled l) "keeps code" 1)
+          0)
         (cond (commit-entry? f) 0
               (delete-form? f) (lower-deletion! (mut l) entries f)
               (migrate-form? f) (lower-migration! (mut l) f i)
@@ -4903,6 +5003,21 @@
               (const-form? f) (lower-const! (mut l) entries f)
               (or (member-form? f `live/init) (member-form? f `live/becomes)) 0
               (eager-form? f) 0
+              ; a macro the program has is not given again: its uses are
+              ; expanded already, and Coil does not give a static definition
+              ; another body under its name
+              (and (code-defn? f)
+                   (match (primitive/definition-kind (qualified (.module l) (primitive/code-nth f 1)))
+                     (primitive/KindIs [_] true)
+                     (primitive/KindNotInProgram [] false)
+                     (primitive/KindNoProgram [] false)))
+                (do
+                  (primitive/code-session-condition! (not-implemented))
+                  (primitive/report f
+                                    (primitive/code-str "live does not give a running program another macro, or another function macros call: `"
+                                                        (primitive/code-source (primitive/code-nth f 1))
+                                                        "` is already defined, and what uses it is expanded already, as it was. It takes effect when the program starts again"))
+                  0)
               (unreached-form? f)
                 (do
                   (primitive/code-list-push! (.notes l)
@@ -5076,6 +5191,7 @@
                                                                (rt/walk-rewrite!)
                                                                ~@walks
                                                                (rt/walk-end!)
+                                                               ~@(keeps-code-of (mut l))
                                                                (rt/publish-end! ~(report-placeholder))
                                                                0)))
                                                       `(do
@@ -5084,6 +5200,7 @@
                                                          ~@(primitive/code-list-done (.updates l))
                                                          ~@(parts-of others 1)
                                                          ~@(primitive/code-list-done (.migrations l))
+                                                         ~@(keeps-code-of (mut l))
                                                          (rt/publish-end! ~(report-placeholder))
                                                          0)))
                                                1))))

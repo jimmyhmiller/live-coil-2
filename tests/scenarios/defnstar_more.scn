@@ -1,0 +1,253 @@
+; From live-research's seventh round (experiments/live-coil-2/r7/, 2026-11-28): the paths
+; that define a defn* again from its source, past types: a constant, a retyped function;
+; storage of its own a defn* would lose; a saved raw address; a macro. Its `report SHOW`
+; steps are left out, and each expectation is what live does.
+
+;;@ scenario defnstar.defnstar-const: a constant read by an unchanged defn* is redefined; the defn* must see the new value
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.var" :use [Var var-static])
+(const K i64 4)
+(defn* k [] (-> i64) K)
+;;@ expect (k) = 4
+;;@ edit
+(module app)
+(const K i64 64)
+;;@ expect (k) = 64
+
+;;@ scenario defnstar.defnstar-static-counter: a defn* owns a counter (alloc-static i64) and also reads a global's struct; the struct changes, so the defn* is compiled again; the counter must keep counting (Dioxus subsecond resets it)
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 1 :y 4)))
+(defn* bump [] (-> i64)
+  (let [c (primitive/alloc-static i64)]
+    (primitive/store! c (+ (primitive/load c) (.x (.cell kept))))
+    (primitive/load c)))
+;;@ expect (bump) = 1
+;;@ expect (bump) = 2
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 100)
+(def kept (var-static Point (Point :w 0 :x 0 :y 0)))
+;;@ expect (bump) = 3
+
+;;@ scenario defnstar.defn-static-holds-type: a LIVE defn (not defn*) owns storage (alloc-static) holding a Point; Point gains a field in front, so the defn* is compiled again; its storage must keep the Point (migrated), not start over at zero or be read in the old layout
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(defn cache [] (-> (ptr Point)) (primitive/alloc-static Point))
+(defn put [] (-> i64) (set! (.x (cache)) 3) (set! (.y (cache)) 4) 0)
+(defn cx [] (-> i64) (.x (cache)))
+(defn cy [] (-> i64) (.y (cache)))
+;;@ expect (put) = 0
+;;@ expect (cx) = 3
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 100)
+;;@ expect (cx) = 3
+;;@ expect (cy) = 4
+
+;;@ scenario defnstar.generic-struct: a global holds a generic struct instantiated at Point (Box Point); Point gains a field in front; the Box's own field after it and the Point inside must keep their values
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(defstruct Box [T] [(v T) (tag i64)])
+(def b (var-static (Box Point) (Box :v (Point :x 3 :y 4) :tag 7)))
+(defn bx [] (-> i64) (.x (.v (.cell b))))
+(defn btag [] (-> i64) (.tag (.cell b)))
+;;@ expect (bx) = 3
+;;@ expect (btag) = 7
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 100)
+(def b (var-static (Box Point) (Box :v (Point :w 0 :x 0 :y 0) :tag 0)))
+;;@ expect (bx) = 3
+;;@ expect (btag) = 7
+;;@ expect (.w (.v (.cell b))) = 100
+
+;;@ scenario defnstar.nested-interior: a pointer to the SECOND Point inside a global Rect (an interior pointer to a nested struct) is kept in another global; Point grows, so Rect is laid out anew; writing through the pointer must reach rect.b, not land in rect.a or past it
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(defstruct Rect [(a Point) (b Point)])
+(def r (var-static Rect (Rect :a (Point :x 1 :y 2) :b (Point :x 3 :y 4))))
+(def pb (var-static (Option (ptr Point)) (None)))
+(defn link [] (-> i64) (primitive/store! (.cell pb) (Some (primitive/field (.cell r) b))) 0)
+(defn set-b [(v i64)] (-> i64) (match (primitive/load (.cell pb)) (Some [p] (do (set! (.x p) v) v)) (None [] -1)))
+(defn ax [] (-> i64) (.x (.a (.cell r))))
+(defn bx [] (-> i64) (.x (.b (.cell r))))
+;;@ expect (link) = 0
+;;@ expect (set-b 5) = 5
+;;@ expect (bx) = 5
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 0)
+(def r (var-static Rect (Rect :a (Point :w 0 :x 0 :y 0) :b (Point :w 0 :x 0 :y 0))))
+;;@ expect (set-b 9) = 9
+;;@ expect (bx) = 9
+;;@ expect (ax) = 1
+
+;;@ scenario defnstar.remove-front-field: a field is added in front, then removed in a later edit (the source says so); the remaining fields must keep their values through both edits, and a pointer to the struct must follow both moves
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(def al (var-static (Option (ptr Point)) (None)))
+(defn link [] (-> i64) (primitive/store! (.cell al) (Some (.cell kept))) 0)
+(defn via [] (-> i64) (match (primitive/load (.cell al)) (Some [p] (.y p)) (None [] -1)))
+(defn kx [] (-> i64) (.x (.cell kept)))
+;;@ expect (link) = 0
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 100)
+(def kept (var-static Point (Point :w 0 :x 0 :y 0)))
+;;@ expect (kx) = 3
+;;@ expect (via) = 4
+;;@ edit
+(module app)
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 0 :y 0)))
+;;@ expect (kx) = 3
+;;@ expect (via) = 4
+
+;;@ scenario defnstar.swap-same-type: two fields of the SAME type swap places (x y -> y x); by name the values must follow (Emacs cl-defstruct swaps values here and the type check still passes)
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defn kx [] (-> i64) (.x (.cell kept)))
+;;@ expect (kx) = 3
+;;@ edit
+(module app)
+(defstruct Point [(y i64) (x i64)])
+(def kept (var-static Point (Point :y 0 :x 0)))
+;;@ expect (kx) = 3
+;;@ expect (.y (.cell kept)) = 4
+
+;;@ scenario defnstar.rename-field: a field is renamed (hp -> health) with nothing said; the old value must not be silently dropped and the new field filled with something invented: refused, or say what it becomes
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.var" :use [Var var-static])
+(defstruct Player [(hp i64) (lvl i64)])
+(def p (var-static Player (Player :hp 7 :lvl 2)))
+(defn lvl [] (-> i64) (.lvl (.cell p)))
+;;@ expect (lvl) = 2
+;;@ reject e
+(module app)
+(defstruct Player [(health i64) (lvl i64)])
+(def p (var-static Player (Player :health 0 :lvl 0)))
+(defn lvl [] (-> i64) (.lvl (.cell p)))
+;;@ expect (lvl) = 2
+
+;;@ scenario defnstar.defnstar-calls-resigned: an unchanged defn* calls a live function that gains a parameter; a defn* cannot be paused, so the edit must be refused (or the defn* still call something that takes what it passes): the retype lands, and hit, as a function value saved before it does, goes on calling damage as it was (coexist §18.3; reclaim.fn-values)
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.var" :use [Var var-static])
+(defn damage [(hp i64)] (-> i64) (- hp 10))
+(defn* hit [] (-> i64) (damage 100))
+;;@ expect (hit) = 90
+;;@ edit
+(module app)
+(defn damage [(hp i64) (armor i64)] (-> i64) (+ 1000 (+ hp armor)))
+;;@ expect (hit) = 90
+
+;;@ scenario defnstar.defnstar-static-holds-type: a defn* owns storage (alloc-static) holding a Point; Point gains a field in front, so the defn* is compiled again; its storage must keep the Point (migrated), not start over at zero or be read in the old layout: refused, as it would start from nothing; the Point it holds is kept
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(defn* cache [] (-> (ptr Point)) (primitive/alloc-static Point))
+(defn put [] (-> i64) (set! (.x (cache)) 3) (set! (.y (cache)) 4) 0)
+(defn cx [] (-> i64) (.x (cache)))
+(defn cy [] (-> i64) (.y (cache)))
+;;@ expect (put) = 0
+;;@ expect (cx) = 3
+;;@ reject live: `app.cache` has storage of its own of `Point` (primitive/alloc-static), which live does not build again
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 100)
+;;@ expect (cx) = 3
+;;@ expect (cy) = 4
+
+;;@ scenario defnstar.defnstar-fnptr: the address of a defn* that reads a global's struct is saved; the struct gains a field in front, so the defn* is compiled again; the saved address must reach code that reads the live global (or the edit say it cannot): a raw code address goes on reaching the code it was taken of, which reads the global as it was (spec §16.1, code for C: a trampoline through a cell follows)
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(defn* raw-x :cc (cc/C) [] (-> i64) (.x (.cell kept)))
+(defn* slot [] (-> (ptr (fnptr (cc/C) [] i64))) (primitive/alloc-static (fnptr (cc/C) [] i64)))
+(defn save [] (-> i64) (primitive/store! (slot) (primitive/fnptr-of raw-x)) 0)
+(defn call-saved [] (-> i64) (primitive/call-ptr (primitive/load (slot))))
+(defn set-x [(v i64)] (-> i64) (set! (.x (.cell kept)) v) v)
+;;@ expect (save) = 0
+;;@ expect (call-saved) = 3
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 100)
+(def kept (var-static Point (Point :w 0 :x 0 :y 0)))
+;;@ expect (set-x 8) = 8
+;;@ expect (call-saved) = 3
+
+;;@ scenario defnstar.macro-redefined: a macro (a Code -> Code function) is redefined; a live function that expanded the old macro must follow it, or the edit must say it did not (SBCL's classic stale-macro lie): refused in live's words; what used it keeps what it expanded to
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.var" :use [Var var-static])
+(defn twice [(x Code)] (-> Code) `(* 2 ~x))
+(defn f [] (-> i64) (twice 3))
+;;@ expect (f) = 6
+;;@ reject live does not give a running program another macro, or another function macros call: `twice` is already defined
+(module app)
+(defn twice [(x Code)] (-> Code) `(* 3 ~x))
+;;@ expect (f) = 6
+
+;;@ scenario defnstar.macro-defnstar: as macro-redefined, but the expander is used by a defn*: refused in live's words; what used it keeps what it expanded to
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.var" :use [Var var-static])
+(defn twice [(x Code)] (-> Code) `(* 2 ~x))
+(defn* f [] (-> i64) (twice 3))
+;;@ expect (f) = 6
+;;@ reject live does not give a running program another macro, or another function macros call: `twice` is already defined
+(module app)
+(defn twice [(x Code)] (-> Code) `(* 3 ~x))
+;;@ expect (f) = 6

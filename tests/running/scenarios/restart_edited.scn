@@ -1,0 +1,41 @@
+;; From live-research's seventh round (r7-running/, 2026-11-28): a thread loop defined by an edit, not the program, is named for a restart as one the program was built with is.
+;;@ scenario restart.jit-loop: as builtin-loop, but the loop's defn* is sent in an edit after the program started (so it is not in the program's symbol table); the reply must still name it for a restart, or the loop must see the write: the loop goes on in the code it has, which the reply says
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.time" :as time)
+(import "coil.thread" :as thread)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def kept (var-static Point (Point :x 3 :y 4)))
+(def out (var-static i64 0))
+(defn* nap [(ms i64)] (-> i64)
+  (match (time/Duration::millis ms)
+    (Ok [d] (match (time/sleep d) (Ok [_] 0) (Err [_] 0)))
+    (Err [_] 0)))
+(defn set-x [(v i64)] (-> i64) (set! (.x (.cell kept)) v) v)
+(defn seen [] (-> i64) (primitive/load (.cell out)))
+;;@ edit
+(module app)
+(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+  (loop
+    (live/steady (primitive/store! (.cell out) (.x (.cell kept))))
+    (nap 2))
+  argument)
+(defn start [] (-> i64)
+  (let [(mut t) (primitive/zeroed thread/Thread)]
+    (thread/Thread::spawn (mut t) (primitive/fnptr-of work) (primitive/cast (ptr i8) 0)))
+  0)
+;;@ expect (start) = 0
+;;@ wait
+;;@ expect (seen) = 3
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 100)
+(def kept (var-static Point (Point :w 0 :x 0 :y 0)))
+;;@ reports (restart app.work)
+;;@ expect (set-x 8) = 8
+;;@ wait
+;;@ expect (seen) = 3

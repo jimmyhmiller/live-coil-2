@@ -58,6 +58,8 @@
         edit-begin!
         affects!
         replaces-named!
+        keeps-code!
+        take-keeps-code!
         survey!
         Repoint
         Of
@@ -100,6 +102,7 @@
         split-wanted
         reserved?
         holder-of
+        resolve-outer!
         edit-awaits-parked?
         forget-refusal-of-program
         survey-from!
@@ -619,6 +622,24 @@
     (push! (field (edit) types) (kept-text name))
     (unlock-gate! g)))
 
+;;; Whether the edit landing defines code that is no cell's: a `defn*`, or a
+;;; function with a calling convention of its own. A thread's loop or an
+;;; address the program saved can go on running such code after an edit
+;;; retires it, and Coil cannot see either: the server keeps its generation
+;;; (a lease) until the program starts again (Jimmy, 2026-11-28).
+(defn keeps-code-cell [] (-> (ptr bool))
+  (primitive/alloc-static bool))
+
+(defn keeps-code! [] (-> i64)
+  (primitive/store! (keeps-code-cell) true)
+  0)
+
+;;; Whether the edit that landed last said `keeps-code!`; it is not said again.
+(defn take-keeps-code! [] (-> bool)
+  (let [said (primitive/load (keeps-code-cell))]
+    (primitive/store! (keeps-code-cell) false)
+    said))
+
 ;;; The edit compiles the function NAME again, one that is no cell's.
 (defn replaces-named! [(name (slice u8))] (-> i64)
   (let [g (gate)]
@@ -791,20 +812,86 @@
     ; this function's frame and `steady-begin!`'s are the first two
     (for [i 2 depth]
       (let [inside (primitive/cast (ptr i8) (- (primitive/cast i64 (get returns i)) 1))
-            (mut info) (primitive/zeroed DlInfo)]
-        (when (and (!= (dladdr inside (mut info)) (: 0 i32))
+            (mut info) (primitive/zeroed DlInfo)
+            named (!= (dladdr inside (mut info)) (: 0 i32))]
+        (cond (and named
                    (= (primitive/cast i64 (.base info)) image)
                    (!= (primitive/cast i64 (.start info)) 0)
                    (!= (primitive/cast i64 (.name info)) 0))
-          (let [text (from-cstr (.name info))
-                name (if (and (> (len text) 0) (= (get text 0) 95)) (subslice text 1 (len text)) text)]
-            (push! (field m outer)
-                   (Frame :address (primitive/cast i64 (get returns i))
-                          :site (Program)
-                          :start (primitive/cast i64 (.start info))
-                          :name (kept-text name))))
-          0)))
+                (let [text (from-cstr (.name info))
+                      name (if (and (> (len text) 0) (= (get text 0) 95)) (subslice text 1 (len text)) text)]
+                  (push! (field m outer)
+                         (Frame :address (primitive/cast i64 (get returns i))
+                                :site (Program)
+                                :start (primitive/cast i64 (.start info))
+                                :name (kept-text name)))
+                  0)
+              ; code an edit added, which the session names (`resolve-outer!`)
+              (or (not named) (= (primitive/cast i64 (.base info)) 0))
+                (do
+                  (push! (field m outer)
+                         (Frame :address (primitive/cast i64 (get returns i))
+                                :site (Unresolved)
+                                :start 0
+                                :name ""))
+                  0)
+              :else 0)))
     (set! (.outer-read m) true)
+    0))
+
+;;; Name each function a thread runs its regions from that the operating system
+;;; could not, code an edit added: LOCATE, the session's host, names it
+;;; (`resolve-frames!`). Called without the gate's lock and without the
+;;; session, which LOCATE takes.
+(defn resolve-outer! [(locate (ptr i8))] (-> i64)
+  (let [g (ready-gate)
+        a (alloc/malloc-allocator)
+        (mut todo) (ArrayList::new [i64] a)]
+    (unless (= (primitive/cast i64 locate) 0)
+      (lock-gate! g)
+      (for [i 0 (len (.members g))]
+        (let [m (get (.members g) i)]
+          (for [k 0 (len (.outer m))]
+            (match (.site (get (.outer m) k))
+              (Unresolved [] (do (push! (mut todo) (.address (get (.outer m) k))) 0))
+              (_ 0)))))
+      (unlock-gate! g)
+      (for [t 0 (len todo)]
+        (let [address (get todo t)
+              inside (primitive/cast (ptr i8) (- address 1))
+              (mut at) 0
+              (mut text) (primitive/cast (ptr u8) 0)
+              (mut length) 0
+              found (!= (primitive/call-ptr (primitive/cast (fnptr (cc/C)
+                                                                   [(ptr i8) (ptr i64) (ptr (ptr u8)) (ptr i64)]
+                                                                   i64)
+                                                            locate)
+                                            inside
+                                            (mut at)
+                                            (mut text)
+                                            (mut length))
+                        0)
+              name (if found (slice::new (load text) (load length)) "")]
+          (lock-gate! g)
+          (for [i 0 (len (.members g))]
+            (let [m (get (.members g) i)]
+              (for [k 0 (len (.outer m))]
+                (let [frame (elem (field m outer) k)]
+                  (when (and (= (.address frame) address)
+                             (match (.site frame) (Unresolved [] true) (_ false)))
+                    (if found
+                        (do
+                          (set! (.site frame) (Program))
+                          (set! (.start frame) (load at))
+                          (set! (.name frame) (kept-text name))
+                          0)
+                        (do (set! (.site frame) (Lost)) 0))
+                    0)))))
+          (unlock-gate! g)
+          (when (and found (> (len name) 0)) (alloc/free a name) 0)
+          0))
+      0)
+    (free! (mut todo))
     0))
 
 ;;; The functions a thread runs its regions from that the landing edit
@@ -821,7 +908,7 @@
         (let [m (get (.members g) i)]
           (for [k 0 (len (.outer m))]
             (let [frame (elem (field m outer) k)]
-              (when (touched? e frame)
+              (when (and (match (.site frame) (Program [] true) (_ false)) (touched? e frame))
                 (let [name (written-name a (.name frame))
                       (mut again) false]
                   (for [j 0 (len said)] (when (= (get said j) name) (set! again true) 0))

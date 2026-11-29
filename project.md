@@ -505,6 +505,37 @@ one, as its loop, goes on in the code it has: the edit's reply says
 read as the thread enters its first region). A constant computed from the
 type, `(sizeof T)`, is defined again with it.
 
+The same holds past types: a `defn*` that reads a constant defined again,
+or a global given a new cell, is defined again (one that no longer compiles
+refuses the edit). One that calls a function given another signature is not:
+it goes on calling the function as it was, as a function value saved before
+the retype does (coexist §18.3). A `defn*`
+with storage of its own (`primitive/alloc-static`) that holds a type the edit
+lays out anew by value refuses it: defined again, that storage would start from nothing, where a
+`defn`'s is carried over. `(live/unreached T)` answers it. A thread's loop
+that an edit defined is named for `(restart …)` too: the server asks the
+session for the frames the system cannot name before an edit takes the
+session.
+
+The code such a thread or address goes on running stays: an edit that
+defines code that is no cell's (a `defn*`, or a function with a calling
+convention of its own, written or defined again) has its generation kept by
+the server, a lease Coil's reclaiming honours, until the program starts
+again (Jimmy, 2026-11-28; `live.nrepl/keep-code!`). Coil's reclaiming sees
+neither a thread's frames nor an address in the program's data. Memory grows
+by what such edits compile, and no more; when Coil says which definitions
+take a function's address (asked for), the leases nothing needs can go.
+
+A raw code address of a `defn*` taken before it is defined again
+(`primitive/fnptr-of`, saved) goes on reaching the old code, which reads
+what it read as it was: spec §16.1, code for C. The reply does not say so,
+since the compiler does not tell taking an address from a call (filed). A
+trampoline through a live function's cell follows.
+
+A macro, or a function macros call (a `defn` that takes or returns Code), is
+not given again: what uses it is expanded already, and Coil gives no static
+definition another body under its name. The edit is refused saying so.
+
 A module that imports `live` has each of its functions said, once, on standard
 error, when it runs on a thread that is outside every region and does not
 have the program to itself (an edit, an expression): `live: NAME ran outside
