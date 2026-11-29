@@ -1,0 +1,6 @@
+(module app)
+(import "coil.primitive" :as primitive)
+(const N i64 2)
+(defstruct Buf [(data (array i64 N)) (tag i64)])
+(defn cap [] (-> i64) N)
+(defn main [] (-> i64) (let [b (primitive/alloc-stack Buf)] (+ (cap) (.tag b))))

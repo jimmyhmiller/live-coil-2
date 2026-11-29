@@ -279,6 +279,9 @@ and each of its instances is built again.
 
 - A field the struct keeps (same name, same type) keeps its value. A global
   whose type is a fixed array of the struct is built again element by element.
+- A `live/init`, `live/becomes` or `live/migrate` runs inside the program as
+  the edit lands: one that fails (a panic, `fail/fail!`) ends the program, as
+  any failure of its own does (Jimmy, 2026-11-28).
 - A field the edit adds, or gives another type, takes what the edit says:
 
       (defstruct Particle [(x i64) (y i64) (hue i64) (visible Visibility)])
@@ -306,8 +309,9 @@ and each of its instances is built again.
   of a function or a method, is a global of the program under a name of
   live's (`counter--static0`): it holds what it held when the function is
   defined again, and is built again with its type. A generic function's is
-  each instance's own, and is not; neither is storage a macro's expansion
-  asks for.
+  each instance's own, and is not: an edit that lays out anew a type it holds
+  is refused, unless it says how (Jimmy, 2026-11-28). Neither is storage a
+  macro's expansion asks for, which live does not see.
 - A trait object that may be of a changed type is made again, and the object
   it points at built again as its type is now: where the edit has put it,
   when it is a global's cell, and otherwise in memory of its own from

@@ -77,6 +77,7 @@
         spans!
         spans-elements!
         behind!
+        counted-behind!
         spans-whole!
         redyn-walk!
         repoint-map!
@@ -2375,6 +2376,32 @@
         (push-str! (mut b) ", which keeps values of ")
         (push-str! (mut b) (named (Of [T])))
         (push-str! (mut b) " behind a pointer of its own, in memory live does not build again, and the edit lays that type out anew: read afterwards, they would be read with the layout they no longer have. Say how in a (live/migrate …) of the edit, which builds them again, or say none is read again with (live/unreached ")
+        (push-str! (mut b) (named (Of [T])))
+        (push-str! (mut b) ")")
+        (stale! (str (load b)))
+        (free! (mut b)))
+      0)
+    0))
+
+;;; A library's value keeps COUNT-AT's count of values of T, a type the landing
+;;; edit lays out anew, where live does not build them again (a map whose keys
+;;; change): while the survey reads what the program held, any refuses the
+;;; edit unless the edit says how (ruling 2).
+(defn counted-behind! [(T Repoint)] [(count-at (ptr u8)) (what (slice u8))] (-> i64)
+  (let [w (walk)]
+    (when (and (= (.mode w) 1)
+               (> (primitive/load (primitive/cast (ptr i64) count-at)) 0)
+               (not (.answered w))
+               (let [(mut said) false]
+                 (for [k 0 (len (.unreached w))]
+                   (when (= (get (.unreached w) k) (tag-of [T])) (set! said true) 0))
+                 (not (load said))))
+      (let [(mut b) (StrBuf::new (alloc/malloc-allocator))]
+        (push-str! (mut b) "a ")
+        (push-str! (mut b) what)
+        (push-str! (mut b) " whose keys are of ")
+        (push-str! (mut b) (named (Of [T])))
+        (push-str! (mut b) ", which the edit lays out anew: a map finds a key by its bytes and its hash, and live does not build its entries again. Say how in a (live/migrate …) of the edit, which builds the map again, or say none is read again with (live/unreached ")
         (push-str! (mut b) (named (Of [T])))
         (push-str! (mut b) ")")
         (stale! (str (load b)))

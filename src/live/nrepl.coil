@@ -798,6 +798,9 @@
           ; the condition live's transform gives an edit of a kind it does not
           ; support yet (`live/not-implemented`)
           (= kind 1) (refuse! c id session "not-implemented" why)
+          ; live's transform refuses an edit that has to say how values are
+          ; built (`needs-migration`)
+          (= kind 3) (refuse! c id session "needs-migration" why)
           :else (refuse! c id session "does-not-compile" why))
     (alloc/free a report)
     (alloc/free a why)
@@ -2002,6 +2005,7 @@
                         (set! rejected-kind (cond (> (len (rt/refusal)) 0) "needs-migration"
                                                   (> (len (.old-code s)) 0) "old-code-in-use"
                                                   (= kind 1) "not-implemented"
+                                                  (= kind 3) "needs-migration"
                                                   :else "does-not-compile"))
                         (set! rejected-why (copy (cond (> (len (rt/refusal)) 0) (rt/refusal)
                                                        (> (len (.old-code s)) 0) (.old-code s)

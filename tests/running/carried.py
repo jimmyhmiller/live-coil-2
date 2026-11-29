@@ -12,7 +12,9 @@ Two programs are built with their state, as a live program is:
   uses it in each region: warned of, at the use, naming the local;
 - the same loop reading the `Point` inside the region: not warned of.
 
-Both build: a warning is not an error.
+Both build: a warning is not an error. The first is warned of by `coil check`
+too, with no state and no session, so an editor says so before the program
+runs.
 
 Exit 0 when both hold.
 """
@@ -72,6 +74,15 @@ def build(source: str) -> subprocess.CompletedProcess:
                               cwd=work, env=env, capture_output=True, text=True, timeout=900)
 
 
+def checked(source: str) -> subprocess.CompletedProcess:
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        (work / "app.coil").write_text(source)
+        env = dict(os.environ, COIL_NAMESPACE_ROOTS=f"{ROOT / 'src'}:{work}")
+        return subprocess.run([COIL, "check", "app.coil"], cwd=work, env=env,
+                              capture_output=True, text=True, timeout=900)
+
+
 def main() -> int:
     failures = []
 
@@ -89,6 +100,10 @@ def main() -> int:
     said = inside.stdout + inside.stderr
     check("one that reads it inside the region builds", inside.returncode == 0, said)
     check("and is not warned of", "from outside this region" not in said, said)
+    looked = checked(CARRIED)
+    said = looked.stdout + looked.stderr
+    check("`coil check` says it too", looked.returncode == 0
+          and "live: `p` holds a app.Point from outside this region" in said, said)
     print(f"carried: {len(failures)} failed")
     return 1 if failures else 0
 

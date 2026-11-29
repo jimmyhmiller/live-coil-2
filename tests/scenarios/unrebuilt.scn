@@ -1,0 +1,42 @@
+;;@ scenario unrebuilt.generic-fn-static: storage a generic function owns, (primitive/alloc-static Point) in its body, is each instance's and live does not build it again: an edit that lays Point out anew is refused, and lands when it says none is read again (ruling 2, 2026-11-28; research round 5)
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(defstruct Point [(x i64) (y i64)])
+(defn slot [T] [] (-> (ptr Point)) (primitive/alloc-static Point))
+(defn link [] (-> i64) (let [p (slot [i64])] (set! (.x p) 3) (set! (.y p) 4)) 0)
+(defn sx [] (-> i64) (.x (slot [i64])))
+;;@ expect (link) = 0
+;;@ expect (sx) = 3
+;;@ reject `app.slot`, a generic function, has storage of its own of `Point`
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 0)
+;;@ expect (sx) = 3
+;;@ edit
+(module app)
+(defstruct Point [(w i64) (x i64) (y i64)])
+(live/init Point w 0)
+(live/unreached Point)
+;;@ reports (changed Point)
+
+;;@ scenario unrebuilt.keyed-map: a map whose keys are of a struct the edit lays out anew finds a key by its bytes, and live does not build its entries again: the edit is refused while the map holds any, and nothing changes
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.hashmap" :use *)
+(import "coil.var" :use [Var var-static])
+(defstruct Point [(x i64) (y i64)])
+(def m (Var :cell (primitive/alloc-static (HashMap Point i64))))
+(defn link [] (-> i64)
+  (primitive/store! (.cell m) (HashMap::new-scalar [Point i64] (malloc-allocator)))
+  (set! (.cell m) (Point :x 1 :y 2) 12)
+  0)
+(defn look [] (-> i64) (match (get (primitive/load (.cell m)) (Point :x 1 :y 2)) (Some [v] v) (None [] -1)))
+;;@ expect (link) = 0
+;;@ expect (look) = 12
+;;@ reject whose keys are of app.Point, which the edit lays out anew
+(module app)
+(defstruct Point [(x i64) (y i64) (z i64 :default 0)])
+;;@ expect (look) = 12
