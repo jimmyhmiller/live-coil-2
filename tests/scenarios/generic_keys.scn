@@ -1,0 +1,103 @@
+; From live-research's thirteenth round (r13b/, 2026-11-29): an instance of a generic struct
+; the edit lays out anew, `(Box i64)`, held by value: as a map's key the edit is refused, as
+; a map's value, in an option, or in another instance it is built again. A sum written
+; wrong is Coil's to say.
+
+;;@ scenario generic.key-generic: HashMap keyed by (Box i64); generic Box's fields swap; found must stay 55 or the edit be refused — refused, and the map is as it was
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.hashmap" :use *)
+(defstruct Box [T] [(v T) (tag i64)])
+(def m (Var :cell (primitive/alloc-static (HashMap (Box i64) i64))))
+(defn fill [] (-> i64) (primitive/store! (.cell m) (HashMap::new-scalar [(Box i64) i64] (malloc-allocator))) (for [i 0 10] (set! (.cell m) (Box :v i :tag (* 10 i)) i)) 0)
+(defn found [] (-> i64) (let [(mut t) 0] (for [i 0 10] (match (get (primitive/load (.cell m)) (Box :v i :tag (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
+(defn size [] (-> i64) (len (primitive/load (.cell m))))
+;;@ expect (fill) = 0
+;;@ expect (found) = 55
+;;@ reject live: `app.m` holds a (coil.hashmap.HashMap (app.Box i64) i64) whose keys are of (app.Box i64), which the edit lays out anew
+(module app)
+(defstruct Box [T] [(tag i64) (v T)])
+;;@ expect (found) = 55
+;;@ expect (size) = 10
+
+;;@ scenario generic.key-generic-grow: HashMap keyed by (Box i64); generic Box's fields swap; found must stay 55 or the edit be refused — refused, and the map is as it was
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.hashmap" :use *)
+(defstruct Box [T] [(v T) (tag i64)])
+(def m (Var :cell (primitive/alloc-static (HashMap (Box i64) i64))))
+(defn fill [] (-> i64) (primitive/store! (.cell m) (HashMap::new-scalar [(Box i64) i64] (malloc-allocator))) (for [i 0 10] (set! (.cell m) (Box :v i :tag (* 10 i)) i)) 0)
+(defn found [] (-> i64) (let [(mut t) 0] (for [i 0 10] (match (get (primitive/load (.cell m)) (Box :v i :tag (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
+(defn size [] (-> i64) (len (primitive/load (.cell m))))
+;;@ expect (fill) = 0
+;;@ expect (found) = 55
+;;@ reject live: `app.m` holds a (coil.hashmap.HashMap (app.Box i64) i64) whose keys are of (app.Box i64), which the edit lays out anew
+(module app)
+(defstruct Box [T] [(w i64 :default 5) (v T) (tag i64)])
+;;@ expect (found) = 55
+;;@ expect (size) = 10
+
+;;@ scenario generic.map-value: a map whose values are an instance of a generic struct the edit lays out anew
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.hashmap" :use *)
+(import "coil.alloc" :use [malloc-allocator])
+(defstruct Box [T] [(v T) (tag i64)])
+(def m (Var :cell (primitive/alloc-static (HashMap i64 (Box i64)))))
+(defn fill [] (-> i64)
+  (primitive/store! (.cell m) (HashMap::new-scalar [i64 (Box i64)] (malloc-allocator)))
+  (for [i 0 10] (set! (.cell m) i (Box :v i :tag (* 10 i))))
+  0)
+(defn tags [] (-> i64)
+  (let [(mut t) 0]
+    (for [i 0 10] (match (get (.cell m) i) (Some [b] (set! t (+ (load t) (.tag b)))) (None [] 0)))
+    (load t)))
+;;@ expect (fill) = 0
+;;@ expect (tags) = 450
+;;@ edit
+(module app)
+(defstruct Box [T] [(tag i64) (v T)])
+;;@ reports (changed Box)
+;;@ expect (tags) = 450
+
+;;@ scenario generic.option: an option of an instance of a generic struct the edit lays out anew, and an instance of it in itself
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Box [T] [(v T) (tag i64)])
+(def o (var-static (Option (Box i64)) (Some (Box :v 3 :tag 30))))
+(def bb (var-static (Box (Box i64)) (Box :v (Box :v 4 :tag 40) :tag 50)))
+(defn otag [] (-> i64) (match (primitive/load (.cell o)) (Some [b] (.tag b)) (None [] -1)))
+(defn bbtag [] (-> i64) (+ (.tag (.v (.cell bb))) (.tag (.cell bb))))
+;;@ expect (otag) = 30
+;;@ expect (bbtag) = 90
+;;@ edit
+(module app)
+(defstruct Box [T] [(tag i64) (v T)])
+;;@ reports (changed Box)
+;;@ expect (otag) = 30
+;;@ expect (bbtag) = 90
+
+;;@ scenario generic.bad-defsum: a sum whose variant's fields are not (name type), in the first submission: Coil says so, not live
+;;@ reject field must be (name :type)
+(module app) (import "live")
+(defsum Shape (Circle [i64]) (Sq [i64]))
+
+;;@ scenario generic.bad-defsum-later: the same sum, new in a later edit
+;;@ edit
+(module app) (import "live")
+(defn f [] (-> i64) 1)
+;;@ expect (f) = 1
+;;@ reject field must be (name :type)
+(module app)
+(defsum Shape (Circle [i64]) (Sq [i64]))
+;;@ expect (f) = 1
