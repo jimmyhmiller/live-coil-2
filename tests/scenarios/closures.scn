@@ -1,0 +1,88 @@
+; From live-research's seventeenth round (r17/, 2026-11-29): a closure's body is live
+; (Jimmy, 2026-11-29). live writes it as a live function, `NAME--live-body`, of the
+; closure's captures and parameters, which the closure's code (a defn* coil.closure
+; writes, compiled once and for all) calls.
+
+;;@ scenario closure.body: a closure's body is edited: a closure made before runs the new body
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.closure" :use [defclosure])
+(defstruct Point [(x i64) (y i64)])
+(defclosure offset [(p Point)] [(k i64)] i64 (+ (.y p) k))
+(def c (Var :cell (primitive/alloc-static (ptr offset))))
+(defn link [] (-> i64) (primitive/store! (.cell c) (offset-new (Point :x 1 :y 2))) 0)
+(defn run [] (-> i64) (offset-call (primitive/load (.cell c)) 10))
+;;@ expect (link) = 0
+;;@ expect (run) = 12
+;;@ edit
+(module app)
+(defclosure offset [(p Point)] [(k i64)] i64 (+ (.y p) (* 100 k)))
+;;@ reports (redefined offset--live-body)
+;;@ expect (run) = 1002
+;;@ edit
+(module app)
+(import "coil.closure" :use [defclosure])
+(defclosure offset [(p Point)] [(k i64)] i64 (+ (.x p) (* 1000 k)))
+;;@ reports (redefined offset--live-body)
+;;@ expect (run) = 10001
+;;@ edit
+(module app)
+(defclosure offset [(p Point)] [(k i64)] i64 (+ (.x p) (* 1000 k)))
+(defn run2 [] (-> i64) (+ (run) 1))
+;;@ reports (defined run2)
+;;@ expect (run2) = 10002
+
+;;@ scenario closure.shape: a closure given another parameter is refused: its values are laid out by its captures and parameters, and its code is compiled once and for all
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.closure" :use [defclosure])
+(defclosure scale [(n i64)] [(k i64)] i64 (* n k))
+(def c (Var :cell (primitive/alloc-static (ptr scale))))
+(defn link [] (-> i64) (primitive/store! (.cell c) (scale-new 3)) 0)
+(defn run [] (-> i64) (scale-call (primitive/load (.cell c)) 5))
+;;@ expect (link) = 0
+;;@ expect (run) = 15
+;;@ reject live: the closure `scale` is given other captures, parameters or another return
+(module app)
+(defclosure scale [(n i64)] [(k i64) (j i64)] i64 (* n (+ k j)))
+;;@ expect (run) = 15
+;;@ scenario closure.closure-callee: a closure body calls a live defn, which is edited; the closure must reach the new callee
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.closure" :use [defclosure])
+(defstruct Point [(x i64) (y i64)])
+(defn bump [(k i64)] (-> i64) k)
+(defclosure offset [(p Point)] [(k i64)] i64 (+ (.y p) (bump k)))
+(def c (Var :cell (primitive/alloc-static (ptr offset))))
+(defn link [] (-> i64) (primitive/store! (.cell c) (offset-new (Point :x 1 :y 2))) 0)
+(defn run [] (-> i64) (offset-call (primitive/load (.cell c)) 10))
+;;@ expect (link) = 0
+;;@ expect (run) = 12
+;;@ edit
+(module app)
+(defn bump [(k i64)] (-> i64) (* 100 k))
+;;@ expect (run) = 1002
+
+;;@ scenario closure.closure-captured-type: a closure in a global captures a Point by value; Point grows at the front; must refuse or read y right — refused: its environment holds the Point by value, which live does not follow
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.closure" :use [defclosure])
+(defstruct Point [(x i64) (y i64)])
+(defclosure offset [(p Point)] [(k i64)] i64 (+ (.y p) k))
+(def c (Var :cell (primitive/alloc-static (ptr offset))))
+(defn link [] (-> i64) (primitive/store! (.cell c) (offset-new (Point :x 1 :y 2))) 0)
+(defn run [] (-> i64) (offset-call (primitive/load (.cell c)) 10))
+;;@ expect (link) = 0
+;;@ expect (run) = 12
+;;@ reject live: not implemented: `app.offset-env` holds a `app.Point` under a name live does not follow to it
+(module app)
+(defstruct Point [(w i64 :default 0) (x i64) (y i64)])
+;;@ expect (run) = 12

@@ -4987,6 +4987,13 @@
               (const-form? f) (lower-const! (mut l) entries f)
               (or (member-form? f `live/init) (member-form? f `live/becomes)) 0
               (eager-form? f) 0
+              ; a closure as live has it is kept as written, so that one sent
+              ; again as it is is left out (`live-closures`)
+              (live-closure-form? f)
+                (do
+                  (keep-form! (mut l) f)
+                  (primitive/code-list-push! (.out l) f)
+                  0)
               ; a defn* or a macro the program has is not given again: live
               ; compiles the one once and for all, and the other's uses are
               ; expanded already; Coil gives neither another body under its
@@ -5462,7 +5469,151 @@
               (primitive/code-list-like modules (primitive/code-list-done out))))))
 
 (defn lower [(modules Code)] (-> Code)
-  (lower-modules (serving modules)))
+  (lower-modules (live-closures (serving modules))))
+
+;;; Whether F, a form of the module M as written, is a closure of
+;;; `coil.closure`: `(defclosure NAME [CAPTURE…] [PARAMETER…] RETURN BODY…)`,
+;;; each capture and parameter `(name type)`.
+(defn closure-form? [(m Code) (f Code) (accepted (ptr (ArrayList (slice u8))))] (-> bool)
+  (and (primitive/code-list? f)
+       (>= (primitive/code-count f) 6)
+       (primitive/code-sym? (primitive/code-nth f 0))
+       (= (primitive/code-source (primitive/code-nth f 0)) "defclosure")
+       (primitive/code-sym? (primitive/code-nth f 1))
+       ; the module imports it here, or the program has this closure as live
+       ; has it, which an earlier submission's import made one
+       (or (imports-path? m "coil.closure")
+           (has-closure? accepted (primitive/code-nth m 0) (primitive/code-nth f 1)))
+       (primitive/code-sym? (primitive/code-nth f 1))
+       (primitive/code-vector? (primitive/code-nth f 2))
+       (primitive/code-vector? (primitive/code-nth f 3))
+       (named-pairs? (primitive/code-nth f 2))
+       (named-pairs? (primitive/code-nth f 3))))
+
+;;; Whether M, a module as it is sent, imports PATH, by whoever wrote it.
+(defn imports-path? [(m Code) (path (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (for [i 1 (primitive/code-count m)]
+      (let [f (primitive/code-nth m i)]
+        (when (and (primitive/code-list? f)
+                   (>= (primitive/code-count f) 2)
+                   (= (primitive/code-source (primitive/code-nth f 0)) "import")
+                   (primitive/code-string? (primitive/code-nth f 1))
+                   (= (primitive/code-str (primitive/code-nth f 1)) path))
+          (set! found true)
+          0)))
+    (load found)))
+
+;;; Whether ACCEPTED, the forms the program keeps by `form-key`, has a closure
+;;; NAME of MODULE as live has it.
+(defn has-closure? [(accepted (ptr (ArrayList (slice u8)))) (module Code) (name Code)] (-> bool)
+  (let [prefix (primitive/code-str (primitive/code-source module) " (defclosure " (primitive/code-source name) " ")
+        (mut found) false]
+    (for [i 0 (len (load accepted))]
+      (when (starts-with (get (load accepted) i) prefix) (set! found true) 0))
+    (load found)))
+
+;;; Whether each element of V is `(name type)`, NAME a symbol.
+(defn named-pairs? [(v Code)] (-> bool)
+  (let [(mut ok) true]
+    (for [i 0 (primitive/code-count v)]
+      (let [p (primitive/code-nth v i)]
+        (unless (and (primitive/code-list? p)
+                     (= (primitive/code-count p) 2)
+                     (primitive/code-sym? (primitive/code-nth p 0)))
+          (set! ok false)
+          0)))
+    (load ok)))
+
+;;; The live function a closure NAME's body is: `NAME--live-body`.
+(defn closure-body-name [(name Code)] (-> Code)
+  (primitive/datum->syntax name (primitive/code-str (primitive/code-source name) "--live-body")))
+
+;;; Whether F is a closure as `live-closures` writes it: its body a call of
+;;; its live function.
+(defn live-closure-form? [(f Code)] (-> bool)
+  (and (primitive/code-list? f)
+       (= (primitive/code-count f) 6)
+       (primitive/code-sym? (primitive/code-nth f 0))
+       (= (primitive/code-source (primitive/code-nth f 0)) "defclosure")
+       (primitive/code-sym? (primitive/code-nth f 1))
+       (primitive/code-list? (primitive/code-nth f 5))
+       (> (primitive/code-count (primitive/code-nth f 5)) 0)
+       (same-text? (primitive/code-nth (primitive/code-nth f 5) 0) (closure-body-name (primitive/code-nth f 1)))))
+
+;;; The closure F, a `closure-form?`, as live has it: `(CLOSURE BODY)`. Its
+;;; body is the live function `NAME--live-body` of its captures and its
+;;; parameters, which CLOSURE, F with that body, calls: the closure's code is
+;;; a `defn*` that `coil.closure` writes, compiled once and for all, and what
+;;; it runs can be edited (Jimmy, 2026-11-29; the research's round 17).
+(defn live-closure [(f Code)] (-> Code)
+  (let [name (primitive/code-nth f 1)
+        caps (primitive/code-nth f 2)
+        params (primitive/code-nth f 3)
+        ret (primitive/code-nth f 4)
+        body-name (closure-body-name name)
+        arguments (primitive/code-list-new)
+        parameters (primitive/code-list-new)
+        body (primitive/code-list-new)]
+    (for [i 0 (primitive/code-count caps)]
+      (primitive/code-list-push! arguments (primitive/code-nth (primitive/code-nth caps i) 0))
+      (primitive/code-list-push! parameters (primitive/code-nth caps i)))
+    (for [i 0 (primitive/code-count params)]
+      (primitive/code-list-push! arguments (primitive/code-nth (primitive/code-nth params i) 0))
+      (primitive/code-list-push! parameters (primitive/code-nth params i)))
+    (for [i 5 (primitive/code-count f)]
+      (primitive/code-list-push! body (primitive/code-nth f i)))
+    (let [vector (primitive/code-nth `([~@(primitive/code-list-done parameters)]) 0)]
+      `((~(primitive/code-nth f 0) ~name ~caps ~params ~ret (~body-name ~@(primitive/code-list-done arguments)))
+        (~(primitive/datum->syntax name "defn") ~body-name ~vector (-> ~ret) ~@(primitive/code-list-done body))))))
+
+;;; MODULES with each closure of a module that imports `live` as live has it
+;;; (`live-closure`), in a session. A closure the program has, written as it
+;;; was, is left out but for its body; one whose captures, parameters or
+;;; return change is refused: its values are laid out by them, and its code is
+;;; compiled once and for all.
+(defn live-closures [(modules Code)] (-> Code)
+  (if (not (primitive/code-session-active?))
+      modules
+      (let [state (primitive/code-session-state (empty-state))
+            (mut accepted) (ArrayList::new [(slice u8)] (malloc-allocator))
+            out (primitive/code-list-new)]
+        (for [i 0 (primitive/code-count (state-forms state))]
+          (let [k (primitive/code-nth (state-forms state) i)]
+            (push! (mut accepted) (form-key (primitive/code-nth k 0) (primitive/code-nth k 1)))))
+        (for [mi 0 (primitive/code-count modules)]
+          (let [m (primitive/code-nth modules mi)]
+            (if (not (and (own-module? m) (lowers? m)))
+                (primitive/code-list-push! out m)
+                (let [forms (primitive/code-list-new)
+                      module (primitive/code-nth m 0)]
+                  (primitive/code-list-push! forms module)
+                  (for [i 1 (primitive/code-count m)]
+                    (let [f (primitive/code-nth m i)]
+                      (if (not (closure-form? m f (mut accepted)))
+                          (primitive/code-list-push! forms f)
+                          (let [both (live-closure f)
+                                closure (primitive/code-nth both 0)
+                                name (primitive/code-nth f 1)
+                                code (primitive/datum->syntax name (primitive/code-str (primitive/code-source name) "-code"))]
+                            (cond (named? (mut accepted) (form-key module closure))
+                                    0
+                                  (match (primitive/definition-kind (qualified module code))
+                                    (primitive/KindIs [_] true)
+                                    (primitive/KindNotInProgram [] false)
+                                    (primitive/KindNoProgram [] false))
+                                    (do
+                                      (primitive/code-session-condition! (not-implemented))
+                                      (primitive/report f
+                                                        (primitive/code-str "live: the closure `"
+                                                                            (primitive/code-source name)
+                                                                            "` is given other captures, parameters or another return: its values are laid out by them, and its code is compiled once and for all, so the change takes effect when the program starts again. What its body does is live: send it with the captures, parameters and return it has"))
+                                      0)
+                                  :else (do (primitive/code-list-push! forms closure) 0))
+                            (primitive/code-list-push! forms (primitive/code-nth both 1))))))
+                  (primitive/code-list-push! out (primitive/code-list-like m (primitive/code-list-done forms)))))))
+        (free! (mut accepted))
+        (primitive/code-list-like modules (primitive/code-list-done out)))))
 
 (defn lower-modules [(modules Code)] (-> Code)
   (let [(mut active) false]

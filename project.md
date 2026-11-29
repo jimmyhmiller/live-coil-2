@@ -534,6 +534,19 @@ A constant computed from a type, `(sizeof T)`, is defined again with it, and
 what reads it is compiled again. A constant that sizes a struct's array is
 not changed under it (refused, `not-implemented`).
 
+A closure's body is live (Jimmy, 2026-11-29). `coil.closure`'s
+`(defclosure NAME [CAPTURE…] [PARAMETER…] RETURN BODY…)` writes the closure's
+code as a `defn*`, compiled once and for all; live writes its body as a live
+function, `NAME--live-body`, of the captures and the parameters, which that
+code calls (`live-closures`). An edit of the body redefines it, and a
+closure made before runs the new body: `(redefined NAME--live-body)`. The
+`defclosure` itself, sent again as it is, is left out; one given other
+captures, parameters or another return is refused, as the closure's values
+are laid out by them. A capture of a type an edit lays out anew is refused
+as other storage live does not build again is. Each capture and parameter
+is `(name type)`; a closure that binds one by a pattern is compiled as
+written, and its body is not live.
+
 A macro, or a function macros call (a `defn` that takes or returns Code), is
 not given again: what uses it is expanded already, and Coil gives no static
 definition another body under its name. The edit is refused saying so.
