@@ -1874,6 +1874,7 @@
                                      (no-types))
                 0))
             (primitive/code-list-push! (.report l) `(deleted ~name))
+            (deleted! l (entry-name e) "method")
             (entries-put! entries module (entry-name e) `())
             0)))
       0)
@@ -1952,6 +1953,9 @@
                                                      `(retyped ~name)
                                                      `(defined ~name)))
                       0)
+                    ; defined again after an edit deleted it: what that paused
+                    ; is checked again (research round 39)
+                    (unless (entry? e) (readers-again! l entries key) 0)
                     0))
               (primitive/code-list-push! stubs (method-stub (.checked l) cell definition))
               (unless done

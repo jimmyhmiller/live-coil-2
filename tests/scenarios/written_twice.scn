@@ -39,3 +39,24 @@
 (impl Speak Dog (speak [(self (ptr Dog))] (-> i64) 777))
 ;;@ expect (uses-bark) = 50
 ;;@ expect (uses-speak) = 1
+
+;;@ scenario written-twice.method-again: a method an edit deletes, defined again, lets what it paused go on (research round 39)
+;;@ edit
+(module app) (import "live")
+(import "coil.var" :use [Var var-static])
+(defstruct Dog [(age i64)])
+(def dog (var-static Dog (Dog :age 1)))
+(impl Dog (bark [(d (ptr Dog))] (-> i64) 5) (wag [(d (ptr Dog))] (-> i64) 6))
+(defn uses-wag [] (-> i64) (Dog::wag (.cell dog)))
+;;@ expect (uses-wag) = 6
+;;@ edit
+(module app)
+(impl Dog (bark [(d (ptr Dog))] (-> i64) 5))
+;;@ reports (deleted wag)
+;;@ reports (paused uses-wag
+;;@ edit
+(module app)
+(impl Dog (bark [(d (ptr Dog))] (-> i64) 5) (wag [(d (ptr Dog))] (-> i64) 60))
+;;@ reports (defined wag)
+;;@ reports (recompiled uses-wag)
+;;@ expect (uses-wag) = 60

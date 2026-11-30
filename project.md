@@ -583,9 +583,13 @@ edit sends unchanged is left alone, unless it is paused. In a session, a
 name defined twice in a module, an impl of one trait for one type written
 twice, or a method written twice in a type's inherent impls is refused at
 the second (`defined-once!`). Sync sends a form together with the file's
-other inherent impls of its type. It does not send the second of two forms
-of one name, or of one trait impl. That form is `(pending FILE LINE KEY
-"…written twice in this file…")`, and the program keeps what it has.
+other inherent impls of its type. It does not send a copy the program
+lacks of a name the file defines twice, of a trait impl it writes twice, or
+of a type whose inherent impls write a method twice. What counts is which
+copy the program has, not which comes first in the file (research round 39).
+Each held copy is `(pending FILE LINE KEY "…written twice in this file…")`,
+and the program keeps what it has. A method defined again after an edit
+deleted it lets what was paused for want of it go on (`readers-again!`).
 
 A new `defn*`, or any definition live leaves as written, is reported
 `(defined NAME)` by live itself; sync no longer adds its own record.

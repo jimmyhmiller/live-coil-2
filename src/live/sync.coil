@@ -89,7 +89,9 @@
    (shape (slice u8) :default "")
    ; of an impl, whether it has no trait: a type's methods may be written in
    ; several such impls (research round 38)
-   (inherent bool :default false)])
+   (inherent bool :default false)
+   ; of an inherent impl, the names of its methods, each between spaces
+   (methods (slice u8) :default "")])
 
 ;;; A file read: its forms in order, or why the reader refused it, with the
 ;;; line and column the reader's diagnostic is at.
@@ -286,7 +288,36 @@
                (line i64) (column i64)] (-> Form)
   (let [(mut f) (form-kind-of a text x line column)]
     (set! (.shape f) (shape-of a text x))
+    (when (.inherent f) (set! (.methods f) (method-names a x)) 0)
     (load f)))
+
+;;; The names of the methods of X, an inherent impl, each between spaces.
+(defn method-names [(a (dyn Allocator)) (x (ptr reader/Sexp))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (push-str! (mut out) " ")
+    (for [i 1 (reader/sexp-count x)]
+      (let [m (reader/sexp-nth x i)]
+        (when (method? m)
+          (push-str! (mut out) (reader/sexp-sym (reader/sexp-nth m 0)))
+          (push-str! (mut out) " ")
+          0)))
+    (finish! (mut out))))
+
+;;; A method name METHODS (`method-names`) and OTHER both have, or "".
+(defn shared-method [(methods (slice u8)) (other (slice u8))] (-> (slice u8))
+  (let [(mut found) ""
+        (mut from) 1]
+    (for [k 1 (len methods)]
+      (when (= (cast i64 (get methods k)) 32)
+        (when (and (= (len (load found)) 0) (> k (load from)))
+          (let [name (subslice methods (- (load from) 1) (+ k 1))]
+            (match (find other name)
+              (Some [_] (set! found (subslice name 1 (- (len name) 1))))
+              (None [] 0)))
+          0)
+        (set! from (+ k 1))
+        0))
+    (load found)))
 
 (defn form-kind-of [(a (dyn Allocator)) (text (slice u8)) (x (ptr reader/Sexp))
                     (line i64) (column i64)] (-> Form)
@@ -360,7 +391,8 @@
 (defn free-forms! [(a (dyn Allocator)) (forms (ptr (ArrayList Form)))] (-> i64)
   (for [i 0 (len (load forms))]
     (alloc/free a (.key (elem forms i)))
-    (alloc/free a (.shape (elem forms i))))
+    (alloc/free a (.shape (elem forms i)))
+    (when (.inherent (elem forms i)) (alloc/free a (.methods (elem forms i))) 0))
   (free! forms)
   0)
 
@@ -527,33 +559,59 @@
             (if (>= (load found) 0)
                 (set! (mut matched) (load found) true)
                 (push! (mut touched) i))))
-        ; the second of two definitions of one name, or of two impls of one
-        ; trait for one type, is not sent: a build of the file refuses it, and
-        ; the program keeps what it has (research round 38)
+        ; a name the file defines twice, or an impl of one trait for one type
+        ; it writes twice, or a method a type's inherent impls write twice: a
+        ; build of the file refuses it. A copy the program does not have is
+        ; not sent, wherever it is in the file, and the program keeps what it
+        ; has; of a type whose impls write a method twice, none the program
+        ; does not have is sent (research rounds 38 and 39)
         (for [i 0 (len forms)]
           (let [f (elem (mut forms) i)
-                (mut first) -1]
-            (for [j 0 i]
-              (let [g (elem (mut forms) j)]
-                (when (and (< (load first) 0)
-                           (> (len (.key f)) 0)
-                           (= (.key f) (.key g))
-                           (match (.kind f)
-                             (Named [] (match (.kind g) (Named [] true) (_ false)))
-                             (Impl [] (and (not (.inherent f)) (not (.inherent g))
-                                           (match (.kind g) (Impl [] true) (_ false))))
-                             (_ false)))
-                  (set! first j)
-                  0)))
+                (mut other) -1
+                (mut method) ""]
+            (when (and (< (get found-of i) 0) (> (len (.key f)) 0))
+              (for [j 0 (len forms)]
+                (let [g (elem (mut forms) j)]
+                  (when (and (< (load other) 0) (!= i j) (= (.key f) (.key g)))
+                    (match (.kind f)
+                      (Named [] (match (.kind g) (Named [] (set! other j)) (_ 0)))
+                      (Impl []
+                        (match (.kind g)
+                          (Impl []
+                            (cond (and (not (.inherent f)) (not (.inherent g))) (set! other j)
+                                  (and (.inherent f) (.inherent g))
+                                    ; a method written in two impls of the type,
+                                    ; whichever impls they are
+                                    (for [k 0 (len forms)]
+                                      (for [l (+ k 1) (len forms)]
+                                        (let [h (elem (mut forms) k)
+                                              e (elem (mut forms) l)]
+                                          (when (and (< (load other) 0)
+                                                     (.inherent h) (.inherent e)
+                                                     (= (.key h) (.key f)) (= (.key e) (.key f))
+                                                     (> (len (shared-method (.methods h) (.methods e))) 0))
+                                            (set! method (shared-method (.methods h) (.methods e)))
+                                            (set! other (if (= k i) l k))
+                                            0))))
+                                  :else 0))
+                          (_ 0)))
+                      (_ 0))
+                    0)))
+              0)
             (push! (mut twice)
-                   (if (< (load first) 0)
+                   (if (< (load other) 0)
                        ""
                        (let [(mut why) (StrBuf::new a)]
                          (push-str! (mut why) "live: `")
-                         (push-str! (mut why) (.key f))
-                         (push-str! (mut why) "` is written twice in this file (first at line ")
-                         (push-i64! (mut why) (.line (elem (mut forms) (load first))))
-                         (push-str! (mut why) "), as a build of the file refuses: this one is not sent, and the program keeps what it has")
+                         (push-str! (mut why) (if (> (len (load method)) 0) (load method) (.key f)))
+                         (push-str! (mut why) (if (> (len (load method)) 0) "` is a method of `" "` is written twice in this file (also at line "))
+                         (when (> (len (load method)) 0)
+                           ; the type, after `impl `
+                           (push-str! (mut why) (subslice (.key f) 5 (len (.key f))))
+                           (push-str! (mut why) "` written twice in this file's impls of it (also at line ")
+                           0)
+                         (push-i64! (mut why) (.line (elem (mut forms) (load other))))
+                         (push-str! (mut why) "), as a build of the file refuses: this is not sent, and the program keeps what it has")
                          (finish! (mut why)))))))
         ; a form sent goes with the file's other inherent impls of its type:
         ; to the program they are one impl, declared again whole
@@ -569,7 +627,10 @@
                   (when (and (!= (get touched j) i)
                              (.inherent f)
                              (.inherent g)
-                             (= (.key f) (.key g)))
+                             (= (.key f) (.key g))
+                             ; of a type whose impls write a method twice,
+                             ; what the program has is not sent again
+                             (= (len (get twice (get touched j))) 0))
                     (set! sibling true)
                     0)))
               (when (or (load sent) (load sibling))

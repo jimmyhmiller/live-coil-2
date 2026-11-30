@@ -135,6 +135,29 @@ def main() -> int:
             edit("\n" + TWICE_BARK, "")
             check("taken out, nothing is sent", sync() == "()", sync())
 
+            # written above the program's copy: the program keeps its own
+            # wherever the file puts the other (research round 39)
+            edit(USES, TWICE_USES + "\n" + USES)
+            said = sync()
+            check("a copy written above the program's is not sent", "written twice in this file" in said
+                  and "(redefined" not in said, said)
+            check("and the program keeps its own", values() == "5 6 3", values())
+            edit(TWICE_USES + "\n", "")
+            check("taken out, nothing is sent", sync() == "()", sync())
+            check("and the program still has it", values() == "5 6 3", values())
+            edit(SPEAK, TWICE_SPEAK + "\n" + SPEAK)
+            said = sync()
+            check("an impl written above the program's is not sent", "written twice in this file" in said
+                  and "(redefined" not in said and values() == "5 6 3", said)
+            edit(TWICE_SPEAK + "\n", "")
+            check("taken out, nothing is sent", sync() == "()" and values() == "5 6 3", sync())
+            edit("(impl Dog (bark", TWICE_BARK + "\n(impl Dog (bark")
+            said = sync()
+            check("a method written above, in another impl of its type, is not sent",
+                  "`bark` is a method of `Dog` written twice" in said and "(deleted" not in said and values() == "5 6 3", said)
+            edit(TWICE_BARK + "\n", "")
+            check("taken out, nothing is sent", sync() == "()" and values() == "5 6 3", sync())
+
             edit("(-> i64) 5))", "(-> i64) 50))")
             said = sync()
             check("a save that changes one of Dog's impls changes that method", said == "((redefined bark))", said)
