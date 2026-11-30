@@ -7190,6 +7190,21 @@
                             (primitive/code-str said)
                             (primitive/code-source said)))))
 
+;;; The first node of X, in order, at which the checker reported an error:
+;;; `(NODE MESSAGE)`, or `()` when there is none.
+(defn first-check-error [(x Code)] (-> Code)
+  (match (primitive/check-error x)
+    (primitive/FailsAt [message] `(~x ~message))
+    (primitive/ChecksClean []
+      (let [(mut found) `()]
+        (when (primitive/code-list? x)
+          (for [i 0 (primitive/code-count x)]
+            (when (not (entry? (load found)))
+              (set! found (first-check-error (primitive/code-nth x i)))
+              0))
+          0)
+        (load found)))))
+
 ;;; F with each `(rt/printer-of VALUE)` in it replaced by the source of a
 ;;; printer for VALUE's type, as the checker inferred it.
 (defn printed [(f Code)] (-> Code)
@@ -7204,8 +7219,13 @@
                   (free! (mut b))
                   text)))
             (primitive/TypeUnknown []
-              (do (primitive/report f "live: the checker inferred no type for this value, so live has no printer to make for it")
-                  f)))
+              ; the value does not check: the checker's own error, where it
+              ; is, says why (research round 34)
+              (let [failed (first-check-error (primitive/code-nth f 1))]
+                (if (entry? failed)
+                    (primitive/report (primitive/code-nth failed 0) (primitive/code-str (primitive/code-nth failed 1)))
+                    (primitive/report f "live: the checker inferred no type for this value, so live has no printer to make for it"))
+                f)))
         (primitive/code-list? f)
           (let [out (primitive/code-list-new)]
             (for [i 0 (primitive/code-count f)]

@@ -7,7 +7,8 @@
 - one the program cannot delete, as a global was made from it, stays, and
   `sync` says so (`pending-delete`), with why;
 - a definition an eval deletes that the file still has is sent again by the
-  next `sync`, and what it paused goes on.
+  next `sync`, and what it paused goes on; an expression that calls it
+  meanwhile is told the compiler's error.
 
     tests/running/sync_deletes.py         (compiler from $COIL, else `coil`)
 
@@ -133,6 +134,9 @@ def main() -> int:
             said = value("(live/delete helper)")
             check("an eval deletes a function the file has", "(deleted helper)" in said and "(paused uses-helper" in said,
                   said)
+            said = value("(helper)")
+            check("an expression that calls it is told the compiler's error, not of a printer",
+                  "call to undefined function 'helper'" in said and "printer" not in said, said)
             said = sync()
             check("the next sync sends it again, and what it paused goes on",
                   "(defined helper)" in said and "(recompiled uses-helper)" in said, said)
