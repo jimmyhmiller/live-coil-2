@@ -626,14 +626,23 @@ that lays out anew what those functions hold:
 A woken thread goes back into its region ahead of an edit that waits, as one
 back from a blocking call does.
 
-An expression a client sends that calls a paused function does not wait
-(Jimmy, 2026-11-29, against A1's "parks the calling thread", which stays the
-rule for the program's threads): the redefinition is the client's to send,
-and the client waits for the expression. It lets go of the program, it is
-answered `eval-error` with `ex` `paused` and `err` saying the function and
-the record the edit that paused it gave, `(paused g "why")`, and its thread
-ends there (`pthread_exit`). What it did before the call stays done. What it
-held that live does not know of, a lock of the program's, it holds for good.
+An expression a client sends that calls a paused function is answered at
+once (Jimmy, 2026-11-29): the redefinition is the client's to send, and the
+client waits for the expression. The reply is `eval-error` with `ex` `paused`
+and `err` saying the function and the record the edit that paused it gave,
+`(paused g "why")`. Then the expression's thread waits on the function as a
+program thread does (A1), having let go of the program. Once the function is
+defined again it goes on without taking the program back, as what it has left
+to do, its defers among it, may be what a thread inside its region waits for;
+what it answers is dropped.
+
+An edit that only defines paused functions again, and lays nothing out anew,
+lands without waiting for threads inside their regions (`publish-fix-begin!`;
+Jimmy, 2026-11-29): no thread runs what it replaces, and a thread may be held
+in its region by a lock that a thread waiting on the function holds, which it
+lets go once the function is defined again. It waits only for an edit or an
+expression that has the program, and what earlier edits retired is not given
+back after it.
 
 Not done: a library's functions that run outside its callbacks (Veneer's
 event loop itself) run outside every region.

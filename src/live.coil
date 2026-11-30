@@ -589,6 +589,28 @@
        (= (primitive/code-count (primitive/code-nth f 4)) 1)
        (primitive/code-eq (primitive/code-nth (primitive/code-nth f 4) 0) `live/commit-fix)))
 
+;;; Whether F, a form of the module M an edit writes, defines a paused function
+;;; again (HANDLED has `paused KEY` for each, `lower-modules`): a live function,
+;;; or an impl one of whose methods is paused, which lands whole.
+(defn fix-form? [(m Code) (f Code) (handled (ptr (HashMap (slice u8) i64)))] (-> bool)
+  (or (and (live-defn? f)
+           (match (get (load handled)
+                       (primitive/code-str "paused " (key-of (primitive/code-nth m 0) (primitive/code-nth f 1))))
+             (Some [_] true)
+             (None [] false)))
+      (and (impl-form? f)
+           (let [(mut any) false]
+             (for [j (impl-methods-at f) (primitive/code-count f)]
+               (when (match (get (load handled)
+                                 (primitive/code-str "paused "
+                                                     (key-of (primitive/code-nth m 0)
+                                                             (method-key f (primitive/code-nth (primitive/code-nth f j) 0)))))
+                       (Some [_] true)
+                       (None [] false))
+                 (set! any true)
+                 0))
+             (load any)))))
+
 ;;; Whether MODULES has the entry `(live/commit-fix)`.
 (defn fixing? [(modules Code)] (-> bool)
   (let [(mut found) false]
@@ -1101,6 +1123,9 @@
    (compiled (ptr i64))
    ; the structs this submission changes, by qualified name
    (changed (ptr (ArrayList (slice u8))))
+   ; the variants whose fields it puts in another order, by qualified name
+   ; (`reordered-why`)
+   (reordered (ptr (ArrayList (slice u8))))
    ; every type this submission builds the values of again, by qualified
    ; name: those it changes, what holds one, and the traits of each
    (affected (ptr (ArrayList (slice u8))))
@@ -1199,6 +1224,7 @@
     :kept (.kept l)
     :compiled (.compiled l)
     :changed (.changed l)
+    :reordered (.reordered l)
     :affected (.affected l)
     :handled (.handled l)
     :checked (checked-module? module)
@@ -1376,7 +1402,13 @@
             (when (restub? l e names)
               (recheck-dependents! l entries (qualified (entry-module e) key) key names)
               0)
-            (if later
+            (cond
+              (> (len (reordered-why l entries e)) 0)
+                ; written for fields in the order they had: paused
+                (primitive/code-list-push! (.recheck l)
+                                           `(~(entry-module e) ~implementation ~key
+                                               (reordered (~(primitive/code-nth `(~(reordered-why l entries e)) 0)))))
+              later
                 ; compiled when it is called, or when the compiler gets to it,
                 ; once the check `pause` makes of it finds it typechecks
                 (let [text (primitive/code-nth `(~(primitive/code-source source)) 0)]
@@ -1387,6 +1419,7 @@
                   (primitive/code-list-push! (.recheck l)
                                              `(~(entry-module e) ~implementation ~key
                                                  (later ~text))))
+              :else
                 (primitive/code-list-push! (.recheck l)
                                            `(~(entry-module e) ~implementation ~key)))
             (entries-put! entries
@@ -1941,10 +1974,10 @@
                                    (retire-impl rt/Reshape (ptr ~object))
                                    (retire-impl rt/Repoint (ptr ~object))
                                    ~@(closure-walk-impls object)))]
-                    (set! (.handled l) key 1)
+                    (when home (set! (.handled l) key 1) 0)
                     ; code a function of the program's gave an object is
                     ; compiled for the types as they were
-                    (when (and (not again) (> (primitive/code-count setters) 0))
+                    (when (and home (not again) (> (primitive/code-count setters) 0))
                       (primitive/code-session-condition! (not-implemented))
                       (primitive/report name
                                         (primitive/code-str "live: `"
@@ -1956,7 +1989,8 @@
                     ; its code is compiled once and for all: one that a
                     ; function of the program's reads may be called with
                     ; values of types it had (Jimmy, 2026-11-29)
-                    (when (and (not again)
+                    (when (and home
+                               (not again)
                                (> (primitive/code-count readers) 0)
                                (code-holds-changed? module (primitive/code-nth form 1) names))
                       (primitive/code-session-condition! (not-implemented))
@@ -1969,10 +2003,19 @@
                                                             (primitive/code-source (primitive/code-nth form 1))
                                                             "-call`, or make the change when the program starts again"))
                       0)
-                    (for [k 0 (primitive/code-count walk)]
-                      (if home
-                          (primitive/code-list-push! (.out l) (primitive/code-nth walk k))
-                          (primitive/code-list-push! (.elsewhere l) `(~module ~(primitive/code-nth walk k))))))
+                    ; written by the closure's own module, which lays its
+                    ; environment or its object out anew too
+                    (when (and home (not again))
+                      (for [k 0 (primitive/code-count walk)]
+                        (primitive/code-list-push! (.out l) (primitive/code-nth walk k)))
+                      (let [through (suffixed object
+                                              (primitive/code-str "--again-"
+                                                                  (primitive/int->str (primitive/code-session-submission))))]
+                        (primitive/code-list-push! (.out l) (closure-again-form module object through))
+                        (primitive/code-list-push! (.leftovers l) `(~module defn ~through))
+                        (primitive/code-list-push! (.surveys l) `(rt/closures-again! (primitive/fnptr-of ~through))))
+                      0)
+                    0)
                 (and home (impl-form? form))
                   (lower-impl! l entries (with-again l module form) true)
                 home
@@ -2585,6 +2628,29 @@
         0))
     (load at)))
 
+;;; Why E, a live function whose dependencies are the compiler's, is paused
+;;; by the edit L lowers, or "": it uses a variant whose fields the edit puts
+;;; in another order (`followed-variant`), and is not sent with it. Its
+;;; patterns and constructions of the variant were written for the order it
+;;; had, and compiled again as they are they would take the fields in the new
+;;; one (research round 20).
+(defn reordered-why [(l (ptr Lowering)) (entries (ptr Table)) (e Code)] (-> (slice u8))
+  (let [(mut why) ""]
+    (for [i 0 (len (load (.reordered l)))]
+      (let [variant (get (load (.reordered l)) i)
+            users (dependent-entries entries (qualified-symbol (.module l) variant))]
+        (for [k 0 (primitive/code-count users)]
+          (let [u (primitive/code-nth users k)]
+            (when (and (= (len (load why)) 0)
+                       (same-text? (entry-module u) (entry-module e))
+                       (same-text? (entry-name u) (entry-name e)))
+              (set! why
+                    (primitive/code-str "it uses `"
+                                        variant
+                                        "`, whose fields this edit puts in another order: a pattern or a construction of it by position would take them in the new one. Send it with the edit, written for the order they have now"))
+              0)))))
+    (load why)))
+
 ;;; Lay the sum NAME out anew, as `reshape-struct!` does a struct.
 (defn reshape-sum! [(l (ptr Lowering))
                     (name Code)
@@ -2648,6 +2714,10 @@
                   ; them now; one it no longer has is let go
                   (let [built (primitive/code-list-new)
                         now-fields (variant-fields followed)]
+                    ; what uses it by position, written for the order it had,
+                    ; is paused (`reordered-why`)
+                    (let [q (primitive/code-source (qualified (.module l) v-name))]
+                      (unless (named? (.reordered l) q) (push! (.reordered l) q) 0))
                     (for [n 0 (primitive/code-count now-fields)]
                       (let [k (field-position v-fields (primitive/code-nth (primitive/code-nth now-fields n) 0))
                             field (primitive/code-nth v-fields k)]
@@ -3920,15 +3990,44 @@
 ;;; The impl of `live.rt/Repoint` for NOW, a map `(HashMap K V)` whose keys,
 ;;; Ks, are of a type the landing edit lays out anew, and whose values as they
 ;;; were are BEFORE's: a map that holds any entries refuses the edit, as live
-;;; does not build its entries again (ruling 2, 2026-11-28).
-(defn keyed-map-guard [(now Code) (before Code)] (-> Code)
+;;; does not build its entries again (ruling 2, 2026-11-28). One a migration
+;;; of the edit was to build again is looked at once the migrations have run:
+;;; the reply says how many of its entries their own key does not find
+;;; (`live.rt/keys-later!`; Jimmy, 2026-11-29). L's module gets the function
+;;; that counts them.
+(defn keyed-map-guard [(l (ptr Lowering)) (now Code) (before Code)] (-> Code)
   (let [of (primitive/gensym)
         at (primitive/gensym)
         offset (primitive/gensym)
         whole (primitive/gensym)
-        text (primitive/code-nth `(~(primitive/code-source now)) 0)]
+        text (primitive/code-nth `(~(primitive/code-source now)) 0)
+        made (match (get (load (.handled l)) "key counters") (Some [n] n) (None [] 0))
+        counter (primitive/datum->syntax (.module l)
+                                         (primitive/code-str "live--keys-"
+                                                             (primitive/int->str (primitive/code-session-submission))
+                                                             "-"
+                                                             (primitive/int->str made)))
+        snapshot (primitive/datum->syntax (.module l)
+                                          (primitive/code-str "live--key-snapshot-"
+                                                              (primitive/int->str (primitive/code-session-submission))
+                                                              "-"
+                                                              (primitive/int->str made)))
+        held (primitive/gensym)
+        kept (primitive/gensym)
+        k (primitive/code-nth now 1)
+        v (primitive/code-nth now 2)]
+    (set! (.handled l) "key counters" (+ made 1))
+    (primitive/code-list-push! (.out l)
+                               `(defn* ~snapshot :cc (cc/C) [(~held (ptr u8))] (-> (ptr u8))
+                                  (rt/keys-snapshot [~k ~v] ~held)))
+    (primitive/code-list-push! (.out l)
+                               `(defn* ~counter :cc (cc/C) [(~held (ptr u8)) (~kept (ptr u8))] (-> i64)
+                                  (rt/keys-stale [~k ~v] ~held ~kept)))
+    (primitive/code-list-push! (.leftovers l) `(~(.module l) defn ~snapshot))
+    (primitive/code-list-push! (.leftovers l) `(~(.module l) defn ~counter))
     `(impl rt/Repoint ~now
-       (repoint! [(~of (rt/Of ~now)) (~at (ptr u8))] (-> i64) 0)
+       (repoint! [(~of (rt/Of ~now)) (~at (ptr u8))] (-> i64)
+         (rt/keys-later! ~at (primitive/fnptr-of ~snapshot) (primitive/fnptr-of ~counter)))
        (repoint-was! [(~of (rt/Of ~now)) (~at (ptr u8))] (-> i64)
          (rt/counted-behind! [~(primitive/code-nth now 1)]
                              (rt/bytes-of (primitive/field (rt/at-bytes [~before] ~at) len))
@@ -4284,7 +4383,7 @@
                                     (do
                                       (retire-instance-repoint! l impls now)
                                       (primitive/code-list-push! (.out l)
-                                                                 (keyed-map-guard now before))
+                                                                 (keyed-map-guard l now before))
                                       (primitive/code-list-push! (.report l)
                                                                  `(not-rebuilt ~(primitive/code-nth item
                                                                                                     2)
@@ -5033,6 +5132,7 @@
                     (roots (ptr Records))
                     (compiled (ptr i64))
                     (changed (ptr (ArrayList (slice u8))))
+                    (reordered (ptr (ArrayList (slice u8))))
                     (affected (ptr (ArrayList (slice u8))))
                     (handled (ptr (HashMap (slice u8) i64)))
                     (notes CodeBuilder)
@@ -5063,6 +5163,7 @@
             :kept kept
             :compiled compiled
             :changed changed
+            :reordered reordered
             :affected affected
             :handled handled
             :checked false
@@ -5296,7 +5397,12 @@
                                                        `()
                                                        `((rt/edit-begin!)))
                                                  ~@(said-of (mut l) others)
-                                                 (rt/publish-begin! ~(moves-values? (mut l))))
+                                                 ~(if (and (match (get (load (.handled l)) "only fixes")
+                                                             (Some [_] true)
+                                                             (None [] false))
+                                                           (not (moves-values? (mut l))))
+                                                      `(rt/publish-fix-begin!)
+                                                      `(rt/publish-begin! ~(moves-values? (mut l)))))
                                                (do
                                                  (rt/epoch! ~(primitive/code-session-submission))
                                                  ~(if (moves-values? (mut l))
@@ -5679,7 +5785,7 @@
 ;;; with the closure's record, which a session keeps, and which lowering
 ;;; writes as the closure's impls for the walk (`closure-walk-impls`); without
 ;;; one they are among the forms.
-(defn closure-forms [(f Code) (with-record bool)] (-> Code)
+(defn closure-forms [(module Code) (f Code) (with-record bool)] (-> Code)
   (let [name (primitive/code-nth f 1)
         caps (primitive/code-nth f 2)
         params (primitive/code-nth f 3)
@@ -5755,6 +5861,7 @@
                                        ~@cap-stores
                                        (primitive/store! (primitive/field ~object code) (primitive/fnptr-of ~code))
                                        (primitive/store! (primitive/field ~object env) ~made)
+                                       (rt/closure-made! ~(type-text module name) (rt/bytes-of ~object))
                                        ~object)))
       (primitive/code-list-push! out
                                  `(~defn ~call ~object-params (-> ~ret)
@@ -5770,6 +5877,7 @@
       (primitive/code-list-push! out
                                  `(~defn ~free-name [(~object (ptr ~name))] (-> i64)
                                      (do
+                                       (rt/closure-freed! (rt/bytes-of ~object))
                                        ~(if empty
                                             `0
                                             `(alloc/destroy (alloc/malloc-allocator) (primitive/load (primitive/field ~object env))))
@@ -5822,19 +5930,13 @@
                                       (primitive/cast i64 (primitive/sizeof (ptr ~name))))
                                     (was-align [(~self (ptr (ptr ~name)))] (-> i64)
                                       (primitive/cast i64 (primitive/alignof (ptr ~name))))
+                                    ; the object stays where it is: its environment
+                                    ; is built again as each object's is
+                                    ; (`closure-again-form`)
                                     (reshape! [(~self (ptr (ptr ~name))) (~was (ptr u8))] (-> i64)
-                                      (let [~object (primitive/load (rt/at-bytes [(ptr ~name)] ~was))]
-                                        (unless (rt/null? ~object)
-                                          (rt/closure-again! (rt/bytes-of ~object)
-                                                             (primitive/cast (ptr (ptr ~env)) (primitive/field ~object env)))
-                                          ; the code as it is compiled now
-                                          (primitive/store! (primitive/field ~object code)
-                                                            (primitive/fnptr-of ~(suffixed name "--code")))
-                                          0)
-                                        (primitive/store! ~self ~object)
-                                        0))
-                                    (reshapes? [(~self (ptr (ptr ~name)))] (-> bool)
-                                      (rt/env-reshapes? [~env]))))
+                                      (primitive/store! ~self (primitive/load (rt/at-bytes [(ptr ~name)] ~was)))
+                                      0)
+                                    (reshapes? [(~self (ptr (ptr ~name)))] (-> bool) false)))
       (primitive/code-list-push! out
                                  `(impl rt/Repoint (ptr ~name)
                                     (repoint! [(~of (rt/Of (ptr ~name))) (~at (ptr u8))] (-> i64)
@@ -5852,6 +5954,34 @@
                                     (ends [(~of (rt/Of (ptr ~name)))] (-> i64) (rt/tag-of [(ptr ~name)]))
                                     (named [(~of (rt/Of (ptr ~name)))] (-> (slice u8)) "a closure")))
     (primitive/code-list-done out)))
+
+;;; THROUGH, a function of the edit that lays the closure NAME of MODULE out
+;;; anew, which goes through each object `NAME-new` made (`live.rt/closures-of`)
+;;; as the walk is at: it surveys the object's environment, builds it again in
+;;; the layout it has now and points the object at it and at the closure's code
+;;; as it is now, and makes what it holds point where what it pointed at is
+;;; (`live.rt/closures-again!`). Whatever holds the object, a global or only a
+;;; thread's local, the object is where it was and holds what it held.
+(defn closure-again-form [(module Code) (name Code) (through Code)] (-> Code)
+  (let [env (suffixed name "-env")
+        objects (primitive/gensym)
+        i (primitive/gensym)
+        o (primitive/gensym)
+        at (primitive/gensym)]
+    `(defn* ~through :cc (cc/C) [] (-> i64)
+       (let [(mut ~objects) (rt/closures-of ~(type-text module name))]
+         (for [~i 0 (len ~objects)]
+           (let [~o (rt/at-bytes [~name] (primitive/cast (ptr u8) (get ~objects ~i)))
+                 ~at (primitive/cast (ptr (ptr ~env)) (primitive/field ~o env))]
+             (rt/closure-survey! ~at)
+             (when (rt/rebuilding?)
+               (rt/closure-again! (rt/bytes-of ~o) ~at)
+               (primitive/store! (primitive/field ~o code) (primitive/fnptr-of ~(suffixed name "--code")))
+               0)
+             (rt/closure-walk! ~at)
+             0))
+         (free! (mut ~objects))
+         0))))
 
 ;;; The functions, besides the closure's own `NAME-new`, `NAME-call` and
 ;;; `NAME-set-code!`, that read or write the `code` field of NAME, a closure
@@ -5923,8 +6053,8 @@
 
 ;;; The body of the closure F, a `closure-form?`: `NAME--live-body`, a live
 ;;; function of its captures and parameters.
-(defn closure-body-form [(f Code)] (-> Code)
-  (let [forms (closure-forms f false)
+(defn closure-body-form [(module Code) (f Code)] (-> Code)
+  (let [forms (closure-forms module f false)
         wanted (primitive/code-source (closure-body-name (primitive/code-nth f 1)))
         (mut found) `()]
     (for [i 0 (primitive/code-count forms)]
@@ -5971,7 +6101,7 @@
                             (cond ; laid out as the program has it: its body
                                   ; is what may be new
                                   (named? (mut accepted) (form-key module record))
-                                    (do (primitive/code-list-push! forms (closure-body-form f)) 0)
+                                    (do (primitive/code-list-push! forms (closure-body-form module f)) 0)
                                   (or (has-closure? (mut accepted) module name)
                                       (match (primitive/definition-kind (qualified module code))
                                         (primitive/KindIs [_] true)
@@ -5985,10 +6115,10 @@
                                                         (primitive/code-str "live: the closure `"
                                                                             (primitive/code-source name)
                                                                             "` is given other captures, parameters or another return: its values are laid out by them, and its code is compiled once and for all, so the change takes effect when the program starts again. What its body does is live: send it with the captures, parameters and return it has"))
-                                      (primitive/code-list-push! forms (closure-body-form f))
+                                      (primitive/code-list-push! forms (closure-body-form module f))
                                       0)
                                   :else
-                                    (let [all (closure-forms f (primitive/code-session-active?))]
+                                    (let [all (closure-forms module f (primitive/code-session-active?))]
                                       (for [k 0 (primitive/code-count all)]
                                         (primitive/code-list-push! forms (primitive/code-nth all k)))
                                       0))))))
@@ -6016,6 +6146,7 @@
               (mut types) (records-new)
               (mut kept) (records-new)
               (mut changed) (ArrayList::new [(slice u8)] (malloc-allocator))
+              (mut reordered) (ArrayList::new [(slice u8)] (malloc-allocator))
               (mut affected) (ArrayList::new [(slice u8)] (malloc-allocator))
               (mut handled) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))
               notes (primitive/code-list-new)
@@ -6047,44 +6178,40 @@
                     (primitive/code-str "paused " (key-of (primitive/code-nth p 0) (primitive/code-nth p 1)))
                     1)))
           ; an edit that lands ahead of one that waits defines paused
-          ; functions again, and nothing else
-          (when (fixing? modules)
-            (set! (mut handled) "fixing" 1)
+          ; functions again, and nothing else; one that only does that, sent
+          ; or not ahead, lands without waiting for threads inside their
+          ; regions (Jimmy, 2026-11-29)
+          (let [(mut fixes) 0
+                (mut others) 0]
             (for [i 0 (primitive/code-count modules)]
               (let [m (primitive/code-nth modules i)]
                 (when (lowers? m)
                   (for [k 1 (primitive/code-count m)]
                     (let [f (primitive/code-nth m k)]
-                      (unless (or (commit-entry? f)
-                                  (and (primitive/code-list? f)
-                                       (> (primitive/code-count f) 0)
-                                       (= (primitive/code-source (primitive/code-nth f 0)) "import"))
-                                  (and (live-defn? f)
-                                       (match (get (mut handled)
-                                                   (primitive/code-str "paused "
-                                                                       (key-of (primitive/code-nth m 0)
-                                                                               (primitive/code-nth f 1))))
-                                         (Some [_] true)
-                                         (None [] false)))
-                                  ; an impl lands whole, for a method of it
-                                  ; that is paused
-                                  (and (impl-form? f)
-                                       (let [(mut any) false]
-                                         (for [j (impl-methods-at f) (primitive/code-count f)]
-                                           (when (match (get (mut handled)
-                                                             (primitive/code-str "paused "
-                                                                                 (key-of (primitive/code-nth m 0)
-                                                                                         (method-key f (primitive/code-nth (primitive/code-nth f j) 0)))))
-                                                   (Some [_] true)
-                                                   (None [] false))
-                                             (set! any true)
-                                             0))
-                                         (load any))))
-                        (primitive/code-session-condition! (not-only-fixes))
-                        (primitive/report f
-                                          "live: an edit sent while another waits for a thread parked on a paused function lands ahead of it only when all it does is define paused functions again; this form does more, so the edit waits for its turn")
-                        0)))
-                  0))))
+                      (cond (or (commit-entry? f)
+                                (and (primitive/code-list? f)
+                                     (> (primitive/code-count f) 0)
+                                     (or (= (primitive/code-source (primitive/code-nth f 0)) "import")
+                                         ; an expression that has run, which the
+                                         ; submission retires
+                                         (= (primitive/code-source (primitive/code-nth f 0)) "retire-defn"))))
+                              0
+                            (fix-form? m f (mut handled))
+                              (set! fixes (+ (load fixes) 1))
+                            :else
+                              (do
+                                (set! others (+ (load others) 1))
+                                (when (fixing? modules)
+                                  (primitive/code-session-condition! (not-only-fixes))
+                                  (primitive/report f
+                                                    "live: an edit sent while another waits for a thread parked on a paused function lands ahead of it only when all it does is define paused functions again; this form does more, so the edit waits for its turn")
+                                  0)
+                                0))))
+                  0)))
+            (when (fixing? modules) (set! (mut handled) "fixing" 1) 0)
+            (when (and (> (load fixes) 0) (= (load others) 0))
+              (set! (mut handled) "only fixes" 1)
+              0))
           ; the structs this submission changes: an impl it writes for one is
           ; declared again
           (for [i 0 (primitive/code-count modules)]
@@ -6154,6 +6281,7 @@
                                         (mut roots)
                                         (mut compiled)
                                         (mut changed)
+                                        (mut reordered)
                                         (mut affected)
                                         (mut handled)
                                         notes
@@ -6216,6 +6344,7 @@
           (records-free! (mut types))
           (records-free! (mut kept))
           (free! (mut changed))
+          (free! (mut reordered))
           (free! (mut affected))
           (free! (mut handled))
           `(do
@@ -6854,7 +6983,10 @@
                             (f Code)
                             (building bool)]
   (-> i64)
-  (when (primitive/code-list? f)
+  ; taking a function's address is no call of it
+  (when (and (primitive/code-list? f)
+             (not (and (> (primitive/code-count f) 0)
+                       (= (last-part (primitive/code-source (primitive/code-nth f 0))) "fnptr-of"))))
     (match (primitive/code-decl f)
       (primitive/Declared [module kind name signature]
                           (match kind
@@ -6924,6 +7056,13 @@
 
 ;;; Whether R, a record of the submission's recheck, is of a function left for
 ;;; later: `(MODULE IMPLEMENTATION KEY (later TEXT))`.
+;;; Whether R, a record of a function an edit checks again, says it is paused
+;;; as it uses a variant whose fields the edit puts in another order:
+;;; `(MODULE IMPLEMENTATION KEY (reordered (WHY)))`.
+(defn reordered-record? [(r Code)] (-> bool)
+  (and (> (primitive/code-count r) 3)
+       (= (primitive/code-source (primitive/code-nth (primitive/code-nth r 3) 0)) "reordered")))
+
 (defn later-record? [(r Code)] (-> bool)
   (and (> (primitive/code-count r) 3)
        (= (primitive/code-source (primitive/code-nth (primitive/code-nth r 3) 0)) "later")))
@@ -7341,6 +7480,27 @@
           0)))
     (load found)))
 
+;;; TYPES, records `(MODULE NAME SOURCE)` (`state-types`), without the objects
+;;; of the closures FORMS (`state-forms`) keeps a record of (`closure-record`):
+;;; an edit that lays one out anew builds each object where it is, whatever
+;;; holds it (`closure-again-form`), so a pointer to one a thread keeps between
+;;; regions points at it as it is.
+(defn without-closure-objects [(types Code) (forms Code)] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (for [i 0 (primitive/code-count types)]
+      (let [t (primitive/code-nth types i)
+            (mut closure) false]
+        (for [k 0 (primitive/code-count forms)]
+          (let [r (primitive/code-nth forms k)
+                form (primitive/code-nth r 1)]
+            (when (and (closure-record? form)
+                       (same-text? (primitive/code-nth r 0) (primitive/code-nth t 0))
+                       (same-text? (primitive/code-nth form 1) (primitive/code-nth t 1)))
+              (set! closure true)
+              0)))
+        (unless (load closure) (primitive/code-list-push! out t) 0)))
+    (primitive/code-list-done out)))
+
 ;;; The structs and sums MODULES of a program not in a session define, as
 ;;; `state-types` lists a session's: `(MODULE NAME SOURCE)`.
 (defn types-written [(modules Code)] (-> Code)
@@ -7413,7 +7573,11 @@
                 (primitive/code-list-push! forms
                                            (if (= (primitive/code-count r) 0)
                                                f
-                                               (let [error (first-error f)
+                                               (let [error (if (reordered-record? r)
+                                                               ; written for an order its
+                                                               ; variant's fields no longer have
+                                                               (primitive/code-nth (primitive/code-nth r 3) 1)
+                                                               (first-error f))
                                                      key (primitive/code-nth r 2)
                                                      name
                                                        (primitive/code-nth (entry-source (entry-of (mut table)
@@ -7467,7 +7631,7 @@
         ; what runs as the edit lands may not wait on a paused function: it
         ; would wait with the program held, or with nothing left to redefine it
         ; a `defn*` of the program's that carries a live value into a region
-        (say-carried! modules (state-types state))
+        (say-carried! modules (without-closure-objects (state-types state) (state-forms state)))
         ; a thread's entry or a callback that runs live code outside a region
         (say-outside! modules)
         ; what builds the program's values again does not read a global the

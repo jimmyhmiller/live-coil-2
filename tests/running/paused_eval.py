@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """An expression a client sends that calls a paused function is answered
-`eval-error`, `ex` `paused`, with what the edit that paused it said, and is
-stopped there: the client does not wait for the function's redefinition, and
-what the expression did before the call stays done. A thread of the program
-that calls it still waits for the redefinition (SPEC.md A1) (Jimmy,
+`eval-error`, `ex` `paused`, with what the edit that paused it said: the
+client does not wait for the function's redefinition, and what the expression
+did before the call stays done (it then waits on the function, and finishes
+once it is defined again: tests/running/paused_park.py). A thread of the
+program that calls it still waits for the redefinition (SPEC.md A1) (Jimmy,
 2026-11-29; the research's eighteenth round).
 
     tests/running/paused_eval.py         (compiler from $COIL, else `coil`)

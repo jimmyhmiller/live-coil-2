@@ -133,10 +133,23 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# A closure only a thread's local holds is built again by an edit too.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/closures_local.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # An expression that calls a paused function is answered `paused`, not left
 # waiting; a thread of the program still waits.
 if [ $# = 0 ]; then
   out=$(COIL="$COIL" python3 tests/running/paused_eval.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
+# It waits there, and finishes with its defers once the function is defined
+# again; an edit that only does that lands while threads are in their regions.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/paused_park.py 2>&1); rc=$?
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi

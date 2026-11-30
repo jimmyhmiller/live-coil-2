@@ -438,7 +438,9 @@
    ; the function the expression was compiled as
    (name (slice u8))
    ; what it writes its value to
-   (out StrBuf)])
+   (out StrBuf)
+   ; whether its client was answered already: it called a paused function
+   (answered bool)])
 
 (defn run-expression [(argument (ptr i8))] (-> (ptr i8))
   (let [run (primitive/cast (ptr Running) argument)]
@@ -447,20 +449,20 @@
                                         (.code run))
                         (field run out))
     (rt/running! (primitive/cast (ptr i8) 0))
-    (answer! (.connection run) (.id run) (.session run) (.ns run) (str (load (field run out))))
+    (unless (.answered run)
+      (answer! (.connection run) (.id run) (.session run) (.ns run) (str (load (field run out))))
+      0)
     (ran! run)
     (primitive/cast (ptr i8) 0)))
 
-;;; The expression RUNNING, a `Running`, called a paused function, which a
-;;; thread of the program would wait on: it is refused as `paused`, with WHY,
-;;; the text and its length, and its thread ends there (Jimmy, 2026-11-29).
-;;; What it did before the call stays done.
+;;; The expression RUNNING, a `Running`, called a paused function: its client
+;;; is answered `paused`, with WHY, the text and its length, and the
+;;; expression waits on the function as a thread of the program does. When it
+;;; goes on and returns, what it answers is dropped (Jimmy, 2026-11-29).
 (defn stop-run :cc (cc/C) [(running (ptr i8)) (why (ptr u8)) (length i64)] (-> i64)
   (let [run (primitive/cast (ptr Running) running)]
     (refuse! (.connection run) (.id run) (.session run) "paused" (slice::new why length))
-    (alloc/free (alloc/malloc-allocator) (slice::new why length))
-    (ran! run)
-    (pthread_exit (primitive/cast (ptr i8) 0))
+    (set! (.answered run) true)
     0))
 
 ;;; What RUN, an expression, holds once it has run or been stopped: its
@@ -814,7 +816,8 @@
       (when (.adopted s) (write-status! s a) 0)
       0)
     (cond (and (.fixing s) (!= status 0) (= kind 2)) 0
-          (= status 0) (answer! c id session ns report)
+          ; with what the migrations left of maps they were to build again
+          (= status 0) (answer! c id session ns (rt/with-stale-keys report))
           refused (refuse! c id session "needs-migration" why)
           old-code (refuse! c id session "old-code-in-use" why)
           ; the condition live's transform gives an edit of a kind it does not
@@ -862,7 +865,8 @@
                         :session (copy session)
                         :ns (copy ns)
                         :name (copy name)
-                        :out (StrBuf::new a)))
+                        :out (StrBuf::new a)
+                        :answered false))
         (mut worker) (primitive/zeroed thread/Thread)]
     (retain! c)
     (when (!= (thread/Thread::spawn (mut worker)
@@ -2048,7 +2052,11 @@
                 (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
                 (set! turn false)
                 ; a check sent the program nothing to land
-                (when (not (.held s)) (rt/land! (= status 0)) 0)
+                (when (not (.held s))
+                  (rt/land! (= status 0))
+                  ; what the migrations left of maps they were to build again
+                  (when (= status 0) (push-records! (mut report) (rt/with-stale-keys "()")) 0)
+                  0)
                 ; to send what is left: the turn before the lock, as every
                 ; edit takes them
                 (when (not (load done))
@@ -2389,7 +2397,6 @@
           (unlock! (field s lock)))))
 
 (extern pthread_detach :cc (cc/C) [(ptr i8)] (-> i32))
-(extern pthread_exit :cc (cc/C) [(ptr i8)] (-> i32))
 
 ; ---- functions compiled when they are called -------------------------------------------
 

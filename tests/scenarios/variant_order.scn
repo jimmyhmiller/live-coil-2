@@ -164,3 +164,48 @@
 (defn stash [] (-> i64) 0)
 (defn hx [] (-> i64) (match (primitive/load (.cell link)) (To [n p] (+ (.x p) n)) (Unset [] -1)))
 ;;@ expect (hx) = 8
+
+;;@ scenario variant.reorder-positional-match: Rect's fields swap and wh, which matches (Rect [w h]) by position, is not sent with the edit: wh is paused, not compiled again to read w as h; sent again, it reads the value the global kept (research round 20)
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defsum Shape (Circle [(r i64)]) (Rect [(w i64) (h i64)]))
+(def s (var-static Shape (Rect 2 30)))
+(defn wh [] (-> i64) (match (primitive/load (.cell s)) (Rect [w h] (+ w (* 100 h))) (_ -1)))
+(defn other [] (-> i64) 7)
+;;@ expect (wh) = 3002
+;;@ edit
+(module app)
+(defsum Shape (Circle [(r i64)]) (Rect [(h i64) (w i64)]))
+(def s (var-static Shape (Rect 30 2)))
+;;@ reports (paused wh "it uses `app.Rect`, whose fields this edit puts in another order
+;;@ expect (other) = 7
+;;@ edit
+(module app)
+(defn wh [] (-> i64) (match (primitive/load (.cell s)) (Rect [h w] (+ w (* 100 h))) (_ -1)))
+;;@ expect (wh) = 3002
+
+;;@ scenario variant.reorder-positional-construct: Rect's fields swap and mk, which constructs (Rect 2 30) by position, is not sent with the edit: mk is paused, not compiled again to build h=2 w=30 (research round 20)
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defsum Shape (Circle [(r i64)]) (Rect [(w i64) (h i64)]))
+(def s (var-static Shape (Rect 2 30)))
+(defn mk [] (-> i64) (primitive/store! (.cell s) (Rect 2 30)) 0)
+(defn ww [] (-> i64) (match (primitive/load (.cell s)) (Rect [w h] w) (_ -1)))
+;;@ expect (mk) = 0
+;;@ expect (ww) = 2
+;;@ edit
+(module app)
+(defsum Shape (Circle [(r i64)]) (Rect [(h i64) (w i64)]))
+(def s (var-static Shape (Rect 30 2)))
+(defn ww [] (-> i64) (match (primitive/load (.cell s)) (Rect [h w] w) (_ -1)))
+;;@ reports (paused mk "it uses `app.Rect`
+;;@ expect (ww) = 2
+;;@ edit
+(module app)
+(defn mk [] (-> i64) (primitive/store! (.cell s) (Rect 30 2)) 0)
+;;@ expect (mk) = 0
+;;@ expect (ww) = 2

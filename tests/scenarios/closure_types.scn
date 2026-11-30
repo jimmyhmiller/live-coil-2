@@ -210,3 +210,50 @@
 (module app)
 (defstruct Point [(z i64 :default 9) (x i64) (y i64)])
 ;;@ expect (direct) = 543
+
+;;@ scenario closure-types.in-map: closures as a map's values, each capturing a Point; Point gains a field in front: each runs on the Point it captured (research round 21)
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.hashmap" :use *)
+(import "coil.closure" :use [defclosure])
+(defstruct Point [(x i64) (y i64)])
+(defclosure shift [(p Point)] [(d i64)] i64 (+ (.x p) (* 10 (.y p)) d))
+(def m (Var :cell (primitive/alloc-static (HashMap i64 (ptr shift)))))
+(defn link [] (-> i64)
+  (primitive/store! (.cell m) (HashMap::new-scalar [i64 (ptr shift)] (malloc-allocator)))
+  (for [i 0 5] (set! (.cell m) i (shift-new (Point :x i :y (* 2 i)))))
+  0)
+(defn run [] (-> i64) (let [(mut t) 0] (for [i 0 5] (match (get (primitive/load (.cell m)) i) (Some [f] (set! t (+ (load t) (shift-call f 0)))) (None [] 0))) (load t)))
+;;@ expect (link) = 0
+;;@ expect (run) = 210
+;;@ edit
+(module app)
+(defstruct Point [(z i64 :default 9) (x i64) (y i64)])
+;;@ expect (run) = 210
+
+;;@ scenario closure-types.body-paused: a closure's body reads a field the edit takes away, and the body is not sent with it: the body is paused, as a function is, and the edit lands; sent after, it runs on what is left (research round 21)
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.closure" :use [defclosure])
+(defstruct Point [(x i64) (y i64)])
+(defclosure shift [(p Point)] [(d i64)] i64 (+ (.x p) (* 10 (.y p)) d))
+(def c (Var :cell (primitive/alloc-static (ptr shift))))
+(defn link [] (-> i64) (primitive/store! (.cell c) (shift-new (Point :x 3 :y 4))) 0)
+(defn run [] (-> i64) (shift-call (primitive/load (.cell c)) 100))
+(defn other [] (-> i64) 5)
+;;@ expect (link) = 0
+;;@ expect (run) = 143
+;;@ edit
+(module app)
+(defstruct Point [(x i64)])
+;;@ reports (paused shift--live-body
+;;@ expect (other) = 5
+;;@ edit
+(module app)
+(defclosure shift [(p Point)] [(d i64)] i64 (+ (.x p) d))
+;;@ expect (run) = 103
