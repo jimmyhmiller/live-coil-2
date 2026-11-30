@@ -183,6 +183,13 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# A global given another type lays nothing out anew: the edit does not wait
+# for an expression parked on a paused function that reads it.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/global_retype_parked.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # Memory across many edits: a function defined again keeps what it costs
 # bounded; a type laid out anew is held to a budget until Coil gives back the
 # instances made at its retired versions.

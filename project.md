@@ -574,6 +574,13 @@ for its value, `(mut (coil.var.Var i64))`, kept with the global's record. One
 whose type stays keeps what it held, a struct the edit lays out anew
 included.
 
+An edit whose globals defined again each change type, and that changes no
+type, lays nothing out anew: each such global gets a cell of its own and the
+one it had stays as it was. It does not wait for threads parked on paused
+functions or held in regions (research round 33). The note an edit that does
+wait gives says a fix that lands ahead of it is written for the program as it
+is now, before the waiting edit.
+
 A constant computed from a type, `(sizeof T)`, is defined again with it, and
 what reads it is compiled again. A constant computed at compile time by calling a live
 function, `(const S (comptime (fsum 6)))`, keeps its value when the function

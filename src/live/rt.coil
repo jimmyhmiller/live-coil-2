@@ -1107,7 +1107,7 @@
           (push-str! (mut out)
                      ": the edit lays out anew what that holds, and waits for the thread to come back and leave its region; an edit that defines ")
           (push-str! (mut out) (.awaited m))
-          (push-str! (mut out) " again, and does nothing else, lands ahead of this one")
+          (push-str! (mut out) " again, and does nothing else, lands ahead of this one: written for the program as it is now, before this edit")
           0)
         (when (and reshapes (.blocked m) (not (.parked m)) (> (len (holding m)) 0))
           (push-str! (mut out) "\n  a thread has been in (live/blocking) at ")

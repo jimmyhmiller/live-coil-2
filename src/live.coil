@@ -7956,7 +7956,53 @@
 
 ;;; The globals of MODULES whose type an edit changes (`pause`), by qualified
 ;;; name, while it is lowered.
-(defstruct Resets [(handled (ArrayList (slice u8)))])
+(defstruct Resets [(handled (ArrayList (slice u8))) (only-resets bool)])
+
+;;; Whether ROOTS (`state-roots`) had the global Q, a qualified name.
+(defn had-global? [(roots Code) (q (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (primitive/code-count roots)]
+      (let [r (primitive/code-nth roots i)]
+        (when (and (>= (primitive/code-count r) 3)
+                   (not (primitive/code-list? (primitive/code-nth r 2)))
+                   (= (primitive/code-source (qualified (primitive/code-nth r 0) (primitive/code-nth r 1))) q))
+          (set! found true)
+          0)))
+    (load found)))
+
+;;; Whether F is a call of `live.rt/publish-begin!`.
+(defn publish-begin-call? [(f Code)] (-> bool)
+  (and (> (primitive/code-count f) 1)
+       (match (primitive/code-decl f)
+         (primitive/Declared [_ kind name _]
+                             (and (match kind (primitive/FunctionDecl [] true) (_ false))
+                                  (= (primitive/code-source name) "live.rt.publish-begin!")))
+         (primitive/DeclUnresolved [] false)
+         (primitive/DeclAmbiguous [] false))))
+
+;;; Whether the edit whose entry is F lays nothing out anew: each global it
+;;; defines again is one whose type it changes, which holds what its definition
+;;; says in a cell of its own while the one it had stays as it was, and it
+;;; changes no type. It does not wait for threads that hold what it would lay
+;;; out (research round 33).
+(defn calm? [(f Code)] (-> bool)
+  (and (.only-resets (resets))
+       (> (len (.handled (resets))) 0)
+       (not (affects-any? f))))
+
+;;; Whether F calls `live.rt/affects!`: the entry of an edit that changes a type.
+(defn affects-any? [(f Code)] (-> bool)
+  (and (primitive/code-list? f)
+       (or (match (primitive/code-decl f)
+             (primitive/Declared [_ kind name _]
+                                 (and (match kind (primitive/FunctionDecl [] true) (_ false))
+                                      (= (primitive/code-source name) "live.rt.affects!")))
+             (primitive/DeclUnresolved [] false)
+             (primitive/DeclAmbiguous [] false))
+           (let [(mut any) false]
+             (for [i 0 (primitive/code-count f)]
+               (when (affects-any? (primitive/code-nth f i)) (set! any true) 0))
+             (load any)))))
 
 (defn resets [] (-> (ptr Resets))
   (primitive/alloc-static Resets))
@@ -8030,9 +8076,11 @@
 ;;; F without what carries what each of RESET, globals whose type the edit
 ;;; changes, held into its new cell (`relay-from!` and `survey-from!` of
 ;;; `live.rt/Root`): it holds what its definition says.
-(defn without-relays [(f Code) (reset (ptr (ArrayList (slice u8))))] (-> Code)
+(defn without-relays [(f Code) (reset (ptr (ArrayList (slice u8)))) (calm bool)] (-> Code)
   (cond (= (len (load reset)) 0) f
         (not (primitive/code-list? f)) f
+        (and calm (publish-begin-call? f))
+          `(rt/publish-begin! false)
         (match (primitive/code-decl f)
           (primitive/Declared [_ kind name signature]
                               (and (match kind (primitive/MethodDecl [] true) (_ false))
@@ -8048,7 +8096,7 @@
         :else
           (let [out (primitive/code-list-new)]
             (for [i 0 (primitive/code-count f)]
-              (primitive/code-list-push! out (without-relays (primitive/code-nth f i) reset)))
+              (primitive/code-list-push! out (without-relays (primitive/code-nth f i) reset calm)))
             (primitive/code-list-like f (primitive/code-list-done out)))))
 
 (defn pause [(modules Code)] (-> Code)
@@ -8201,11 +8249,17 @@
         (let [types (global-types modules)
               committed (state-roots (primitive/code-session-state (empty-state)))
               (mut reset) (ArrayList::new [(slice u8)] (malloc-allocator))]
+          (set! (.only-resets (resets)) true)
           (for [i 0 (primitive/code-count types)]
             (let [t (primitive/code-nth types i)
                   q (primitive/code-str (primitive/code-nth t 0))
                   now (primitive/code-str (primitive/code-nth t 1))
                   was (root-type-of committed q)]
+              ; one the edit defines again, and keeps what it held, lays out
+              ; anew what points at it
+              (when (and (or (= (len was) 0) (= was now)) (had-global? committed q))
+                (set! (.only-resets (resets)) false)
+                0)
               (when (and (> (len was) 0) (!= was now))
                 (push! (mut reset) q)
                 (primitive/code-list-push! report
@@ -8233,7 +8287,8 @@
                                            ; the compiler's answers are of the checked
                                            ; forms: what is written again has none
                                            (without-deferrals (with-placeholder (with-report (without-relays (primitive/code-nth done mi)
-                                                                                                             (field (resets) handled))
+                                                                                                             (field (resets) handled)
+                                                                                                             (calm? (primitive/code-nth done mi)))
                                                                                              text)
                                                                                 (reach-placeholder)
                                                                                 reach)
