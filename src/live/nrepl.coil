@@ -2445,6 +2445,16 @@
       0)
     0))
 
+;;; `eval`: code that is only `(module NAME)` says which module, and does
+;;; nothing else: it is answered `()` (research round 31).
+(defn eval-request! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
+  (module-prefix! request)
+  (if (= (len (trim (.code request))) 0)
+      (answer! c (.id request) (.session request)
+               (if (> (len (.ns request)) 0) (.ns request) (.module (server)))
+               "()")
+      (eval! c request)))
+
 (defn eval! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
   (module-prefix! request)
   (let [s (server)
@@ -2748,7 +2758,7 @@
 
 (defn dispatch! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
   (let [op (.op request)]
-    (cond (= op "eval") (eval! c request)
+    (cond (= op "eval") (eval-request! c request)
           (= op "describe") (describe! c request)
           (= op "sync") (sync! c request)
           (= op "hold") (hold! c request)

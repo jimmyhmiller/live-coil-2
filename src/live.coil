@@ -5299,6 +5299,7 @@
             (do
               (primitive/code-list-push! (.out l) f)
               (records-put! (.roots l) key `(~(.module l) ~name () ~f))
+              (primitive/code-list-push! (.report l) `(defined ~name))
               0)
           (and (entry? known) (same-text? (primitive/code-nth known 3) f) (stale-const? known))
             ; computed with a function as it was, sent again: computed again
@@ -5564,6 +5565,12 @@
     ; a module the program does not have yet gets the function that says
     ; which module it is
     (primitive/code-list-push! (.out l) `(lowered))
+    ; a module the program had none of, once it has others, is said: a
+    ; misspelt name makes one (research round 31)
+    (when (and new
+               (match (get (load (.handled l)) "program has modules") (Some [_] true) (None [] false)))
+      (primitive/code-list-push! (.report l) `(new-module ~(.module l)))
+      0)
     (when new
       (primitive/code-list-push! (.out l)
                                  `(defn* ~(primitive/syntax->datum (primitive/code-symbol (module-namer)))
@@ -6571,6 +6578,11 @@
               (mut handled) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))
               notes (primitive/code-list-new)
               out (primitive/code-list-new)]
+          (when (or (> (primitive/code-count (state-entries state)) 0)
+                    (> (primitive/code-count (state-types state)) 0)
+                    (> (primitive/code-count (state-roots state)) 0))
+            (set! (mut handled) "program has modules" 1)
+            0)
           (for [i 0 (primitive/code-count (state-types state))]
             (let [t (primitive/code-nth (state-types state) i)]
               (records-put! (mut types)

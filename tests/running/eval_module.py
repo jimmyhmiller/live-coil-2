@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Code an eval sends that begins with `(module NAME)`, as a file does, is sent to
-the module NAME, the rest of it as it would be (research round 30).
+the module NAME, the rest of it as it would be (research round 30). A module
+the program had none of is said to be new, a new constant to be defined, and
+code that is only `(module NAME)` is answered `()` (research round 31).
 
     tests/running/eval_module.py         (compiler from $COIL, else `coil`)
 
@@ -81,6 +83,14 @@ def main() -> int:
             check("which runs", value("(g)") == "11", value("(g)"))
             said = value("(module app.util) (defn h [] (-> i64) 7)")
             check("a definition after (module app.util) defines it there", "(defined h)" in said, said)
+            check("which is a module the program had none of, and the reply says so",
+                  "(new-module app.util)" in said, said)
+            said = value("(module app) (defn k [] (-> i64) 1)")
+            check("one it has is not said to be new", "new-module" not in said, said)
+            check("code that is only (module app) is answered ()", value("(module app)") == "()",
+                  value("(module app)"))
+            said = value("(module app) (const Q 5)")
+            check("a new constant is said to be defined", "(defined Q)" in said, said)
             client.close()
         finally:
             program.kill()

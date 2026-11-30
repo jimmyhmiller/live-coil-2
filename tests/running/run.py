@@ -248,6 +248,11 @@ def run_scenario(path: Path, name: str, steps) -> list[str]:
                         if notes:
                             fail(line, "the edit had to wait", notes)
                     elif kind == "stderr":
+                        # what the program wrote before it replied reaches the
+                        # thread that reads its standard error a moment later
+                        deadline = time.monotonic() + 3
+                        while rest not in "".join(said) and time.monotonic() < deadline:
+                            time.sleep(0.05)
                         if rest not in "".join(said):
                             fail(line, f"standard error is {''.join(said)[-600:]!r}",
                                  f"wanted {rest!r}")
