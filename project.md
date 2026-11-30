@@ -580,7 +580,10 @@ in a later edit, unchanged, it is computed again then, once (research round
 redefined one, however far, and a constant computed again has the constants
 that read it computed again with it (research round 28). One a type was made
 from, a struct whose array it sizes, keeps its value: the reply says
-`(kept N "`app.Buf` was made from the value it has")` (research round 29). A `comptime` that panics fails its submission
+`(kept N "`app.Buf` was made from the value it has")` (research round 29).
+So does one a global reads, its type or its value, or a function's signature
+(an array parameter sized by it): sent with another value, such a constant is
+refused, as a struct's is (research round 30). A `comptime` that panics fails its submission
 with Coil's compile error (Coil f9fbd08d): a constant sent again with a
 function whose code panics at compile time is not computed again, the reply
 says `(not-computed-again "…")`, and it stays marked, to be computed when it

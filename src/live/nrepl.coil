@@ -2417,7 +2417,36 @@
           (unlock! (field s lock)))))
 
 ;;; `eval`: one edit, or one expression.
+;;; REQUEST's code begins with `(module NAME)`, as a file does: the code is
+;;; what follows it, sent to the module NAME (research round 30).
+(defn module-prefix! [(request (ptr Request))] (-> i64)
+  (let [code (.code request)
+        (mut at) 0]
+    (loop (if (and (< (load at) (len code))
+                   (or (= (get code (load at)) 32) (= (get code (load at)) 10)
+                       (= (get code (load at)) 9) (= (get code (load at)) 13)))
+              (set! at (+ (load at) 1))
+              (break)))
+    (when (and (<= (+ (load at) 8) (len code))
+               (= (subslice code (load at) (+ (load at) 8)) "(module "))
+      (let [(mut end) (+ (load at) 8)
+            (mut nested) false]
+        (loop (if (or (>= (load end) (len code)) (= (get code (load end)) 41))
+                  (break)
+                  (do (when (= (get code (load end)) 40) (set! nested true) 0)
+                      (set! end (+ (load end) 1)))))
+        (when (and (< (load end) (len code)) (not (load nested)))
+          (let [name (trim (subslice code (+ (load at) 8) (load end)))]
+            (when (> (len name) 0)
+              (set! (.ns request) name)
+              (set! (.code request) (subslice code (+ (load end) 1) (len code)))
+              0))
+          0))
+      0)
+    0))
+
 (defn eval! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
+  (module-prefix! request)
   (let [s (server)
         id (.id request)
         session (.session request)

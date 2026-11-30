@@ -2968,6 +2968,24 @@
 
 ;;; Whether each variant of the sum F, as written, gives its fields as
 ;;; `(name type)`, as `walkable-fields?` reads them.
+;;; Whether F, `(defsum NAME [PARAMETER…]? VARIANT…)`, has each variant a name,
+;;; or `(NAME [FIELD…])` with each field `(name type)`: live lowers only such a
+;;; sum, and leaves another as it is, for the compiler to say what is wrong.
+(defn sum-written-right? [(f Code)] (-> bool)
+  (let [(mut ok) true]
+    (for [i (sum-variants-at f) (primitive/code-count f)]
+      (let [v (primitive/code-nth f i)]
+        (cond (primitive/code-sym? v) 0
+              (and (primitive/code-list? v) (not (primitive/code-vector? v))
+                   (> (primitive/code-count v) 0) (primitive/code-sym? (primitive/code-nth v 0)))
+                (for [k 1 (primitive/code-count v)]
+                  (let [part (primitive/code-nth v k)]
+                    (unless (and (primitive/code-vector? part) (named-pairs? part))
+                      (set! ok false)
+                      0)))
+              :else (do (set! ok false) 0))))
+    (load ok)))
+
 (defn walkable-sum? [(f Code)] (-> bool)
   (let [(mut ok) true]
     (for [i 2 (primitive/code-count f)]
@@ -3622,7 +3640,7 @@
                  (primitive/NoProgram [] `()))]
     (for [i 0 (primitive/code-count owners)]
       (let [o (primitive/code-nth (primitive/code-nth owners i) 0)
-            kind (fixed-by-constant o)]
+            kind (made-from-constant (primitive/code-nth owners i))]
         (when (and (= (len (load found)) 0) (> (len kind) 0) (!= kind "constant"))
           (set! found (primitive/code-source o))
           0)))
@@ -4784,7 +4802,10 @@
 (defn lower-sum! [(l (ptr Lowering)) (entries (ptr Table)) (f Code)] (-> i64)
   (let [name (primitive/code-nth f 1)
         known (records-get (.types l) (key-of (.module l) name))]
-    (cond (entry? known)
+    (cond ; a sum written wrong is the compiler's to say (research round 30)
+          (not (sum-written-right? f))
+            (do (primitive/code-list-push! (.out l) f) 0)
+          (entry? known)
             (if (same-text? (primitive/code-nth known 2) f)
                 0
                 (change-type! l entries f known))
@@ -5236,6 +5257,30 @@
                         (primitive/Const [] "constant")
                         (_ "")))))
 
+;;; What, of the dependent RECORD of a constant (`(OWNER KIND WHERE…)`, as the
+;;; compiler answers it), was made from the constant's value: a type, another
+;;; constant, a global, or a definition whose declaration reads it, as a
+;;; function's signature (an array sized by it): what an edit does not change
+;;; under what holds or calls it (research round 30); "" when only a
+;;; function's body reads it.
+(defn made-from-constant [(record Code)] (-> (slice u8))
+  (let [owner (primitive/code-nth record 0)
+        kind (fixed-by-constant owner)
+        (mut declared) false]
+    (for [k 2 (primitive/code-count record)]
+      (when (= (primitive/code-source (primitive/code-nth record k)) "declaration") (set! declared true) 0))
+    (cond (> (len kind) 0) kind
+          (load declared) "declaration"
+          ; a global's type and its value are both what the compiler calls its
+          ; body: either was made from the constant's value, and the global
+          ; keeps what its cell holds (research round 30)
+          (match (primitive/definition-kind owner)
+            (primitive/KindIs [k] (match k (primitive/Def [] true) (_ false)))
+            (primitive/KindNotInProgram [] false)
+            (primitive/KindNoProgram [] false))
+            "global"
+          :else "")))
+
 ;;; Lower F, a constant. One the program has is defined again as F says, and
 ;;; what reads it is compiled again: a function, or a global, which keeps what
 ;;; its cell holds. A type or another constant that reads it was made from the
@@ -5276,7 +5321,7 @@
                   (mut refused) false]
               (for [i 0 (primitive/code-count owners)]
                 (let [owner (primitive/code-nth (primitive/code-nth owners i) 0)
-                      kind (fixed-by-constant owner)]
+                      kind (made-from-constant (primitive/code-nth owners i))]
                   (when (and (not (load refused)) (> (len kind) 0))
                     (set! refused true)
                     (primitive/code-session-condition! (not-implemented))

@@ -1,0 +1,11 @@
+; A sum written wrong is the compiler's to say: live leaves it as it is (research round 30).
+
+;;@ scenario sums.variant-fields-not-a-vector: a variant whose fields are not a vector is the compiler's error
+;;@ edit
+(module app) (import "live")
+(defn f [] (-> i64) 1)
+;;@ expect (f) = 1
+;;@ reject variant 'Many': fields must be a vector
+(module app)
+(defsum Shape (Empty) (Many (array i64 3)))
+;;@ expect (f) = 1

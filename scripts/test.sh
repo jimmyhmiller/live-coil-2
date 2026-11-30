@@ -156,6 +156,12 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# Code an eval sends that begins with (module NAME) is sent to NAME.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/eval_module.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # An expression that calls a paused function is answered `paused`, not left
 # waiting; a thread of the program still waits.
 if [ $# = 0 ]; then
