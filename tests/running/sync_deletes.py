@@ -137,6 +137,8 @@ def main() -> int:
             said = value("(helper)")
             check("an expression that calls it is told the compiler's error, not of a printer",
                   "call to undefined function 'helper'" in said and "printer" not in said, said)
+            check("once, and naming no function live made of the expression (research round 36)",
+                  said.count("call to undefined function 'helper'") == 1 and "live--expression" not in said, said)
             said = sync()
             check("the next sync sends it again, and what it paused goes on",
                   "(defined helper)" in said and "(recompiled uses-helper)" in said, said)

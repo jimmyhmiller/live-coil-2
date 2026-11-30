@@ -1041,6 +1041,28 @@
     (push-i64! (mut name) (.expressions s))
     (finish! (mut name))))
 
+;;; The session's diagnostic for the expression NAME of the module NS, without
+;;; the name of the function live compiled it as, which the client never wrote
+;;; (`in 'NS.NAME': `). Owned by A.
+(defn expression-diagnostic [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8)) (name (slice u8))]
+  (-> (slice u8))
+  (let [text (jit/jit-diagnostic (field s session))
+        wrapper (text3 a "in '" ns ".")
+        whole (text3 a wrapper name "': ")
+        (mut out) (StrBuf::new a)
+        (mut i) 0]
+    (loop
+      (when (>= (load i) (len text)) (break))
+      (if (and (<= (+ (load i) (len whole)) (len text))
+               (= (subslice text (load i) (+ (load i) (len whole))) whole))
+          (set! i (+ (load i) (len whole)))
+          (do
+            (push-str! (mut out) (subslice text (load i) (+ (load i) 1)))
+            (set! i (+ (load i) 1)))))
+    (alloc/free a wrapper)
+    (alloc/free a whole)
+    (finish! (mut out))))
+
 ;;; Where the session put the expression NAME of the module NS.
 (defn expression-address [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8)) (name (slice u8))]
   (-> (ptr i8))
@@ -1090,7 +1112,10 @@
         status (.status (compile-expression! s a ns imports imports-origin retired head code "" origin))]
     (alloc/free a head)
     (if (!= status 0)
-        (refuse! c id session "does-not-compile" (jit/jit-diagnostic (field s session)))
+        (let [why (expression-diagnostic s a ns subject)]
+          (refuse! c id session "does-not-compile" why)
+          (alloc/free a why)
+          0)
         (let [(mut printer) (StrBuf::new a)]
           (retired! s ns)
           (when (> (len imports) 0)
@@ -1117,7 +1142,10 @@
                     ; what Coil finds only after the check, in the expression
                     ; itself, which the printer's subject was checked for and
                     ; not compiled further: the expression's mistake
-                    (refuse! c id session "does-not-compile" (jit/jit-diagnostic (field s session)))
+                    (let [why (expression-diagnostic s a ns printed)]
+                      (refuse! c id session "does-not-compile" why)
+                      (alloc/free a why)
+                      0)
                   (!= (.status compiled) 0)
                     (let [why (text3 a "live: the printer live made for this value does not compile, which is live's mistake:\n"
                                      (jit/jit-diagnostic (field s session)) "")]

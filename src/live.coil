@@ -7220,11 +7220,12 @@
                   text)))
             (primitive/TypeUnknown []
               ; the value does not check: the checker's own error, where it
-              ; is, says why (research round 34)
-              (let [failed (first-check-error (primitive/code-nth f 1))]
-                (if (entry? failed)
-                    (primitive/report (primitive/code-nth failed 0) (primitive/code-str (primitive/code-nth failed 1)))
-                    (primitive/report f "live: the checker inferred no type for this value, so live has no printer to make for it"))
+              ; is, says why, and is the one the eval is told (research
+              ; rounds 34 and 36)
+              (do
+                (unless (entry? (first-check-error (primitive/code-nth f 1)))
+                  (primitive/report f "live: the checker inferred no type for this value, so live has no printer to make for it")
+                  0)
                 f)))
         (primitive/code-list? f)
           (let [out (primitive/code-list-new)]
