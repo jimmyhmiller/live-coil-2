@@ -67,6 +67,8 @@
    ; their module and name alternately: the next submission to a module
    ; retires its own
    (finished (ArrayList (slice u8)))
+   ; the expressions running, for `interrupt`
+   (runs (ArrayList (ptr Running)))
    ; the port the server listens on, once it does; 0 before
    (bound i64)
    ; the program's files and what it has of each (`live.sync`), once the
@@ -440,15 +442,17 @@
    ; what it writes its value to
    (out StrBuf)
    ; whether its client was answered already: it called a paused function
-   (answered bool)])
+   (answered bool)
+   ; what it is called in what is said of it
+   (label (slice u8))])
 
 (defn run-expression [(argument (ptr i8))] (-> (ptr i8))
   (let [run (primitive/cast (ptr Running) argument)]
-    (rt/running! argument)
+    (rt/running! argument (.label run))
     (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr StrBuf)] i64)
                                         (.code run))
                         (field run out))
-    (rt/running! (primitive/cast (ptr i8) 0))
+    (rt/running! (primitive/cast (ptr i8) 0) "")
     (unless (.answered run)
       (answer! (.connection run) (.id run) (.session run) (.ns run) (str (load (field run out))))
       0)
@@ -465,6 +469,42 @@
     (set! (.answered run) true)
     0))
 
+;;; The expression RUNNING, a `Running`, was stopped as its client asked
+;;; (`interrupt`): its client is answered `interrupted`, unless it was
+;;; answered already, and its thread ends here; its defers do not run.
+(defn end-run :cc (cc/C) [(running (ptr i8))] (-> i64)
+  (let [run (primitive/cast (ptr Running) running)
+        a (alloc/malloc-allocator)]
+    (unless (.answered run)
+      (let [(mut reply) (reply-to a (.id run))]
+        (reply-session! (mut reply) (.session run))
+        (reply-status-2! (mut reply) "interrupted" "done")
+        (let [bytes (reply-finish! (mut reply))]
+          (send! (.connection run) bytes)
+          (alloc/free a bytes)
+          0))
+      0)
+    (ran! run)
+    (pthread_exit (primitive/cast (ptr i8) 0))
+    0))
+
+;;; `interrupt`: stop the expression the request `interrupt-id` sent, which runs
+;;; still (nREPL's): it stops at its next call of a live function, or as it
+;;; waits on a paused one (`live.rt/interrupt!`; research round 23).
+(defn interrupt-op! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
+  (let [s (server)
+        (mut found) false]
+    (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+    (for [i 0 (len (.runs s))]
+      (let [run (get (.runs s) i)]
+        (when (and (not (load found))
+                   (= (.id run) (.interrupt-id request))
+                   (rt/interrupt! (primitive/cast (ptr i8) run)))
+          (set! found true)
+          0)))
+    (must "live.nrepl: the session's lock could not be released" (unlock! (field s lock)))
+    (done! c request (if (load found) "done" "interrupt-id-mismatch"))))
+
 ;;; What RUN, an expression, holds once it has run or been stopped: its
 ;;; client, and the function it was compiled as, which the next submission to
 ;;; its module retires.
@@ -476,9 +516,17 @@
       (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
       (push! (mut (.finished s)) (.ns run))
       (push! (mut (.finished s)) (.name run))
+      (let [(mut kept) 0]
+        (for [i 0 (len (.runs s))]
+          (unless (= (primitive/cast i64 (get (.runs s) i)) (primitive/cast i64 run))
+            (set! (mut (.runs s)) (load kept) (get (.runs s) i))
+            (set! kept (+ (load kept) 1))
+            0))
+        (loop (if (<= (len (.runs s)) (load kept)) (break) (do (pop! (mut (.runs s))) 0))))
       (must "live.nrepl: the session's lock could not be released"
             (unlock! (field s lock))))
     (free! (field run out))
+    (alloc/free a (.label run))
     (alloc/free a (.id run))
     (alloc/free a (.session run))
     (alloc/free [Running] a (slice::new run 1))
@@ -869,9 +917,11 @@
                         :ns (copy ns)
                         :name (copy name)
                         :out (StrBuf::new a)
-                        :answered false))
+                        :answered false
+                        :label (text3 a "the expression sent as `" id "`")))
         (mut worker) (primitive/zeroed thread/Thread)]
     (retain! c)
+    (push! (mut (.runs (server))) run)
     (when (!= (thread/Thread::spawn (mut worker)
                                     (primitive/fnptr-of run-expression)
                                     (primitive/cast (ptr i8) run))
@@ -2400,6 +2450,7 @@
           (unlock! (field s lock)))))
 
 (extern pthread_detach :cc (cc/C) [(ptr i8)] (-> i32))
+(extern pthread_exit :cc (cc/C) [(ptr i8)] (-> i32))
 
 ; ---- functions compiled when they are called -------------------------------------------
 
@@ -2582,7 +2633,7 @@
 (defn describe! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
   (let [a (alloc/malloc-allocator)
         (mut reply) (reply-to a (.id request))
-        (mut ops) (primitive/zeroed (array (slice u8) 7))]
+        (mut ops) (primitive/zeroed (array (slice u8) 8))]
     (set! (primitive/index (mut ops) 0) "clone")
     (set! (primitive/index (mut ops) 1) "close")
     (set! (primitive/index (mut ops) 2) "describe")
@@ -2590,8 +2641,9 @@
     (set! (primitive/index (mut ops) 4) "sync")
     (set! (primitive/index (mut ops) 5) "hold")
     (set! (primitive/index (mut ops) 6) "land")
+    (set! (primitive/index (mut ops) 7) "interrupt")
     (reply-ops! (mut reply)
-                (slice::new (primitive/cast (ptr (slice u8)) (mut ops)) 7))
+                (slice::new (primitive/cast (ptr (slice u8)) (mut ops)) 8))
     (reply-session! (mut reply) (.session request))
     (reply-status! (mut reply) "done")
     (let [bytes (reply-finish! (mut reply))]
@@ -2633,6 +2685,7 @@
           (= op "land") (land-held! c request)
           (= op "clone") (clone! c request)
           (= op "close") (done! c request "done")
+          (= op "interrupt") (interrupt-op! c request)
           :else (done! c request "unknown-op"))))
 
 ; ---- connections -------------------------------------------------------------------
@@ -2773,11 +2826,13 @@
   (let [s (server)
         a (alloc/malloc-allocator)]
     (set! (.module s) module)
+    (set! (.runs s) (ArrayList::new [(ptr Running)] a))
     ; before any edit can arrive, or any thread of the program can race one
     (rt/ready-gate)
     (rt/set-realizer! (primitive/fnptr-of realize))
     (rt/set-notice! (primitive/fnptr-of notice))
     (rt/set-stop! (primitive/fnptr-of stop-run))
+    (rt/set-end! (primitive/fnptr-of end-run))
     ; from here an edit can land: the program's threads run it inside regions
     (rt/arm!)
     (let [(mut worker) (primitive/zeroed thread/Thread)]

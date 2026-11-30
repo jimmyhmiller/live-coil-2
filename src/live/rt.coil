@@ -27,12 +27,15 @@
         closure-made!
         closure-freed!
         closure-marked!
+        closure-marked-held!
         closures-of
+        closures-done!
         closures-again!
         rebuilding?
         keys-later!
         keys-snapshot
         keys-stale
+        keys-drop
         with-stale-keys
         publish-fix-begin!
         bytes-of
@@ -141,6 +144,8 @@
         arm!
         set-notice!
         set-stop!
+        set-end!
+        interrupt!
         running!
         last-report
         held
@@ -299,7 +304,13 @@
    ; what the thread runs for a client, an expression, as the nREPL server
    ; keeps it, or null: a call of a paused function answers its client
    ; (`set-stop!`)
-   (running (ptr i8))])
+   (running (ptr i8))
+   ; the same, until the expression returns, and what it is called in what is
+   ; said of it; and whether the client asked for it to be stopped
+   ; (`interrupt!`)
+   (expression (ptr i8))
+   (label (slice u8))
+   (interrupted bool)])
 
 ;;; `lock` guards every other field. `changed` is notified when an edit's cells
 ;;; are written and whenever the gate is let go, so a thread waiting on a
@@ -335,6 +346,9 @@
    ; what answers the client of an expression that calls a paused function,
    ; or null
    (stop (ptr i8))
+   ; what answers the client of an expression it asked to be stopped, and
+   ; ends its thread (`interrupt!`), or null
+   (end (ptr i8))
    ; where the program's own code is loaded: what tells its functions from
    ; the system's
    (image i64)])
@@ -463,7 +477,10 @@
                               :awaits 0
                               :pause 0
                               :awaited ""
-                              :running (primitive/cast (ptr i8) 0)))]
+                              :running (primitive/cast (ptr i8) 0)
+                              :expression (primitive/cast (ptr i8) 0)
+                              :label ""
+                              :interrupted false))]
           (when (!= (key-set! (.key g) (primitive/cast (ptr i8) m)) (: 0 i32))
             (panic "live: a thread's place at the gate could not be kept"))
           (push! (field g members) m)
@@ -480,7 +497,8 @@
          (let [found (key-get (.key g))]
            (or (= (primitive/cast i64 found) 0)
                (let [m (primitive/cast (ptr Member) found)]
-                 (not (or (.inside m) (.owning m)))))))))
+                 (or (.interrupted m)
+                     (not (or (.inside m) (.owning m))))))))))
 
 ;;; The program serves edits from now on: a live function that runs outside a
 ;;; region is said (`uncovered!`).
@@ -499,6 +517,8 @@
 (defn uncovered! [(name (slice u8))] (-> i64)
   (let [g (ready-gate)
         (mut said) false]
+    ; an expression its client asked to be stopped stops at a live call
+    (when (.interrupted (member g)) (end-expression! g (member g)) 0)
     (lock-gate! g)
     (for [i 0 (len (.strays g))]
       (when (= (get (.strays g) i) name)
@@ -529,12 +549,68 @@
 ;;; The calling thread runs RUNNING, an expression a client sent, until it
 ;;; says null: one that calls a paused function answers its client at once
 ;;; (`set-stop!`).
-(defn running! [(running (ptr i8))] (-> i64)
+(defn running! [(running (ptr i8)) (label (slice u8))] (-> i64)
   (let [g (ready-gate)
         m (member g)]
     (lock-gate! g)
     (set! (.running m) running)
+    (set! (.expression m) running)
+    (set! (.label m) label)
+    (set! (.interrupted m) false)
     (unlock-gate! g)))
+
+;;; F answers the client of an expression it asked to be stopped and ends the
+;;; expression's thread: it is given what the thread runs (`running!`), and
+;;; does not return.
+(defn set-end! [(f (fnptr (cc/C) [(ptr i8)] i64))] (-> i64)
+  (set! (.end (ready-gate)) (primitive/cast (ptr i8) f))
+  0)
+
+;;; The client of RUNNING, an expression a thread runs, asks for it to be
+;;; stopped (nREPL's `interrupt`): it stops at its next call of a live
+;;; function, or as it waits on a paused one, having let go of what it has of
+;;; the program; its defers do not run (research round 23). True when an
+;;; expression of that is running.
+(defn interrupt! [(running (ptr i8))] (-> bool)
+  (let [g (ready-gate)
+        (mut found) false]
+    (lock-gate! g)
+    (for [i 0 (len (.members g))]
+      (let [m (get (.members g) i)]
+        (when (and (!= (primitive/cast i64 running) 0) (= (.expression m) running))
+          (set! (.interrupted m) true)
+          (set! found true)
+          0)))
+    (wake! g)
+    (unlock-gate! g)
+    (load found)))
+
+;;; Stop the expression the calling thread, M, runs, which its client asked to
+;;; be stopped: it lets go of the program, its region, what it holds in a
+;;; blocking call or a wait on a paused function, and the server answers its
+;;; client and ends it.
+(defn end-expression! [(g (ptr Gate)) (m (ptr Member))] (-> i64)
+  (let [running (.expression m)]
+    (lock-gate! g)
+    (step-out! g m (hold g m (thread/current-id)))
+    (when (.parked m)
+      (set! (.parked m) false)
+      (set! (.parked g) (- (.parked g) 1))
+      0)
+    (when (.blocked m)
+      (set! (.blocked m) false)
+      (set! (.blocked g) (- (.blocked g) 1))
+      0)
+    (drop-frames! m)
+    (set! (.running m) (primitive/cast (ptr i8) 0))
+    (set! (.expression m) (primitive/cast (ptr i8) 0))
+    (set! (.interrupted m) false)
+    (wake! g)
+    (unlock-gate! g)
+    (when (!= (primitive/cast i64 (.end g)) 0)
+      (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr i8)] i64) (.end g)) running)
+      0)
+    (panic "live: an expression its client asked to be stopped went on")))
 
 ;;; What M has of G. Called with the lock held.
 (defn hold [(g (ptr Gate)) (m (ptr Member)) (self i64)] (-> Hold)
@@ -554,6 +630,7 @@
 
 (defn own! [(g (ptr Gate)) (self i64) (expression bool)] (-> i64)
   (let [m (member-locked g)]
+    (when expression (set! (.entered m) (now-ms)) 0)
     (set! (.owner g) self)
     (set! (.owner-member g) m)
     (set! (.owning m) true)
@@ -963,17 +1040,40 @@
     (push-str! (mut out) (if expression "the expression" "the edit"))
     (push-str! (mut out) " is waiting; it lands as soon as it can.")
     (when (!= (.owner g) 0)
-      (push-str! (mut out)
-                 "\n  another edit, or an expression, has the program to itself")
+      (let [om (.owner-member g)]
+        (if (and (!= (primitive/cast i64 om) 0) (> (len (.label om)) 0) (.expression g))
+            (do
+              (push-str! (mut out) "\n  ")
+              (push-str! (mut out) (.label om))
+              (push-str! (mut out) " has had the program to itself for ")
+              (push-i64! (mut out) (- now (.entered om)))
+              (push-str! (mut out) " ms; nREPL's interrupt stops it")
+              0)
+            (do
+              (push-str! (mut out)
+                         "\n  another edit, or an expression, has the program to itself")
+              0)))
       0)
     (for [i 0 (len (.members g))]
       (let [m (get (.members g) i)]
         (when (.inside m)
-          (push-str! (mut out) "\n  a thread has been inside (live/steady) at ")
-          (push-str! (mut out) (.region m))
-          (push-str! (mut out) " for ")
-          (push-i64! (mut out) (- now (.entered m)))
-          (push-str! (mut out) " ms")
+          (if (!= (primitive/cast i64 (.expression m)) 0)
+              ; an expression that went on after the function it waited on
+              ; was defined again
+              (do
+                (push-str! (mut out) "\n  ")
+                (push-str! (mut out) (.label m))
+                (push-str! (mut out) ", which waited on a paused function and goes on inside a region, has been in it for ")
+                (push-i64! (mut out) (- now (.entered m)))
+                (push-str! (mut out) " ms; nREPL's interrupt stops it")
+                0)
+              (do
+                (push-str! (mut out) "\n  a thread has been inside (live/steady) at ")
+                (push-str! (mut out) (.region m))
+                (push-str! (mut out) " for ")
+                (push-i64! (mut out) (- now (.entered m)))
+                (push-str! (mut out) " ms")
+                0))
           0)
         (when (and reshapes (.parked m) (> (len (holding m)) 0))
           (push-str! (mut out) "\n  a thread has been waiting on the paused function ")
@@ -1545,6 +1645,11 @@
                     0)
                   (must "live: waiting for a redefinition failed"
                         (wait! (field g changed) (field g lock)))
+                  ; an expression its client asked to be stopped stops here
+                  (when (.interrupted m)
+                    (unlock-gate! g)
+                    (end-expression! g m)
+                    0)
                   0)))
       (when out
         ; it goes back into its region ahead of an edit that waits, as a
@@ -1565,6 +1670,11 @@
                                 (must "live: waiting for a region failed"
                                       (wait! (field g changed) (field g lock)))
                                 0)))
+                    (when told
+                      ; said of it as of a thread's region (`tell!`)
+                      (set! (.region m) (.label m))
+                      (set! (.entered m) (now-ms))
+                      0)
                     (enter! g m)
                     0))
           (_ (step-in! g m self h)))
@@ -1900,10 +2010,17 @@
 (defn closure-marked! [(object (ptr u8))] (-> i64)
   (let [c (closures)]
     (must "live: the closures' lock could not be taken" (lock! (field c lock)))
+    (closure-marked-held! object)
+    (must "live: the closures' lock could not be released" (unlock! (field c lock)))))
+
+;;; `closure-marked!`, in the walk's pass over a closure's objects, which holds
+;;; the closures' lock (`closures-of`).
+(defn closure-marked-held! [(object (ptr u8))] (-> i64)
+  (let [c (closures)]
     (match (get (.objects c) (primitive/cast i64 object))
       (Some [m] (do (set! (field c objects) (primitive/cast i64 object) (mark-of (.kind m) object)) 0))
       (None [] 0))
-    (must "live: the closures' lock could not be released" (unlock! (field c lock)))))
+    0))
 
 ;;; OBJECT, an object of a closure, is given back (`NAME-free`).
 (defn closure-freed! [(object (ptr u8))] (-> i64)
@@ -1914,7 +2031,10 @@
 
 ;;; The objects of the closure NAME that hold what live last wrote in them,
 ;;; each one's address: a list the caller frees. One that holds something else
-;;; was given back other than by `NAME-free`, and is forgotten.
+;;; was given back other than by `NAME-free`, and is forgotten. The closures'
+;;; lock stays held until `closures-done!`: a thread outside every region that
+;;; makes or gives back an object waits for the walk's pass, so no object is
+;;; given back under it (research round 23).
 (defn closures-of [(name (slice u8))] (-> (ArrayList i64))
   (let [c (closures)
         (mut out) (ArrayList::new [i64] (alloc/malloc-allocator))
@@ -1936,8 +2056,11 @@
             0))))
     (for [i 0 (len gone)] (remove! (field c objects) (get gone i)))
     (free! (mut gone))
-    (must "live: the closures' lock could not be released" (unlock! (field c lock)))
     (load out)))
+
+;;; The walk's pass over a closure's objects (`closures-of`) is done.
+(defn closures-done! [] (-> i64)
+  (must "live: the closures' lock could not be released" (unlock! (field (closures) lock))))
 
 ;;; F goes through each object of a closure the landing edit lays out anew:
 ;;; it surveys each environment now, builds it again once the survey lets the
@@ -2170,18 +2293,26 @@
 ;;; Storage to give back once the walk is done.
 (defstruct Later-free [(a (dyn alloc/Allocator)) (bytes (slice u8)) (align i64)])
 
-;;; A map type whose keys are of a type the landing edit lays out anew: its tag,
-;;; its keys' tag and name, and what says how many entries one at an address
-;;; holds.
-(defstruct Keyed
-  [(tag i64)
-   (key i64)
+;;; A map type whose keys are of a type the landing edit lays out anew, as a
+;;; pointer the walk finds may point at it: TAG is the type the pointer points
+;;; at, the map's own or a pointer to one, DEPTH how many pointers there are
+;;; to go through from there to the map (0, 1 or 2), and MAP which of the
+;;; edit's maps it is (`keyed-maps`).
+(defstruct Keyed [(tag i64) (depth i64) (map i64)])
+
+;;; One of the edit's map types whose keys are laid out anew: its keys' tag and
+;;; name, what counts one's entries, adds one's keys' bytes to a set, counts
+;;; the entries of one whose keys' bytes are in a set the edit lays out as
+;;; other bytes, and gives a set back; and the set of the keys of every such
+;;; map the rewrite found, before the migrations ran (`keys-later!`).
+(defstruct KeyedMap
+  [(key i64)
    (key-name (slice u8))
    (count (fnptr (cc/C) [(ptr u8)] i64))
-   ; what keeps its keys' bytes, and what counts its stale entries
-   ; (`keys-later!`)
-   (snapshot (fnptr (cc/C) [(ptr u8)] (ptr u8)))
-   (stale (fnptr (cc/C) [(ptr u8) (ptr u8)] i64))])
+   (snapshot (fnptr (cc/C) [(ptr u8) (ptr u8)] (ptr u8)))
+   (stale (fnptr (cc/C) [(ptr u8) (ptr u8)] i64))
+   (drop (fnptr (cc/C) [(ptr u8)] i64))
+   (union (ptr u8))])
 
 (defstruct Found
   [(at i64) (tag i64) (changes bool) (name (slice u8)) (root (slice u8)) (key bool)])
@@ -2213,6 +2344,7 @@
    (agains (ArrayList (fnptr (cc/C) [] i64)))
    ; the maps whose keys the edit lays out anew (`keyed-behind!`)
    (keyed (ArrayList Keyed))
+   (keyed-maps (ArrayList KeyedMap))
    (unreached (ArrayList i64))
    (refusal (slice u8))
    ; the globals the rewrite made a pointer of point elsewhere, each once
@@ -2235,6 +2367,7 @@
       (set! (.envs w) (HashMap::new-scalar [i64 i64] (alloc/malloc-allocator)))
       (set! (.agains w) (ArrayList::new [(fnptr (cc/C) [] i64)] (alloc/malloc-allocator)))
       (set! (.keyed w) (ArrayList::new [Keyed] (alloc/malloc-allocator)))
+      (set! (.keyed-maps w) (ArrayList::new [KeyedMap] (alloc/malloc-allocator)))
       (set! (.repointed w) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
       (set! (.later w) (ArrayList::new [Later-free] (alloc/malloc-allocator)))
       (set! (.told w) "")
@@ -2253,6 +2386,8 @@
     (clear! (field w envs))
     (clear! (field w agains))
     (clear! (field w keyed))
+    (drop-key-sets! w)
+    (clear! (field w keyed-maps))
     (clear! (field (key-checks) each))
     (free! (field (key-checks) told))
     (set! (.told (key-checks)) (StrBuf::new (alloc/malloc-allocator)))
@@ -2295,19 +2430,73 @@
     (load found)))
 
 ;;; M, a map whose keys are Ks, of a type the landing edit lays out anew, is not
-;;; built again, and a pointer to one in memory live does not build again is
-;;; judged as a map the walk reaches is (`counted-behind!`): COUNT says how many
-;;; entries one at an address holds (research round 22).
+;;; built again, and a pointer to one in memory live does not build again, or
+;;; to a pointer to one, two deep, is judged as a map the walk reaches is
+;;; (`counted-behind!`; research rounds 22 and 23). The functions say how many
+;;; entries one at an address holds, add its keys' bytes to a set, count its
+;;; entries keyed by bytes in a set the edit lays out as others, and give a set
+;;; back.
 (defn keyed-behind! [(K Repoint) M] [(count (fnptr (cc/C) [(ptr u8)] i64))
-                                     (snapshot (fnptr (cc/C) [(ptr u8)] (ptr u8)))
-                                     (stale (fnptr (cc/C) [(ptr u8) (ptr u8)] i64))] (-> i64)
-  (push! (field (walk) keyed)
-         (Keyed :tag (tag-of [M])
-                :key (tag-of [K])
-                :key-name (named (Of [K]))
-                :count count
-                :snapshot snapshot
-                :stale stale))
+                                     (snapshot (fnptr (cc/C) [(ptr u8) (ptr u8)] (ptr u8)))
+                                     (stale (fnptr (cc/C) [(ptr u8) (ptr u8)] i64))
+                                     (drop (fnptr (cc/C) [(ptr u8)] i64))] (-> i64)
+  (let [w (walk)
+        at (len (.keyed-maps w))]
+    (push! (field w keyed-maps)
+           (KeyedMap :key (tag-of [K])
+                     :key-name (named (Of [K]))
+                     :count count
+                     :snapshot snapshot
+                     :stale stale
+                     :drop drop
+                     :union (primitive/cast (ptr u8) 0)))
+    (push! (field w keyed) (Keyed :tag (tag-of [M]) :depth 0 :map at))
+    (push! (field w keyed) (Keyed :tag (tag-of [(ptr M)]) :depth 1 :map at))
+    (push! (field w keyed) (Keyed :tag (tag-of [(ptr (ptr M))]) :depth 2 :map at))
+    0))
+
+;;; P, an address, through DEPTH pointers: null when one of them is.
+(defn through [(p (ptr u8)) (depth i64)] (-> (ptr u8))
+  (let [(mut at) p]
+    (for [i 0 depth]
+      (unless (= (primitive/cast i64 (load at)) 0)
+        (set! at (primitive/load (primitive/cast (ptr (ptr u8)) (load at))))
+        0))
+    (load at)))
+
+;;; The sets of keys the walk kept, given back.
+(defn drop-key-sets! [(w (ptr Walk))] (-> i64)
+  (for [i 0 (len (.keyed-maps w))]
+    (let [km (get (.keyed-maps w) i)]
+      (unless (= (primitive/cast i64 (.union km)) 0)
+        (primitive/call-ptr (.drop km) (.union km))
+        (set! (mut (.keyed-maps w)) i (KeyedMap :key (.key km)
+                                                :key-name (.key-name km)
+                                                :count (.count km)
+                                                :snapshot (.snapshot km)
+                                                :stale (.stale km)
+                                                :drop (.drop km)
+                                                :union (primitive/cast (ptr u8) 0)))
+        0)))
+  0)
+
+;;; The rewrite finds the map at AT, the KM-th of the edit's: when a migration
+;;; of the edit was to build it again, its keys' bytes join that map type's
+;;; set, and it is looked at once the migrations have run, where SLOT then
+;;; points through DEPTH pointers, or at AT itself when SLOT is null.
+(defn key-check! [(w (ptr Walk)) (km i64) (at (ptr u8)) (slot (ptr u8)) (depth i64)] (-> i64)
+  (when (and (!= (primitive/cast i64 at) 0) (.answered w) (reached? w (.root w)))
+    (let [m (get (.keyed-maps w) km)]
+      (set! (mut (.keyed-maps w)) km (KeyedMap :key (.key m)
+                                               :key-name (.key-name m)
+                                               :count (.count m)
+                                               :snapshot (.snapshot m)
+                                               :stale (.stale m)
+                                               :drop (.drop m)
+                                               :union (primitive/call-ptr (.snapshot m) at (.union m))))
+      (push! (field (key-checks) each)
+             (KeyCheck :map km :at at :slot slot :depth depth :root (.root w)))
+      0))
   0)
 
 ;;; The landing edit says no pointer to a T in memory live does not build again
@@ -2626,18 +2815,14 @@
           ; a map whose keys the edit lays out anew, behind this pointer,
           ; which a migration of the edit is to build again: looked at once
           ; the migrations have run, wherever the pointer points then
-          (when (and (.answered w) (reached? w (.root w)))
-            (for [k 0 (len (.keyed w))]
-              (let [kd (get (.keyed w) k)]
-                (when (= (.tag kd) (tag-of [T]))
-                  (push! (field (key-checks) each)
-                         (KeyCheck :at (primitive/cast (ptr u8) p)
-                                   :slot (primitive/cast (ptr u8) at)
-                                   :snapshot (primitive/call-ptr (.snapshot kd) (primitive/cast (ptr u8) p))
-                                   :count (.stale kd)
-                                   :root (.root w)))
-                  0)))
-            0)
+          (for [k 0 (len (.keyed w))]
+            (let [kd (get (.keyed w) k)]
+              (when (= (.tag kd) (tag-of [T]))
+                (key-check! w (.map kd)
+                            (through (primitive/cast (ptr u8) p) (.depth kd))
+                            (primitive/cast (ptr u8) at)
+                            (+ (.depth kd) 1))
+                0)))
           (unless (> (.keys w) 0)
             (match (placement w p (tag-of [T]))
               (Placed [to]
@@ -2660,18 +2845,11 @@
     0))
 
 ;;; A map keyed by a type the landing edit lays out anew, which a migration of
-;;; the edit that uses its global was to build again (`counted-behind!`): where
-;;; it is now, its keys' bytes as the edit found them (`keys-snapshot`), what
-;;; counts its entries the migrations left as they were (`keys-stale`), and
-;;; the global it is in.
+;;; the edit that uses its global was to build again (`counted-behind!`): which
+;;; of the edit's map types it is, where it was, and, for one behind pointers,
+;;; where the first is and how many to go through; and the global it is in.
 (defstruct KeyCheck
-  [(at (ptr u8))
-   ; where the pointer to it is, for one behind a pointer, or null: the map
-   ; the migrations leave there is looked at
-   (slot (ptr u8))
-   (snapshot (ptr u8))
-   (count (fnptr (cc/C) [(ptr u8) (ptr u8)] i64))
-   (root (slice u8))])
+  [(map i64) (at (ptr u8)) (slot (ptr u8)) (depth i64) (root (slice u8))])
 
 (defstruct KeyChecks
   [(ready bool)
@@ -2689,41 +2867,46 @@
       0)
     k))
 
-;;; The rewrite reaches, at AT, a map whose keys are of a type the edit lays
-;;; out anew: when a migration of the edit was to build it again, its keys as
-;;; they are now, before the migrations run, are kept (SNAPSHOT makes them)
-;;; and looked at again once the migrations have run, which COUNT does
-;;; (`keys-checked!`; Jimmy, 2026-11-29).
-(defn keys-later! [(at (ptr u8))
-                   (snapshot (fnptr (cc/C) [(ptr u8)] (ptr u8)))
-                   (count (fnptr (cc/C) [(ptr u8) (ptr u8)] i64))] (-> i64)
+;;; The rewrite reaches, at AT, a map of type TAG whose keys are of a type the
+;;; edit lays out anew (the impl `live` writes for it): looked at once the
+;;; migrations have run (`keys-checked!`; Jimmy, 2026-11-29).
+(defn keys-later! [(at (ptr u8)) (tag i64)] (-> i64)
   (let [w (walk)]
-    (when (and (= (.mode w) 2) (.answered w) (reached? w (.root w)))
-      (push! (field (key-checks) each)
-             (KeyCheck :at at
-                       :slot (primitive/cast (ptr u8) 0)
-                       :snapshot (primitive/call-ptr snapshot at)
-                       :count count
-                       :root (.root w)))
+    (when (= (.mode w) 2)
+      (for [k 0 (len (.keyed w))]
+        (let [kd (get (.keyed w) k)]
+          (when (and (= (.tag kd) tag) (= (.depth kd) 0))
+            (key-check! w (.map kd) at (primitive/cast (ptr u8) 0) 0)
+            0)))
       0)
     0))
 
-;;; The keys of the map at AT, a `(HashMap K V)`, as their bytes: a set of them,
-;;; a `(HashMap K i64)` found by bytes, in memory of its own.
-(defn keys-snapshot [K V] [(at (ptr u8))] (-> (ptr u8))
+;;; INTO, a set of keys' bytes (a `(HashMap K i64)` found by bytes, in memory
+;;; of its own) or null for a new one, with the keys of the map at AT, a
+;;; `(HashMap K V)`.
+(defn keys-snapshot [K V] [(at (ptr u8)) (into (ptr u8))] (-> (ptr u8))
   (let [m (primitive/load (primitive/cast (ptr (HashMap K V)) at))
-        (mut set) (HashMap::new-scalar [K i64] (alloc/malloc-allocator))]
+        set (if (= (primitive/cast i64 into) 0)
+                (alloc/box! (alloc/malloc-allocator) (HashMap K i64) (HashMap::new-scalar [K i64] (alloc/malloc-allocator)))
+                (primitive/cast (ptr (HashMap K i64)) into))]
     (for [i 0 (.cap m)]
       (let [e (primitive/index (.slots m) i)]
         (when (= (primitive/load (primitive/field e state)) 1)
-          (set! (mut set) (primitive/load (primitive/field e key)) 1)
+          (set! set (primitive/load (primitive/field e key)) 1)
           0)))
-    (primitive/cast (ptr u8) (alloc/box! (alloc/malloc-allocator) (HashMap K i64) (load set)))))
+    (primitive/cast (ptr u8) set)))
+
+;;; SET, a set `keys-snapshot` made, given back.
+(defn keys-drop [K] [(set (ptr u8))] (-> i64)
+  (let [s (primitive/cast (ptr (HashMap K i64)) set)]
+    (free! s)
+    (alloc/destroy (alloc/malloc-allocator) s)
+    0))
 
 ;;; How many entries of the map at AT, a `(HashMap K V)`, the migrations left as
 ;;; they were: each whose key's bytes are among SNAPSHOT's (`keys-snapshot`),
 ;;; the bytes of a key as it was, which the edit lays out as other bytes now,
-;;; so that a lookup with the key as it is does not find it. SNAPSHOT is let go.
+;;; so that a lookup with the key as it is does not find it.
 (defn keys-stale [(K Reshape) V] [(at (ptr u8)) (snapshot (ptr u8))] (-> i64)
   (let [m (primitive/load (primitive/cast (ptr (HashMap K V)) at))
         set (primitive/cast (ptr (HashMap K i64)) snapshot)
@@ -2746,36 +2929,45 @@
                       0))
               (None [] 0)))
           0)))
-    (free! set)
-    (alloc/destroy (alloc/malloc-allocator) set)
     (load stale)))
 
-;;; The edit's migrations have run: each map they were to build again whose
-;;; entries their own key does not find is said, on standard error and in the
-;;; edit's reply (`with-stale-keys`).
+;;; The edit's migrations have run: each map they were to build again, where it
+;;; is now, is looked at once, against the keys of every map of its type the
+;;; rewrite found (a migration may move one map's entries into another's
+;;; place: research round 23). One whose entries are keyed as the edit found
+;;; them is said, on standard error and in the edit's reply
+;;; (`with-stale-keys`).
 (defn keys-checked! [] (-> i64)
-  (let [k (key-checks)]
+  (let [k (key-checks)
+        w (walk)
+        (mut seen) (HashMap::new-scalar [i64 i64] (alloc/malloc-allocator))]
     (free! (field k told))
     (set! (.told k) (StrBuf::new (alloc/malloc-allocator)))
     (for [i 0 (len (.each k))]
       (let [c (get (.each k) i)
+            km (get (.keyed-maps w) (.map c))
             at (if (= (primitive/cast i64 (.slot c)) 0)
                    (.at c)
-                   (primitive/load (primitive/cast (ptr (ptr u8)) (.slot c))))
-            missed (if (= (primitive/cast i64 at) 0)
-                       0
-                       (primitive/call-ptr (.count c) at (.snapshot c)))]
-        (when (> missed 0)
-          (eprintln "live: `{}` holds a map {} of whose entries are keyed as the edit found them, by a type it lays out anew, which a lookup does not find: the edit's migration did not build it again. Build it again, or take the entries out and put them back"
-                    (.root c)
-                    missed)
-          (push-str! (field k told) " (stale-keys ")
-          (push-str! (field k told) (.root c))
-          (push-str! (field k told) " ")
-          (show-display (field k told) missed)
-          (push-str! (field k told) ")")
+                   (through (.slot c) (.depth c)))]
+        (when (and (!= (primitive/cast i64 at) 0)
+                   (!= (primitive/cast i64 (.union km)) 0)
+                   (match (get seen (primitive/cast i64 at)) (Some [_] false) (None [] true)))
+          (set! (mut seen) (primitive/cast i64 at) 1)
+          (let [missed (primitive/call-ptr (.stale km) at (.union km))]
+            (when (> missed 0)
+              (eprintln "live: `{}` holds a map {} of whose entries are keyed as the edit found them, by a type it lays out anew, which a lookup does not find: the edit's migration did not build it again. Build it again, or take the entries out and put them back"
+                        (.root c)
+                        missed)
+              (push-str! (field k told) " (stale-keys ")
+              (push-str! (field k told) (.root c))
+              (push-str! (field k told) " ")
+              (show-display (field k told) missed)
+              (push-str! (field k told) ")")
+              0))
           0)))
+    (free! (mut seen))
     (clear! (field k each))
+    (drop-key-sets! w)
     0))
 
 ;;; REPORT with the `(stale-keys GLOBAL N)` records of the edit that landed
@@ -2843,22 +3035,25 @@
                ; a map whose keys are laid out anew, which the walk does not
                ; reach: refused as one it reaches is, unless the edit says how
                (for [k 0 (len (.keyed w))]
-                 (let [kd (get (.keyed w) k)]
+                 (let [kd (get (.keyed w) k)
+                       km (get (.keyed-maps w) (.map kd))
+                       map (through (primitive/cast (ptr u8) (.at f)) (.depth kd))]
                    (when (and (= (.tag kd) (.tag f))
-                              (> (primitive/call-ptr (.count kd) (primitive/cast (ptr u8) (.at f))) 0)
+                              (!= (primitive/cast i64 map) 0)
+                              (> (primitive/call-ptr (.count km) map) 0)
                               (not (and (.answered w) (reached? w (.root f))))
                               (let [(mut said) false]
                                 (for [u 0 (len (.unreached w))]
-                                  (when (= (get (.unreached w) u) (.key kd)) (set! said true) 0))
+                                  (when (= (get (.unreached w) u) (.key km)) (set! said true) 0))
                                 (not (load said))))
                      (push-str! (mut b) "a pointer to a ")
                      (push-str! (mut b) (.name f))
-                     (push-str! (mut b) " whose keys are of ")
-                     (push-str! (mut b) (.key-name kd))
+                     (push-str! (mut b) (if (= (.depth kd) 0) " whose keys are of " ", to a map whose keys are of "))
+                     (push-str! (mut b) (.key-name km))
                      (push-str! (mut b) ", which the edit lays out anew, in memory live does not build again: a map finds a key by its bytes and its hash, and live does not build its entries again. Say how in a (live/migrate …) of the edit that builds the map again from `")
                      (push-str! (mut b) (.root f))
                      (push-str! (mut b) "`, or say none is read again with (live/unreached ")
-                     (push-str! (mut b) (.key-name kd))
+                     (push-str! (mut b) (.key-name km))
                      (push-str! (mut b) ")")
                      (stale-in! (.root f) (str (load b)))
                      0)))

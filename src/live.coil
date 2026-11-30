@@ -4028,8 +4028,8 @@
         v (primitive/code-nth now 2)]
     (set! (.handled l) "key counters" (+ made 1))
     (primitive/code-list-push! (.out l)
-                               `(defn* ~snapshot :cc (cc/C) [(~held (ptr u8))] (-> (ptr u8))
-                                  (rt/keys-snapshot [~k ~v] ~held)))
+                               `(defn* ~snapshot :cc (cc/C) [(~held (ptr u8)) (~kept (ptr u8))] (-> (ptr u8))
+                                  (rt/keys-snapshot [~k ~v] ~held ~kept)))
     (primitive/code-list-push! (.out l)
                                `(defn* ~counter :cc (cc/C) [(~held (ptr u8)) (~kept (ptr u8))] (-> i64)
                                   (rt/keys-stale [~k ~v] ~held ~kept)))
@@ -4046,14 +4046,24 @@
                                  `(defn* ~sizer :cc (cc/C) [(~held (ptr u8))] (-> i64)
                                     (len (primitive/load (rt/at-bytes [~now] ~held)))))
       (primitive/code-list-push! (.leftovers l) `(~(.module l) defn ~sizer))
-      (primitive/code-list-push! (.notes l)
-                                 `(rt/keyed-behind! [~k ~now]
-                                                    (primitive/fnptr-of ~sizer)
-                                                    (primitive/fnptr-of ~snapshot)
-                                                    (primitive/fnptr-of ~counter))))
+      (let [dropper (primitive/datum->syntax (.module l)
+                                             (primitive/code-str "live--key-drop-"
+                                                                 (primitive/int->str (primitive/code-session-submission))
+                                                                 "-"
+                                                                 (primitive/int->str made)))]
+        (primitive/code-list-push! (.out l)
+                                   `(defn* ~dropper :cc (cc/C) [(~held (ptr u8))] (-> i64)
+                                      (rt/keys-drop [~k] ~held)))
+        (primitive/code-list-push! (.leftovers l) `(~(.module l) defn ~dropper))
+        (primitive/code-list-push! (.notes l)
+                                   `(rt/keyed-behind! [~k ~now]
+                                                      (primitive/fnptr-of ~sizer)
+                                                      (primitive/fnptr-of ~snapshot)
+                                                      (primitive/fnptr-of ~counter)
+                                                      (primitive/fnptr-of ~dropper)))))
     `(impl rt/Repoint ~now
        (repoint! [(~of (rt/Of ~now)) (~at (ptr u8))] (-> i64)
-         (rt/keys-later! ~at (primitive/fnptr-of ~snapshot) (primitive/fnptr-of ~counter)))
+         (rt/keys-later! ~at (rt/tag-of [~now])))
        (repoint-was! [(~of (rt/Of ~now)) (~at (ptr u8))] (-> i64)
          (rt/counted-behind! [~(primitive/code-nth now 1)]
                              (rt/bytes-of (primitive/field (rt/at-bytes [~before] ~at) len))
@@ -6035,11 +6045,12 @@
              (when (rt/rebuilding?)
                (rt/closure-again! (rt/bytes-of ~o) ~at)
                (primitive/store! (primitive/field ~o code) (primitive/fnptr-of ~(suffixed name "--code")))
-               (rt/closure-marked! (rt/bytes-of ~o))
+               (rt/closure-marked-held! (rt/bytes-of ~o))
                0)
              (rt/closure-walk! ~at)
              0))
          (free! (mut ~objects))
+         (rt/closures-done!)
          0))))
 
 ;;; The functions, besides the closure's own `NAME-new`, `NAME-call` and

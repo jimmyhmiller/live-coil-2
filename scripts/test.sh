@@ -139,6 +139,18 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# Closures made and given back by threads in and out of regions while edits land.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/closures_churn.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
+# nREPL's interrupt stops an expression that runs on.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/interrupt.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # An expression that calls a paused function is answered `paused`, not left
 # waiting; a thread of the program still waits.
 if [ $# = 0 ]; then

@@ -33,10 +33,12 @@
    (file (slice u8))
    (line i64)
    (column i64)
-   (print-length (Option i64))])
+   (print-length (Option i64))
+   ; `interrupt`: the request whose evaluation is to be stopped
+   (interrupt-id (slice u8))])
 
 (defn request-empty [] (-> Request)
-  (Request :id "" :session "" :op "" :code "" :ns "" :file "" :line 0 :column 0 :print-length (None)))
+  (Request :id "" :session "" :op "" :code "" :ns "" :file "" :line 0 :column 0 :print-length (None) :interrupt-id ""))
 
 ; What reading a string left in the cursor when it could not: the input stops
 ; before the string ends, or is not bencode.
@@ -91,6 +93,7 @@
         (= key "code") (set! (.code request) value)
         (= key "ns") (set! (.ns request) value)
         (= key "file") (set! (.file request) value)
+        (= key "interrupt-id") (set! (.interrupt-id request) value)
         :else 0)
   0)
 
