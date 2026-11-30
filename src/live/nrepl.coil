@@ -631,19 +631,21 @@
    (end i64)])
 
 ;;; The places of a submission whose code, from byte START to END, is written
-;;; where ORIGIN says: one place, or none when the request did not say (no
-;;; file, or no line). A request that leaves the column out starts at column 1.
+;;; where ORIGIN says. A request that leaves the column out starts at column 1.
+;;; One that does not say where (no file, or no line) is its own: `<jit>`, from
+;;; line 1, so a mistake in it is at its line in what was sent, not in the
+;;; submission live wraps it in (research round 37).
 (defn places-of [(a (dyn Allocator)) (origin Origin) (start i64) (end i64)]
   (-> (ArrayList Place))
   (let [(mut out) (ArrayList::new [Place] a)]
-    (when (and (> (len (.file origin)) 0) (>= (.line origin) 1) (>= (.column origin) 0))
-      (push! (mut out)
-             (Place :file (.file origin)
-                    :line (.line origin)
-                    :column (if (= (.column origin) 0) 1 (.column origin))
-                    :start start
-                    :end end))
-      0)
+    (if (and (> (len (.file origin)) 0) (>= (.line origin) 1) (>= (.column origin) 0))
+        (push! (mut out)
+               (Place :file (.file origin)
+                      :line (.line origin)
+                      :column (if (= (.column origin) 0) 1 (.column origin))
+                      :start start
+                      :end end))
+        (push! (mut out) (Place :file "<jit>" :line 1 :column 1 :start start :end end)))
     (load out)))
 
 ;;; Say, before a compile, where in their files the forms of the submission
@@ -911,7 +913,12 @@
     (let [text (rt/again-source)]
       (if (= (len text) 0)
           (break)
-          (let [status (edit/compile! (field s session) a text)]
+          (let [status (do
+                         ; it is live's own: no place the last compile said
+                         (let [(mut none) (ArrayList::new [Place] a)]
+                           (place! s (mut none))
+                           (free! (mut none)))
+                         (edit/compile! (field s session) a text))]
             (rt/land! (= status 0))
             (if (= status 0)
                 (do (set! (.followed s) (copy (rt/last-report))) 0)
