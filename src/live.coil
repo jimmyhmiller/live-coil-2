@@ -3439,10 +3439,13 @@
                            (target Code)
                            (names (ptr (ArrayList (slice u8))))
                            (later bool)] (-> i64)
-  (let [owners (through-hoisted (match (meta/dependents target)
-                                   (primitive/Answer [records] records)
-                                   (primitive/NotInProgram [] `())
-                                   (primitive/NoProgram [] `())))]
+  (let [owners (if later
+                   ; what calls the function, however far up, may compute one
+                   (dependents-through-calls entries target)
+                   (through-hoisted (match (meta/dependents target)
+                                      (primitive/Answer [records] records)
+                                      (primitive/NotInProgram [] `())
+                                      (primitive/NoProgram [] `()))))]
     (for [i 0 (primitive/code-count owners)]
       (let [owner (primitive/code-nth (primitive/code-nth owners i) 0)
             spelled (primitive/code-source owner)]
@@ -3499,6 +3502,65 @@
       0)
     (load found)))
 
+;;; The compiler's dependents of TARGET, a function, and of each function that
+;;; calls it, however far up (a live function by the name a call of it
+;;; resolves to, as T has it), and of each function a `comptime` is hoisted
+;;; into: what a constant computed at compile time with TARGET depends on it by
+;;; (research round 28).
+(defn dependents-through-calls [(t (ptr Table)) (target Code)] (-> Code)
+  (let [out (primitive/code-list-new)
+        (mut queue) (ArrayList::new [Code] (malloc-allocator))
+        (mut seen) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))
+        (mut at) 0]
+    (push! (mut queue) target)
+    (set! (mut seen) (primitive/code-source target) 1)
+    (loop
+      (if (>= (load at) (len queue))
+          (break)
+          (let [here (get queue (load at))
+                records (match (meta/dependents here)
+                          (primitive/Answer [records] records)
+                          (primitive/NotInProgram [] `())
+                          (primitive/NoProgram [] `()))]
+            (set! at (+ (load at) 1))
+            (for [i 0 (primitive/code-count records)]
+              (let [r (primitive/code-nth records i)
+                    owner (primitive/code-nth r 0)
+                    (mut caller) owner
+                    (mut position)
+                      (match (get (.by-spelling (load t)) (primitive/code-source owner))
+                        (Some [p] p)
+                        (None [] -1))]
+                (primitive/code-list-push! out r)
+                ; a live function's implementation, by its function's name
+                (loop (if (< (load position) 0)
+                          (break)
+                          (let [e (get (.items (load t)) (load position))]
+                            (when (and (entry? e) (names? owner (entry-module e) (entry-implementation e)))
+                              (set! caller (qualified (entry-module e) (entry-name e)))
+                              (set! position -1)
+                              0)
+                            (when (>= (load position) 0)
+                              (set! position (get (.same-spelling (load t)) (load position)))
+                              0))))
+                (when (and (or (starts-with (last-part (primitive/code-source owner)) "hoisted$")
+                               (match (primitive/definition-kind owner)
+                                 (primitive/KindIs [kind]
+                                                   (match kind
+                                                     (primitive/Function [] true)
+                                                     (primitive/Generic [] true)
+                                                     (_ false)))
+                                 (primitive/KindNotInProgram [] false)
+                                 (primitive/KindNoProgram [] false)))
+                           (match (get seen (primitive/code-source (load caller))) (Some [_] false) (None [] true)))
+                  (set! (mut seen) (primitive/code-source (load caller)) 1)
+                  (push! (mut queue) (load caller))
+                  0)
+                0)))))
+    (free! (mut queue))
+    (free! (mut seen))
+    (primitive/code-list-done out)))
+
 ;;; Compute again OWNER, a constant whose record is KNOWN, LOCAL by its own
 ;;; name: define it again from its source, written where NAME is, and check
 ;;; again what uses it.
@@ -3529,6 +3591,9 @@
                       (there-done! l (mut there) local)
                       (recheck-through-fixed! l entries owner local names)))
                 (primitive/code-list-push! (.report l) `(redefined ~local))
+                ; a constant that reads it is computed again with it (research
+                ; round 28)
+                (constants-again! l entries name owner names)
                 0))
 
 ;;; Lower F, `(live/const-again NAME)`, which the submission that follows an edit
