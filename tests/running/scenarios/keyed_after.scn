@@ -83,3 +83,147 @@
 (defstruct Point [(y i64) (x i64)])
 (live/migrate (set! (.. (.cell ix) n) 1) 0)
 ;;@ reports (stale-keys app.ix 9)
+
+;;@ scenario keyed-after.behind-pointer-none: a map behind a pointer of the program's own, keyed by Point; Point reorders with no migration: refused, as a map the walk reaches is (research round 22)
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.hashmap" :use *)
+(defstruct Point [(x i64) (y i64)])
+(def mp (Var :cell (primitive/alloc-static (ptr (HashMap Point i64)))))
+(defn fresh [] (-> (ptr (HashMap Point i64)))
+  (let [m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new-scalar [Point i64] (malloc-allocator)))]
+    (for [i 0 10] (set! m (Point :x i :y (* 10 i)) i))
+    m))
+(defn fill [] (-> i64) (primitive/store! (.cell mp) (fresh)) 0)
+(defn refill [] (-> i64)
+  (let [old (primitive/load (.cell mp))]
+    (primitive/store! (.cell mp) (fresh))
+    (free! old)
+    (alloc/destroy (malloc-allocator) old)
+    0))
+(defn rehash [] (-> i64)
+  (let [old (primitive/load (.cell mp))
+        m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new-scalar [Point i64] (malloc-allocator)))]
+    (for-entries [k v old] (set! m (load k) (load v)))
+    (primitive/store! (.cell mp) m)
+    0))
+(defn found [] (-> i64) (let [(mut t) 0] (for [i 0 10] (match (get (primitive/load (.cell mp)) (Point :x i :y (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
+(defn size [] (-> i64) (len (primitive/load (.cell mp))))
+;;@ expect (fill) = 0
+;;@ expect (found) = 55
+;;@ reject live: `app.mp` holds a pointer to a (coil.hashmap.HashMap app.Point i64) whose keys are of app.Point, which the edit lays out anew, in memory live does not build again
+(module app)
+(defstruct Point [(y i64) (x i64)])
+;;@ expect (found) = 55
+
+;;@ scenario keyed-after.behind-pointer-reads: a map behind a pointer; a migration that only reads it: the edit lands, and the reply says the keys not found
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.hashmap" :use *)
+(defstruct Point [(x i64) (y i64)])
+(def mp (Var :cell (primitive/alloc-static (ptr (HashMap Point i64)))))
+(defn fresh [] (-> (ptr (HashMap Point i64)))
+  (let [m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new-scalar [Point i64] (malloc-allocator)))]
+    (for [i 0 10] (set! m (Point :x i :y (* 10 i)) i))
+    m))
+(defn fill [] (-> i64) (primitive/store! (.cell mp) (fresh)) 0)
+(defn refill [] (-> i64)
+  (let [old (primitive/load (.cell mp))]
+    (primitive/store! (.cell mp) (fresh))
+    (free! old)
+    (alloc/destroy (malloc-allocator) old)
+    0))
+(defn rehash [] (-> i64)
+  (let [old (primitive/load (.cell mp))
+        m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new-scalar [Point i64] (malloc-allocator)))]
+    (for-entries [k v old] (set! m (load k) (load v)))
+    (primitive/store! (.cell mp) m)
+    0))
+(defn found [] (-> i64) (let [(mut t) 0] (for [i 0 10] (match (get (primitive/load (.cell mp)) (Point :x i :y (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
+(defn size [] (-> i64) (len (primitive/load (.cell mp))))
+;;@ expect (fill) = 0
+;;@ expect (found) = 55
+;;@ edit
+(module app)
+(defstruct Point [(y i64) (x i64)])
+(live/migrate (size))
+;;@ reports (stale-keys app.mp 9)
+
+;;@ scenario keyed-after.behind-pointer-copies: a map behind a pointer; a migration that copies the old entries into a new map and points the global at it: the old keys' bytes are copied, and the reply says so
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.hashmap" :use *)
+(defstruct Point [(x i64) (y i64)])
+(def mp (Var :cell (primitive/alloc-static (ptr (HashMap Point i64)))))
+(defn fresh [] (-> (ptr (HashMap Point i64)))
+  (let [m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new-scalar [Point i64] (malloc-allocator)))]
+    (for [i 0 10] (set! m (Point :x i :y (* 10 i)) i))
+    m))
+(defn fill [] (-> i64) (primitive/store! (.cell mp) (fresh)) 0)
+(defn refill [] (-> i64)
+  (let [old (primitive/load (.cell mp))]
+    (primitive/store! (.cell mp) (fresh))
+    (free! old)
+    (alloc/destroy (malloc-allocator) old)
+    0))
+(defn rehash [] (-> i64)
+  (let [old (primitive/load (.cell mp))
+        m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new-scalar [Point i64] (malloc-allocator)))]
+    (for-entries [k v old] (set! m (load k) (load v)))
+    (primitive/store! (.cell mp) m)
+    0))
+(defn found [] (-> i64) (let [(mut t) 0] (for [i 0 10] (match (get (primitive/load (.cell mp)) (Point :x i :y (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
+(defn size [] (-> i64) (len (primitive/load (.cell mp))))
+;;@ expect (fill) = 0
+;;@ expect (found) = 55
+;;@ edit
+(module app)
+(defstruct Point [(y i64) (x i64)])
+(live/migrate (rehash))
+;;@ reports (stale-keys app.mp 9)
+
+;;@ scenario keyed-after.behind-pointer-builds: a map behind a pointer; a migration that builds a new map, points the global at it and gives the old one back: every key is found, and the reply says nothing of it
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.hashmap" :use *)
+(defstruct Point [(x i64) (y i64)])
+(def mp (Var :cell (primitive/alloc-static (ptr (HashMap Point i64)))))
+(defn fresh [] (-> (ptr (HashMap Point i64)))
+  (let [m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new-scalar [Point i64] (malloc-allocator)))]
+    (for [i 0 10] (set! m (Point :x i :y (* 10 i)) i))
+    m))
+(defn fill [] (-> i64) (primitive/store! (.cell mp) (fresh)) 0)
+(defn refill [] (-> i64)
+  (let [old (primitive/load (.cell mp))]
+    (primitive/store! (.cell mp) (fresh))
+    (free! old)
+    (alloc/destroy (malloc-allocator) old)
+    0))
+(defn rehash [] (-> i64)
+  (let [old (primitive/load (.cell mp))
+        m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new-scalar [Point i64] (malloc-allocator)))]
+    (for-entries [k v old] (set! m (load k) (load v)))
+    (primitive/store! (.cell mp) m)
+    0))
+(defn found [] (-> i64) (let [(mut t) 0] (for [i 0 10] (match (get (primitive/load (.cell mp)) (Point :x i :y (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
+(defn size [] (-> i64) (len (primitive/load (.cell mp))))
+;;@ expect (fill) = 0
+;;@ expect (found) = 55
+;;@ edit
+(module app)
+(defstruct Point [(y i64) (x i64)])
+(live/migrate (refill))
+;;@ expect (found) = 55
+;;@ expect (size) = 10

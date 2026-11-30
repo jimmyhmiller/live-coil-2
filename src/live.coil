@@ -1126,6 +1126,9 @@
    ; the variants whose fields it puts in another order, by qualified name
    ; (`reordered-why`)
    (reordered (ptr (ArrayList (slice u8))))
+   ; the live functions and methods it gives another signature, by the name a
+   ; thread parked on one awaits (`live.rt/strands?`)
+   (retyped (ptr (ArrayList (slice u8))))
    ; every type this submission builds the values of again, by qualified
    ; name: those it changes, what holds one, and the traits of each
    (affected (ptr (ArrayList (slice u8))))
@@ -1225,6 +1228,7 @@
     :compiled (.compiled l)
     :changed (.changed l)
     :reordered (.reordered l)
+    :retyped (.retyped l)
     :affected (.affected l)
     :handled (.handled l)
     :checked (checked-module? module)
@@ -1470,6 +1474,9 @@
           (primitive/code-list-push! (.out l)
                                      (cell-of cell implementation f))
           (primitive/code-list-push! (.out l) (stub-of (.checked l) cell f))
+          (when (entry? known)
+            (push! (.retyped l) (primitive/code-source (qualified module name)))
+            0)
           (primitive/code-list-push! (.report l)
                                      (if (entry? known)
                                          `(retyped ~name)
@@ -1702,6 +1709,9 @@
                                                         definition))
                     (primitive/code-list-push! (.out l)
                                                (method-type cell definition))
+                    (when (entry? e)
+                      (push! (.retyped l) (primitive/code-source (qualified module key)))
+                      0)
                     (unless (again-name? name)
                       (primitive/code-list-push! (.report l)
                                                  (if (entry? e)
@@ -4025,6 +4035,22 @@
                                   (rt/keys-stale [~k ~v] ~held ~kept)))
     (primitive/code-list-push! (.leftovers l) `(~(.module l) defn ~snapshot))
     (primitive/code-list-push! (.leftovers l) `(~(.module l) defn ~counter))
+    ; one behind a pointer, in memory live does not build again, is judged as
+    ; one the walk reaches is (`live.rt/keyed-behind!`)
+    (let [sizer (primitive/datum->syntax (.module l)
+                                         (primitive/code-str "live--key-count-"
+                                                             (primitive/int->str (primitive/code-session-submission))
+                                                             "-"
+                                                             (primitive/int->str made)))]
+      (primitive/code-list-push! (.out l)
+                                 `(defn* ~sizer :cc (cc/C) [(~held (ptr u8))] (-> i64)
+                                    (len (primitive/load (rt/at-bytes [~now] ~held)))))
+      (primitive/code-list-push! (.leftovers l) `(~(.module l) defn ~sizer))
+      (primitive/code-list-push! (.notes l)
+                                 `(rt/keyed-behind! [~k ~now]
+                                                    (primitive/fnptr-of ~sizer)
+                                                    (primitive/fnptr-of ~snapshot)
+                                                    (primitive/fnptr-of ~counter))))
     `(impl rt/Repoint ~now
        (repoint! [(~of (rt/Of ~now)) (~at (ptr u8))] (-> i64)
          (rt/keys-later! ~at (primitive/fnptr-of ~snapshot) (primitive/fnptr-of ~counter)))
@@ -5133,6 +5159,7 @@
                     (compiled (ptr i64))
                     (changed (ptr (ArrayList (slice u8))))
                     (reordered (ptr (ArrayList (slice u8))))
+                    (retyped (ptr (ArrayList (slice u8))))
                     (affected (ptr (ArrayList (slice u8))))
                     (handled (ptr (HashMap (slice u8) i64)))
                     (notes CodeBuilder)
@@ -5164,6 +5191,7 @@
             :compiled compiled
             :changed changed
             :reordered reordered
+            :retyped retyped
             :affected affected
             :handled handled
             :checked false
@@ -5405,7 +5433,13 @@
                                                       `(rt/publish-begin! ~(moves-values? (mut l)))))
                                                (do
                                                  (rt/epoch! ~(primitive/code-session-submission))
-                                                 ~(if (moves-values? (mut l))
+                                                 ; a thread parked on a function this edit
+                                                 ; gives another signature is in code that
+                                                 ; calls it as it was: refused, as it could
+                                                 ; not go on (research round 22)
+                                                 ~(strands-guard
+                                                    (mut l)
+                                                 (if (moves-values? (mut l))
                                                       ; what points into a value the
                                                       ; edit builds again is found first
                                                       `(do
@@ -5432,10 +5466,31 @@
                                                          ~@(parts-of others 1)
                                                          ~@(primitive/code-list-done (.migrations l))
                                                          (rt/publish-end! ~(report-placeholder))
-                                                         0)))
+                                                         0))))
                                                1))))
           0)))
     (primitive/code-list-done (.out l))))
+
+;;; BODY, what the entry of the edit L lowers does once it has the program,
+;;; after a look at the threads parked on a function it gives another
+;;; signature: each is in code that calls the function as it was, and could
+;;; not go on, so the edit is refused (`live.rt/strands?`; research round 22).
+(defn strands-guard [(l (ptr Lowering)) (body Code)] (-> Code)
+  (if (= (len (load (.retyped l))) 0)
+      body
+      `(if (rt/strands? ~(primitive/code-nth `(~(joined-lines (.retyped l))) 0))
+           (do (rt/publish-abandon!) 1)
+           ~body)))
+
+;;; NAMES, one to a line, as a string.
+(defn joined-lines [(names (ptr (ArrayList (slice u8))))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new (malloc-allocator))]
+    (for [i 0 (len (load names))]
+      (push-str! (mut out) (get (load names) i))
+      (push-str! (mut out) "\n"))
+    (let [text (primitive/code-str (str (load out)))]
+      (free! (mut out))
+      text)))
 
 ;;; The name of the function each module that has globals has, which visits
 ;;; the pointers they hold (`walker-of`).
@@ -5873,7 +5928,10 @@
                                     (call ~object-params (-> ~ret) (~call ~object ~@param-names))))
       (primitive/code-list-push! out
                                  `(~defn ~set-code [(~object (ptr ~name)) (~given ~code-type)] (-> i64)
-                                     (do (primitive/store! (primitive/field ~object code) ~given) 0)))
+                                     (do
+                                       (primitive/store! (primitive/field ~object code) ~given)
+                                       (rt/closure-marked! (rt/bytes-of ~object))
+                                       0)))
       (primitive/code-list-push! out
                                  `(~defn ~free-name [(~object (ptr ~name))] (-> i64)
                                      (do
@@ -5977,6 +6035,7 @@
              (when (rt/rebuilding?)
                (rt/closure-again! (rt/bytes-of ~o) ~at)
                (primitive/store! (primitive/field ~o code) (primitive/fnptr-of ~(suffixed name "--code")))
+               (rt/closure-marked! (rt/bytes-of ~o))
                0)
              (rt/closure-walk! ~at)
              0))
@@ -6147,6 +6206,7 @@
               (mut kept) (records-new)
               (mut changed) (ArrayList::new [(slice u8)] (malloc-allocator))
               (mut reordered) (ArrayList::new [(slice u8)] (malloc-allocator))
+              (mut retyped) (ArrayList::new [(slice u8)] (malloc-allocator))
               (mut affected) (ArrayList::new [(slice u8)] (malloc-allocator))
               (mut handled) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))
               notes (primitive/code-list-new)
@@ -6282,6 +6342,7 @@
                                         (mut compiled)
                                         (mut changed)
                                         (mut reordered)
+                                        (mut retyped)
                                         (mut affected)
                                         (mut handled)
                                         notes
@@ -6345,6 +6406,7 @@
           (records-free! (mut kept))
           (free! (mut changed))
           (free! (mut reordered))
+          (free! (mut retyped))
           (free! (mut affected))
           (free! (mut handled))
           `(do
@@ -7305,7 +7367,7 @@
                                                     callee
                                                     "` is live, and `"
                                                     (primitive/code-source (primitive/code-nth entry 1))
-                                                    "` (a thread's entry or a callback: it has a calling convention of its own) takes its address outside every region, to call it there: an edit can land while it runs, and what it writes to a global the edit builds again is lost. Call it inside (live/steady …)"))
+                                                    "` (a thread's entry or a callback: it has a calling convention of its own) takes its address outside every region, to call it there: an edit can land while it runs: what it writes to a global the edit builds again is lost, and what it reads may be laid out as it no longer is. Call it inside (live/steady …)"))
                 0)
               0)
           (let-begun? f "live.rt.blocking-begin!")
@@ -7345,7 +7407,7 @@
                                                                               callee
                                                                               "` is live, and `"
                                                                               (primitive/code-source (primitive/code-nth entry 1))
-                                                                              "` (a thread's entry or a callback: it has a calling convention of its own) calls it outside every region: an edit can land while it runs, and what it writes to a global the edit builds again is lost. Call it inside (live/steady …)"))
+                                                                              "` (a thread's entry or a callback: it has a calling convention of its own) calls it outside every region: an edit can land while it runs: what it writes to a global the edit builds again is lost, and what it reads may be laid out as it no longer is. Call it inside (live/steady …)"))
                                           0)
                                         ; a function of the program's that is
                                         ; no cell's runs outside every region too

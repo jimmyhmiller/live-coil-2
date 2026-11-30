@@ -784,9 +784,12 @@
         ; refused by the survey its entry made: a value the edit would build
         ; again is reached by a pointer it cannot place
         refused (and (!= status 0) (> (len (rt/refusal)) 0))
-        old-code (and (!= status 0) (> (len (.old-code s)) 0))
+        ; a thread parked on a function the edit retypes would be stranded
+        stranded (and (!= status 0) (> (len (rt/stranded-why)) 0))
+        old-code (and (!= status 0) (or stranded (> (len (.old-code s)) 0)))
         why (cond (= status 0) (copy "")
                   refused (copy (rt/refusal))
+                  stranded (copy (rt/stranded-why))
                   old-code (copy (.old-code s))
                   :else (copy (jit/jit-diagnostic (field s session))))]
     ; The edit's migrations run with the session free for the next client, and

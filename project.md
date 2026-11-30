@@ -393,6 +393,12 @@ kept, and each entry still keyed by those bytes, which the edit lays out as
 other bytes, is one a lookup does not find. The reply then has
 `(stale-keys app.m N)`, and standard error says so; the edit has landed.
 
+A map behind a pointer, in the program's own memory, whose keys the edit lays
+out anew is judged as one the walk reaches (`live.rt/keyed-behind!`): one that
+holds entries refuses the edit unless a migration that uses its global or
+`live/unreached` says how, and after the migrations the map the pointer then
+points at is looked at the same way (research round 22).
+
 What live cannot see by type it does not find, and the edit lands (Jimmy,
 2026-11-28): a pointer in bytes (a `(ptr u8)` buffer, an integer, a cast), of
 which an edit that lays out anew a struct some pointer cast of the program
@@ -589,10 +595,11 @@ each stays where it is, its environment, which only the object points at, is
 built again once in memory of the size it takes now, the memory it had given
 back, and the object is pointed at it and at the code as it is now. What an
 environment holds is surveyed and walked as a global's value is. A pointer to
-an object a thread keeps between regions is not warned of as carried. An
-object given back other than by `NAME-free` (an `alloc/destroy` of it) stays
-among the closure's objects, and an edit to its types would touch memory that
-is no longer its: give closures back with `NAME-free`. Two things refuse such an edit, `not-implemented`, as the code
+an object a thread keeps between regions is not warned of as carried. The
+registry keeps what each object's two fields held when live last wrote them:
+one given back other than by `NAME-free` (an `alloc/destroy` of it), whose
+memory holds something else now, is left out and forgotten (research round
+22). Its memory is read to tell, so give closures back with `NAME-free`. Two things refuse such an edit, `not-implemented`, as the code
 they hold or give is compiled once for the types as they were: a function of
 the program's that reads an object's `code` itself, when the edit lays out
 anew a type the closure's parameters or return hold (the compiler's
@@ -649,9 +656,20 @@ client waits for the expression. The reply is `eval-error` with `ex` `paused`
 and `err` saying the function and the record the edit that paused it gave,
 `(paused g "why")`. Then the expression's thread waits on the function as a
 program thread does (A1), having let go of the program. Once the function is
-defined again it goes on without taking the program back, as what it has left
-to do, its defers among it, may be what a thread inside its region waits for;
-what it answers is dropped.
+defined again it goes on inside a region, as a program thread does, not with
+the program to itself: what it has left to do, its defers among it, may be
+what a thread inside its region waits for. An edit does not land under it,
+but it runs alongside the program's threads, and what it writes may race
+theirs (research round 22). What it answers is dropped.
+
+An edit that gives a paused function another signature, while a thread waits
+on it, is refused as `old-code-in-use` (`live.rt/strands?`; research round
+22): the thread is in code that calls it with the signature it had, and could
+not go on. Defined again with that signature it lands at once and the thread
+goes on; the retype can follow. An edit that only compiles a paused function
+again, as what uses a type it changes, does not define it again: one that
+lays out anew what a thread parked on it holds waits for that thread, as for
+any (ruling 6).
 
 An edit that only defines paused functions again, and lays nothing out anew,
 lands without waiting for threads inside their regions (`publish-fix-begin!`;
