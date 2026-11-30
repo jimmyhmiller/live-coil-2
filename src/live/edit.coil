@@ -12,14 +12,39 @@
 (import "coil.jit" :as jit)
 (import "coil.cc" :as cc)
 
-(export submit! compile! compile-whole! compile-fix! lander land! refusal why)
+(export submit! compile! compile-whole! compile-fix! lander land! refusal why follow! again-text)
 
 ;;; Submit SOURCE, an edit, to SESSION, and land it: `compile!`, then `land!`.
 (defn submit! [(session (ptr jit/JitSession)) (a (dyn Allocator)) (source (slice u8))]
   (-> i64)
   (let [status (compile! session a source)]
     (land! (lander session) status)
+    (when (= status 0) (follow! session a) 0)
     status))
+
+;;; The edit SESSION landed last is followed by the submissions that compute
+;;; again what it left to: a constant computed at compile time by calling a
+;;; function the edit defined again, once the function's cell holds what the
+;;; edit gave it (`live.rt/again-source`; research round 26).
+(defn follow! [(session (ptr jit/JitSession)) (a (dyn Allocator))] (-> i64)
+  (loop
+    (let [text (again-text session)]
+      (if (= (len text) 0)
+          (break)
+          (let [status (compile! session a text)]
+            (land! (lander session) status)
+            (when (!= status 0) (break) 0)
+            0))))
+  0)
+
+;;; What follows the edit SESSION landed last (`follow!`), or "".
+(defn again-text [(session (ptr jit/JitSession))] (-> (slice u8))
+  (let [at (program-function session "live.rt.again-address-of-program")
+        size (program-function session "live.rt.again-length-of-program")]
+    (if (or (= (primitive/cast i64 at) 0) (= (primitive/cast i64 size) 0))
+        ""
+        (let [p (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] (ptr u8)) at))]
+          (slice::new p (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] i64) size)))))))
 
 ;;; Where the program SESSION compiles has the function that lands an edit, or
 ;;; null when it has no live module yet. Asked of the session, so while the

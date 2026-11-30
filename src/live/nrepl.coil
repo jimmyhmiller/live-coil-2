@@ -70,6 +70,9 @@
    (finished (ArrayList (slice u8)))
    ; the expressions running, for `interrupt`
    (runs (ArrayList (ptr Running)))
+   ; the report of the submission that followed the last edit, which goes on
+   ; from the edit's (`follow-edit!`), or ""
+   (followed (slice u8))
    ; the port the server listens on, once it does; 0 before
    (bound i64)
    ; the program's files and what it has of each (`live.sync`), once the
@@ -860,6 +863,8 @@
     ; this program's own `live.rt` is the one the edit was compiled against
     (rt/land! (= status 0))
     (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+    (set! (.followed s) "")
+    (when (= status 0) (follow-edit! s a) 0)
     ; what earlier edits retired, once no thread can be running it
     (when (and (= status 0) (rt/landed-clear?))
       (jit/jit-reclaim-retired! (field s session))
@@ -876,7 +881,7 @@
       0)
     (cond (and (.fixing s) (!= status 0) (= kind 2)) 0
           ; with what the migrations left of maps they were to build again
-          (= status 0) (answer! c id session ns (rt/with-stale-keys report))
+          (= status 0) (answer! c id session ns (rt/with-stale-keys (if (> (len (.followed s)) 0) (.followed s) report)))
           refused (refuse! c id session "needs-migration" why)
           old-code (refuse! c id session "old-code-in-use" why)
           ; the condition live's transform gives an edit of a kind it does not
@@ -891,6 +896,25 @@
     ; an edit tried ahead of one that waits, which does more than define
     ; paused functions again, is not answered: it waits for its turn
     (if (and (.fixing s) (!= status 0) (= kind 2)) 1 0)))
+
+;;; The edit that landed last is followed by the submissions that compute again
+;;; what it left to (`live.rt/again-source`): a constant computed at compile
+;;; time by calling a function the edit defined again, now that the function's
+;;; cell holds what the edit gave it (research round 26). The last one's
+;;; report, which goes on from the edit's, is kept for the reply. Called with
+;;; the server's lock held.
+(defn follow-edit! [(s (ptr Server)) (a (dyn Allocator))] (-> i64)
+  (loop
+    (let [text (rt/again-source)]
+      (if (= (len text) 0)
+          (break)
+          (let [status (edit/compile! (field s session) a text)]
+            (rt/land! (= status 0))
+            (if (= status 0)
+                (do (set! (.followed s) (copy (rt/last-report))) 0)
+                (break))
+            0))))
+  0)
 
 ;;; Land CODE, an edit of NS, ahead of an edit that waits for a thread parked
 ;;; on a paused function, when all it does is define paused functions again

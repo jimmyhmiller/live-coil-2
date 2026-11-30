@@ -1,0 +1,18 @@
+; A constant computed at compile time by calling a live function keeps its value when the
+; function alone is defined again ("Keeps old value", fn_comptime.scn). Sent again with it,
+; it is computed again, in a submission that follows the edit, once the function's cell
+; holds what the edit gave it (research round 26; Coil's macro dependencies, b4eb3ca2).
+
+;;@ scenario constants.comptime-calls: a const computed at compile time by calling a live function; the function is redefined and the const sent again with it
+;;@ edit
+(module app) (import "live")
+(defn fsum [(n i64)] (-> i64) (let [(mut t) 0] (for [i 0 n] (set! t (+ (load t) i))) (load t)))
+(const S (comptime (fsum 6)))
+(defn probe [] (-> i64) (- S 2))
+;;@ expect (probe) = 13
+;;@ edit
+(module app)
+(defn fsum [(n i64)] (-> i64) (let [(mut t) 0] (for [i 0 n] (set! t (+ (load t) i 1))) (load t)))
+(const S (comptime (fsum 6)))
+;;@ reports (redefined S)
+;;@ expect (probe) = 19

@@ -567,7 +567,14 @@ not live's to choose, and a sync holds both files. The compiler says what each n
 values again names (`refuse-rebuilt-reads!`).
 
 A constant computed from a type, `(sizeof T)`, is defined again with it, and
-what reads it is compiled again. A constant that sizes a struct's array is
+what reads it is compiled again. A constant computed at compile time by calling a live
+function, `(const S (comptime (fsum 6)))`, keeps its value when the function
+alone is defined again ("Keeps old value"). Sent again with it, unchanged as
+it is, it is computed again (research round 26): the compiler has it depend
+on the function its `comptime` is hoisted into, which calls `fsum`, and it is
+computed in a submission that follows the edit, `(live/const-again S)`, once
+`fsum`'s cell holds what the edit gave it (`live.rt/again-source`); the
+reply's report goes on from the edit's. A constant that sizes a struct's array is
 not changed under it (refused, `not-implemented`).
 
 A closure is live (Jimmy, 2026-11-29). live writes
@@ -673,14 +680,17 @@ that runs still, stops it (research rounds 23 and 24): ids are a client's own,
 so one of another connection's is a mismatch. It stops at its next call of a
 live function, at a turn of a loop of the program's own code, its own or a
 function's it calls (every loop is a `loop` once macros are expanded, `for`,
-`while`, `while-let` and the rest, and each turn of one begins with
-`live.rt/interrupt-point!`, one load of the gate while no expression is to be
-stopped), as it waits on a paused function, or, sent while it waits for the
+`while`, `while-let` and the rest, and each turn of one begins with a
+volatile load of the count `live.rt/stopping-cell` keeps, which calls `live.rt/interrupt-point!`
+only while an expression is to be stopped; a `loop` is the form only where an
+expression is, not a field, parameter or binding named `loop`), as it waits on a paused function, or, sent while it waits for the
 program, before it runs anything. It lets go of what it has of the program and its region, its client
 is answered `interrupted`, and its thread ends. Its defers do not run (Coil
 does not unwind a thread, as the JVM's `ThreadDeath` does): the reply says
 so, as what it locked is locked still, and an edit that waits on a thread
-held in its region says which expression was stopped. A loop in a library's
+held in its region says which expression was stopped. The load costs a live
+build's loops: one the compiler would vectorize runs at about half its speed,
+others about as they would (research round 26). A loop in a library's
 code, which is not the program's own, and a `live/blocking` call, are not cut
 short: they stop once they make a live call, turn a loop of the program's, or
 return. An edit is not

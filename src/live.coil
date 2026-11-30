@@ -49,6 +49,7 @@
 
 (export commit
         commit-fix
+        const-again
         delete
         last-report
         report-address
@@ -244,27 +245,79 @@
        0)))
 
 ;;; F, checked code of the program's, with each turn of each of its loops
-;;; beginning where nREPL's interrupt stops an expression a client sent
-;;; (`live.rt/interrupt-point!`, one load of the gate when none is to be
-;;; stopped): every loop is a `loop` once its macros are expanded, `for`,
-;;; `while`, `while-let` and the rest, in the expression's own code and in the
-;;; functions it calls (research round 25).
+;;; beginning where nREPL's interrupt stops an expression a client sent: a load
+;;; of `live.rt/stopping`, inline, and a call of `live.rt/interrupt-point!` only
+;;; when an expression is to be stopped. Every loop is a `loop` once its macros
+;;; are expanded, `for`, `while`, `while-let` and the rest, in an expression's
+;;; own code and in the functions it calls (research rounds 25 and 26). A
+;;; `loop` is the form only where an expression is: not a type's definition,
+;;; nor a name or a pattern in a vector of fields, parameters or bindings, as
+;;; `(loop bool)` is a field and `[loop 12]` a binding.
 (defn with-loop-points [(f Code)] (-> Code)
-  (if (not (primitive/code-list? f))
-      f
-      (let [out (primitive/code-list-new)
-            looping (and (> (primitive/code-count f) 0)
-                         (primitive/code-sym? (primitive/code-nth f 0))
-                         (= (primitive/code-source (primitive/code-nth f 0)) "loop"))]
+  (cond (not (primitive/code-list? f)) f
+        (primitive/code-vector? f)
+          ; its elements are fields, parameters, patterns or values: none is
+          ; the loop form, though what is inside one may hold one
+          (let [out (primitive/code-list-new)]
+            (for [i 0 (primitive/code-count f)]
+              (primitive/code-list-push! out (inside-loop-points (primitive/code-nth f i))))
+            (primitive/code-list-like f (primitive/code-list-done out)))
+        :else
+          (let [head (if (and (> (primitive/code-count f) 0) (primitive/code-sym? (primitive/code-nth f 0)))
+                         (primitive/code-source (primitive/code-nth f 0))
+                         "")]
+            (cond ; a type's definition holds no code
+                  (or (= head "defstruct") (= head "defsum") (= head "deftrait")) f
+                  ; a binding vector: its values are expressions
+                  (and (or (= head "let") (= head "let*"))
+                       (>= (primitive/code-count f) 2)
+                       (primitive/code-vector? (primitive/code-nth f 1)))
+                    (let [out (primitive/code-list-new)
+                          bindings (primitive/code-nth f 1)
+                          bound (primitive/code-list-new)]
+                      (primitive/code-list-push! out (primitive/code-nth f 0))
+                      (for [k 0 (primitive/code-count bindings)]
+                        (primitive/code-list-push! bound
+                                                   (if (= (% k 2) 1)
+                                                       (with-loop-points (primitive/code-nth bindings k))
+                                                       (primitive/code-nth bindings k))))
+                      (primitive/code-list-push! out (primitive/code-list-like bindings (primitive/code-list-done bound)))
+                      (for [k 2 (primitive/code-count f)]
+                        (primitive/code-list-push! out (with-loop-points (primitive/code-nth f k))))
+                      (primitive/code-list-like f (primitive/code-list-done out)))
+                  (= head "loop")
+                    ; where the count is, once, before the loop's first turn
+                    (let [out (primitive/code-list-new)
+                          cell (primitive/gensym)]
+                      (primitive/code-list-push! out (primitive/code-nth f 0))
+                      (primitive/code-list-push! out (loop-point cell))
+                      (for [i 1 (primitive/code-count f)]
+                        (primitive/code-list-push! out (with-loop-points (primitive/code-nth f i))))
+                      `(let* [~cell (rt/stopping-cell)]
+                         ~(primitive/code-list-like f (primitive/code-list-done out))))
+                  :else
+                    (let [out (primitive/code-list-new)]
+                      (for [i 0 (primitive/code-count f)]
+                        (primitive/code-list-push! out (with-loop-points (primitive/code-nth f i))))
+                      (primitive/code-list-like f (primitive/code-list-done out)))))))
+
+;;; F, an element of a vector of fields, parameters, patterns or bindings:
+;;; not the loop form itself, though what it holds may be.
+(defn inside-loop-points [(f Code)] (-> Code)
+  (if (or (not (primitive/code-list? f)) (primitive/code-vector? f))
+      (with-loop-points f)
+      (let [out (primitive/code-list-new)]
         (for [i 0 (primitive/code-count f)]
-          (when (and looping (= i 1))
-            (primitive/code-list-push! out `(rt/interrupt-point!))
-            0)
           (primitive/code-list-push! out (with-loop-points (primitive/code-nth f i))))
-        (when (and looping (= (primitive/code-count f) 1))
-          (primitive/code-list-push! out `(rt/interrupt-point!))
-          0)
         (primitive/code-list-like f (primitive/code-list-done out)))))
+
+;;; The check a turn of a loop begins with, CELL being where the count is: a
+;;; volatile load, which the compiler does not take out of the loop, as nothing
+;;; the loop does writes it.
+(defn loop-point [(cell Code)] (-> Code)
+  `(if (!= (primitive/volatile-load i64 ~cell) 0)
+       (rt/interrupt-point!)
+       0))
 
 ;;; M, a module of the checked program, with `with-loop-points` in each of its
 ;;; forms, when it is the program's own.
@@ -644,6 +697,11 @@
                  (set! any true)
                  0))
              (load any)))))
+
+;;; `(live/const-again NAME)`: the constant NAME computed again, which the
+;;; submission that follows an edit sends (`constants-again-of!`).
+(defn const-again [(name Code)] (-> Code)
+  (primitive/error "live/const-again is a top-level form of the submission that follows an edit"))
 
 ;;; Whether MODULES has the entry `(live/commit-fix)`.
 (defn fixing? [(modules Code)] (-> bool)
@@ -1489,6 +1547,9 @@
             0)
           (install! l (entry-cell known) implementation f)
           (primitive/code-list-push! (.report l) `(redefined ~name))
+          ; a constant computed by calling it is computed again (research
+          ; round 26)
+          (constants-again-of! l entries name (qualified module name) (no-types) true)
           (entries-put! entries
                               module
                               name
@@ -1510,6 +1571,7 @@
           (primitive/code-list-push! (.out l) (stub-of (.checked l) cell f))
           (when (entry? known)
             (push! (.retyped l) (primitive/code-source (qualified module name)))
+            (constants-again-of! l entries name (qualified module name) (no-types) true)
             0)
           (primitive/code-list-push! (.report l)
                                      (if (entry? known)
@@ -3337,16 +3399,50 @@
 ;;; edit lays out anew, as `(const N (sizeof T))` does, is defined again from
 ;;; its source, in its own module: a constant is what its source says now. What
 ;;; reads it is compiled again.
+;;; RECORDS, `(OWNER KIND WHERE…)` dependents as the compiler answers them, with
+;;; those of each function the compiler hoisted out of a `comptime` body
+;;; (`hoisted$N`) in its place: the constant that body computes depends on
+;;; what it calls (research round 26).
+(defn through-hoisted [(records Code)] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (for [i 0 (primitive/code-count records)]
+      (let [r (primitive/code-nth records i)
+            owner (primitive/code-nth r 0)]
+        (if (starts-with (last-part (primitive/code-source owner)) "hoisted$")
+            (let [more (match (meta/dependents owner)
+                         (primitive/Answer [records] records)
+                         (primitive/NotInProgram [] `())
+                         (primitive/NoProgram [] `()))]
+              (for [k 0 (primitive/code-count more)]
+                (primitive/code-list-push! out (primitive/code-nth more k)))
+              0)
+            (primitive/code-list-push! out r))))
+    (primitive/code-list-done out)))
+
 (defn constants-again! [(l (ptr Lowering))
                         (entries (ptr Table))
                         (name Code)
                         (target Code)
-                        (names (ptr (ArrayList (slice u8))))] (-> i64)
-  (let [owners
-          (match (meta/dependents target)
-            (primitive/Answer [records] records)
-            (primitive/NotInProgram [] `())
-            (primitive/NoProgram [] `()))]
+                        (names (ptr (ArrayList (slice u8))))]
+  (-> i64)
+  (constants-again-of! l entries name target names false))
+
+;;; `constants-again!`, LATER when TARGET is a live function this edit defines
+;;; again: a constant computed by calling it at compile time keeps the value it
+;;; has ("Keeps old value", tests/scenarios/fn_comptime.scn), unless the edit
+;;; sends it too. Then it is computed once the edit has landed, in a submission
+;;; of its own that follows it (`live/const-again`), as until then the
+;;; function's cell holds what it held (research round 26).
+(defn constants-again-of! [(l (ptr Lowering))
+                           (entries (ptr Table))
+                           (name Code)
+                           (target Code)
+                           (names (ptr (ArrayList (slice u8))))
+                           (later bool)] (-> i64)
+  (let [owners (through-hoisted (match (meta/dependents target)
+                                   (primitive/Answer [records] records)
+                                   (primitive/NotInProgram [] `())
+                                   (primitive/NoProgram [] `())))]
     (for [i 0 (primitive/code-count owners)]
       (let [owner (primitive/code-nth (primitive/code-nth owners i) 0)
             spelled (primitive/code-source owner)]
@@ -3358,12 +3454,44 @@
                 key (primitive/code-str "const " where)
                 known (records-get (.roots l) key)]
             (when (and (entry? known)
+                       (or (not later) (const-sent? l (primitive/code-nth known 0) (last-part spelled)))
                        (match (get (load (.handled l)) (primitive/code-str "again " key))
                          (Some [_] false)
                          (None [] true)))
               (set! (.handled l) (primitive/code-str "again " key) 1)
+              (if later
+                  (primitive/code-list-push! (.updates l)
+                                             `(rt/const-again-later! ~(primitive/code-nth `(~(primitive/code-source (primitive/code-nth known 0))) 0)
+                                                                     ~(primitive/code-nth `(~(last-part spelled)) 0)))
+                  (const-again-now! l entries owner known (primitive/datum->syntax (primitive/code-nth known 0) (last-part spelled)) name names))
+              0)
+            0))
+        0))
+    0))
+
+;;; Whether the edit L lowers sends the constant NAME of MODULE itself.
+(defn const-sent? [(l (ptr Lowering)) (module Code) (name (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (when (same-text? module (.module l))
+      (for [i 1 (primitive/code-count (.forms l))]
+        (let [f (primitive/code-nth (.forms l) i)]
+          (when (and (const-form? f) (= (primitive/code-source (primitive/code-nth f 1)) name))
+            (set! found true)
+            0)))
+      0)
+    (load found)))
+
+;;; Compute again OWNER, a constant whose record is KNOWN, LOCAL by its own
+;;; name: define it again from its source, written where NAME is, and check
+;;; again what uses it.
+(defn const-again-now! [(l (ptr Lowering))
+                        (entries (ptr Table))
+                        (owner Code)
+                        (known Code)
+                        (local Code)
+                        (name Code)
+                        (names (ptr (ArrayList (slice u8))))] (-> i64)
               (let [module (primitive/code-nth known 0)
-                    local (primitive/datum->syntax module (last-part spelled))
                     form (written-at (primitive/code-nth known 3) name)]
                 (if (same-text? module (.module l))
                     (do
@@ -3380,9 +3508,17 @@
                       (recheck-through-fixed! l entries owner local names)))
                 (primitive/code-list-push! (.report l) `(redefined ~local))
                 0))
-            0))
-        0))
-    0))
+
+;;; Lower F, `(live/const-again NAME)`, which the submission that follows an edit
+;;; sends for a constant of L's module computed by calling a function the edit
+;;; defined again (`constants-again-of!`).
+(defn lower-const-again! [(l (ptr Lowering)) (entries (ptr Table)) (f Code)] (-> i64)
+  (let [name (primitive/code-nth f 1)
+        key (primitive/code-str "const " (key-of (.module l) name))
+        known (records-get (.roots l) key)]
+    (if (entry? known)
+        (const-again-now! l entries (qualified (.module l) name) known name name (no-types))
+        (do (primitive/report f "live/const-again: this module has no such constant") 0))))
 
 ;;; The form of L's edit that defines the global NAME, or `()`.
 (defn submitted-global [(l (ptr Lowering)) (name Code)] (-> Code)
@@ -5275,6 +5411,10 @@
         (cond (commit-entry? f) 0
               (delete-form? f) (lower-deletion! (mut l) entries f)
               (migrate-form? f) (lower-migration! (mut l) f i)
+              (and (primitive/code-list? f)
+                   (= (primitive/code-count f) 2)
+                   (primitive/code-eq (primitive/code-nth f 0) `live/const-again))
+                (lower-const-again! (mut l) entries f)
               (global-form? f) (lower-global! (mut l) entries f)
               (const-form? f) (lower-const! (mut l) entries f)
               (or (member-form? f `live/init) (member-form? f `live/becomes)) 0

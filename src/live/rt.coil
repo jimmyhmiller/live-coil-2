@@ -21,6 +21,8 @@
 (import "coil.slice" :use [subslice])
 
 (export publish-begin!
+        const-again-later!
+        again-source
         strands?
         stranded-why
         keyed-behind!
@@ -147,6 +149,7 @@
         set-end!
         interrupt!
         interrupt-point!
+        stopping-cell
         running!
         last-report
         held
@@ -353,8 +356,7 @@
    (end (ptr i8))
    (stopped (slice u8))
    (stopped-at i64)
-   ; how many expressions are to be stopped and have not stopped yet
-   (stopping i64)
+
    ; where the program's own code is loaded: what tells its functions from
    ; the system's
    (image i64)])
@@ -563,7 +565,7 @@
     (set! (.expression m) running)
     (set! (.label m) label)
     ; one asked to be stopped that returned first
-    (when (.interrupted m) (set! (.stopping g) (- (.stopping g) 1)) 0)
+    (when (.interrupted m) (stopping-by! -1) 0)
     (set! (.interrupted m) false)
     (unlock-gate! g)))
 
@@ -589,7 +591,7 @@
                    (= (.expression m) running)
                    (not (.interrupted m)))
           (set! (.interrupted m) true)
-          (set! (.stopping g) (+ (.stopping g) 1))
+          (stopping-by! 1)
           (set! found true)
           0)))
     (wake! g)
@@ -615,7 +617,7 @@
     (drop-frames! m)
     (set! (.running m) (primitive/cast (ptr i8) 0))
     (set! (.expression m) (primitive/cast (ptr i8) 0))
-    (when (.interrupted m) (set! (.stopping g) (- (.stopping g) 1)) 0)
+    (when (.interrupted m) (stopping-by! -1) 0)
     (set! (.interrupted m) false)
     (when (> (len (.stopped g)) 0) (alloc/free (alloc/malloc-allocator) (.stopped g)) 0)
     (set! (.stopped g) (kept-text (.label m)))
@@ -1417,11 +1419,95 @@
   (wake! g)
   (unlock-gate! g))
 
+;;; The constants a landed edit leaves to compute again, each its module and
+;;; name, as a submission that follows it does (`again-source`), and what the
+;;; edit said, which that submission's report goes on from (research round 26).
+(defstruct Agains
+  [(ready bool) (modules (ArrayList (slice u8))) (names (ArrayList (slice u8))) (source StrBuf) (carried (slice u8))])
+
+(defn agains-of-program [] (-> (ptr Agains))
+  (let [a (primitive/alloc-static Agains)]
+    (unless (.ready a)
+      (set! (.modules a) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
+      (set! (.names a) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
+      (set! (.source a) (StrBuf::new (alloc/malloc-allocator)))
+      (set! (.carried a) "")
+      (set! (.ready a) true)
+      0)
+    a))
+
+;;; The constant NAME of MODULE is computed by calling a function the landing
+;;; edit defines again: it is computed again once the edit has landed.
+(defn const-again-later! [(module (slice u8)) (name (slice u8))] (-> i64)
+  (let [a (agains-of-program)]
+    (push! (field a modules) (kept-text module))
+    (push! (field a names) (kept-text name))
+    0))
+
+;;; The submission that follows the last edit and computes again what it left
+;;; to, of one module, `(live/const-again NAME)` for each: "" when nothing is
+;;; left. What the edit said is kept, for that submission's report to go on
+;;; from.
+(defn again-source [] (-> (slice u8))
+  (let [a (agains-of-program)
+        (mut module) ""
+        (mut kept-modules) (ArrayList::new [(slice u8)] (alloc/malloc-allocator))
+        (mut kept-names) (ArrayList::new [(slice u8)] (alloc/malloc-allocator))]
+    (free! (field a source))
+    (set! (.source a) (StrBuf::new (alloc/malloc-allocator)))
+    (for [i 0 (len (.modules a))]
+      (let [m (get (.modules a) i)
+            n (get (.names a) i)]
+        (when (= (len (load module)) 0)
+          (set! module m)
+          (push-str! (field a source) "(module ")
+          (push-str! (field a source) m)
+          (push-str! (field a source) ")\n")
+          0)
+        (if (= m (load module))
+            (do
+              (push-str! (field a source) "(live/const-again ")
+              (push-str! (field a source) n)
+              (push-str! (field a source) ")\n")
+              0)
+            (do (push! (mut kept-modules) m) (push! (mut kept-names) n) 0))))
+    (free! (field a modules))
+    (free! (field a names))
+    (set! (.modules a) (load kept-modules))
+    (set! (.names a) (load kept-names))
+    (when (> (len (load module)) 0)
+      (set! (.carried a) (kept-text (last-report)))
+      0)
+    (str (load (field a source)))))
+
+(defn again-address-of-program :cc (cc/C) [] (-> (ptr u8))
+  (data (again-source)))
+
+(defn again-length-of-program :cc (cc/C) [] (-> i64)
+  (len (str (load (field (agains-of-program) source)))))
+
+;;; REPORT, a submission's, after the records of the edit it follows, when it
+;;; follows one (`again-source`).
+(defn with-carried [(report (slice u8))] (-> (slice u8))
+  (let [a (agains-of-program)
+        carried (.carried a)]
+    (if (< (len carried) 2)
+        report
+        (let [(mut out) (StrBuf::new (alloc/malloc-allocator))]
+          (set! (.carried a) "")
+          (push-str! (mut out) (subslice carried 0 (- (len carried) 1)))
+          (when (> (len report) 2)
+            (when (> (len carried) 2) (push-str! (mut out) " ") 0)
+            (push-str! (mut out) (subslice report 1 (len report)))
+            0)
+          (when (<= (len report) 2) (push-str! (mut out) ")") 0)
+          (finish! (mut out))))))
+
 ;;; The edit's cells are written and REPORT says what it did. An edit with
 ;;; migrations keeps the program until `land!` has run them.
 (defn publish-end! [(report (slice u8))] (-> i64)
   (let [g (gate)]
-    (primitive/store! (report-cell) (with-repointed report))
+    (primitive/store! (report-cell) (with-carried (with-repointed report)))
     (if (= (.count (migrations)) 0) (release-gate! g) 0)))
 
 ;;; The submission of an edit has returned, ACCEPTED or not: run the migrations
@@ -1512,19 +1598,29 @@
                 (when (.interrupted m) (end-expression! g m) 0)
                 true))))))
 
-;;; A turn of a loop of an expression a client sent (`expression-into`): one
-;;; its client asked to be stopped stops here, as at a call of a live
-;;; function (research round 24).
+;;; Where it is kept how many expressions their clients asked to be stopped
+;;; have not stopped yet: what each turn of a loop of the program's own code
+;;; reads, and calls `interrupt-point!` only when it is not 0 (research rounds
+;;; 25 and 26). Static storage of a function's, as the gate is, not a global:
+;;; code a `comptime` runs, which may be a loop of the program's, reaches no
+;;; global (research round 26).
+(defn stopping-cell [] (-> (ptr i64))
+  (primitive/alloc-static i64))
+
+(defn stopping-by! [(n i64)] (-> i64)
+  (primitive/volatile-store! (stopping-cell) (+ (primitive/volatile-load i64 (stopping-cell)) n))
+  0)
+
+;;; A turn of a loop of the program's own code while some expression is to be
+;;; stopped: one its client asked to be stopped, on this thread, stops here, as
+;;; at a call of a live function (research round 24).
 (defn interrupt-point! [] (-> i64)
-  (let [g (gate)]
-    ; one load when no expression is to be stopped
-    (when (> (.stopping g) 0)
-      (let [found (key-get (.key g))]
-        (when (!= (primitive/cast i64 found) 0)
-          (let [m (primitive/cast (ptr Member) found)]
-            (when (.interrupted m) (end-expression! (ready-gate) m) 0)
-            0)
-          0))
+  (let [g (gate)
+        found (key-get (.key g))]
+    (when (!= (primitive/cast i64 found) 0)
+      (let [m (primitive/cast (ptr Member) found)]
+        (when (.interrupted m) (end-expression! (ready-gate) m) 0)
+        0)
       0)
     0))
 

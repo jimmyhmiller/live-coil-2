@@ -1,0 +1,33 @@
+; `loop` as a name, of a field, a parameter or a binding, is not the loop form, which an
+; interrupt point begins each turn of (research round 26): each builds and runs.
+
+;;@ scenario loop-names.field: a struct with a field named loop
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Sound [(loop bool) (vol i64)])
+(def snd (var-static Sound (Sound :loop true :vol 3)))
+(defn probe [] (-> i64) (+ (.vol (.cell snd)) (if (.loop (.cell snd)) 10 0)))
+;;@ expect (probe) = 13
+
+;;@ scenario loop-names.param: a parameter named loop
+;;@ edit
+(module app) (import "live")
+(defn inc-loop [(loop i64)] (-> i64) (+ loop 1))
+(defn probe [] (-> i64) (inc-loop 12))
+;;@ expect (probe) = 13
+
+;;@ scenario loop-names.local: a local named loop, beside a loop
+;;@ edit
+(module app) (import "live")
+(defn probe [] (-> i64) (let [loop 12 (mut n) 0] (loop (if (> (load n) 0) (break) (set! n 1))) (+ loop (load n))))
+;;@ expect (probe) = 13
+
+;;@ scenario loop-names.comptime: a constant computed at compile time by a function with a loop: the loop's interrupt point reaches no global, so the comptime runs
+;;@ edit
+(module app) (import "live")
+(defn fsum [(n i64)] (-> i64) (let [(mut t) 0] (for [i 0 n] (set! t (+ (load t) i))) (load t)))
+(const S (comptime (fsum 6)))
+(defn probe [] (-> i64) (- S 2))
+;;@ expect (probe) = 13
