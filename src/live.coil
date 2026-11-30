@@ -7954,6 +7954,103 @@
           0)))
     (primitive/code-list-done out)))
 
+;;; The globals of MODULES whose type an edit changes (`pause`), by qualified
+;;; name, while it is lowered.
+(defstruct Resets [(handled (ArrayList (slice u8)))])
+
+(defn resets [] (-> (ptr Resets))
+  (primitive/alloc-static Resets))
+
+;;; Each global MODULES define, as the checker typed its value: `(QUALIFIED
+;;; TYPE)`, both strings.
+(defn global-types [(modules Code)] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (for [mi 0 (primitive/code-count modules)]
+      (let [m (primitive/code-nth modules mi)]
+        (when (own-module? m)
+          (for [i 1 (primitive/code-count m)]
+            (let [f (primitive/code-nth m i)]
+              (when (global-form? f)
+                (match (primitive/type-of (primitive/code-nth f 2))
+                  (primitive/TypeIs [t]
+                                    (do
+                                      (primitive/code-list-push! out
+                                                                 `(~(primitive/code-nth `(~(primitive/code-source (qualified (primitive/code-nth m 0) (primitive/code-nth f 1)))) 0)
+                                                                   ~(primitive/code-nth `(~(primitive/code-source t)) 0)))
+                                      0))
+                  (primitive/TypeUnknown [] 0))
+                0)))
+          0)))
+    (primitive/code-list-done out)))
+
+;;; The type ROOTS (`state-roots`) kept for the global Q, a qualified name, or
+;;; "" when they keep none.
+(defn root-type-of [(roots Code) (q (slice u8))] (-> (slice u8))
+  (let [(mut found) ""]
+    (for [i 0 (primitive/code-count roots)]
+      (let [r (primitive/code-nth roots i)]
+        (when (and (> (primitive/code-count r) 4)
+                   (= (primitive/code-source (qualified (primitive/code-nth r 0) (primitive/code-nth r 1))) q)
+                   (primitive/code-list? (primitive/code-nth r 4))
+                   (= (primitive/code-count (primitive/code-nth r 4)) 2)
+                   (= (primitive/code-source (primitive/code-nth (primitive/code-nth r 4) 0)) "type"))
+          (set! found (primitive/code-str (primitive/code-nth (primitive/code-nth r 4) 1)))
+          0)))
+    (load found)))
+
+;;; ROOTS with each global's record that TYPES (`global-types`) has keeping its
+;;; type: `(MODULE NAME ACCESSOR SOURCE (type TYPE))`.
+(defn with-root-types [(roots Code) (types Code)] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (for [i 0 (primitive/code-count roots)]
+      (let [r (primitive/code-nth roots i)
+            q (primitive/code-source (qualified (primitive/code-nth r 0) (primitive/code-nth r 1)))
+            (mut t) `()]
+        (for [k 0 (primitive/code-count types)]
+          (when (= (primitive/code-str (primitive/code-nth (primitive/code-nth types k) 0)) q)
+            (set! t (primitive/code-nth (primitive/code-nth types k) 1))
+            0))
+        (if (and (primitive/code-string? (load t))
+                 (>= (primitive/code-count r) 4)
+                 ; a global's, which has the function that answers its cell
+                 (not (primitive/code-list? (primitive/code-nth r 2))))
+            (primitive/code-list-push! out `(~(primitive/code-nth r 0) ~(primitive/code-nth r 1)
+                                               ~(primitive/code-nth r 2) ~(primitive/code-nth r 3)
+                                               (type ~(load t))))
+            (primitive/code-list-push! out r))))
+    (primitive/code-list-done out)))
+
+;;; STATE with its globals ROOTS.
+(defn with-roots [(state Code) (roots Code)] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (for [i 0 (primitive/code-count state)]
+      (primitive/code-list-push! out (if (= i 6) roots (primitive/code-nth state i))))
+    (primitive/code-list-done out)))
+
+;;; F without what carries what each of RESET, globals whose type the edit
+;;; changes, held into its new cell (`relay-from!` and `survey-from!` of
+;;; `live.rt/Root`): it holds what its definition says.
+(defn without-relays [(f Code) (reset (ptr (ArrayList (slice u8))))] (-> Code)
+  (cond (= (len (load reset)) 0) f
+        (not (primitive/code-list? f)) f
+        (match (primitive/code-decl f)
+          (primitive/Declared [_ kind name signature]
+                              (and (match kind (primitive/MethodDecl [] true) (_ false))
+                                   (or (= (last-part (primitive/code-source name)) "relay-from!")
+                                       (= (last-part (primitive/code-source name)) "survey-from!"))
+                                   (= (primitive/code-count signature) 4)
+                                   (= (primitive/code-source (primitive/code-nth signature 3)) "live.rt.Root")
+                                   (> (primitive/code-count f) 1)
+                                   (named? reset (global-named (primitive/code-nth f 1)))))
+          (primitive/DeclUnresolved [] false)
+          (primitive/DeclAmbiguous [] false))
+          `0
+        :else
+          (let [out (primitive/code-list-new)]
+            (for [i 0 (primitive/code-count f)]
+              (primitive/code-list-push! out (without-relays (primitive/code-nth f i) reset)))
+            (primitive/code-list-like f (primitive/code-list-done out)))))
+
 (defn pause [(modules Code)] (-> Code)
   (if (not (primitive/code-session-active?))
       ; a program checked or built with live and no session (`coil check
@@ -8097,11 +8194,34 @@
               (free! (mut building-way))
               0)
             0))
-        ; the state is staged again only when what is paused changes: a
-        ; staged state is the compiler's to keep
-        (unless (same-text? (load paused) (state-paused state))
-          (primitive/code-session-stage! (with-paused state (load paused)))
-          0)
+        ; a global whose type the edit changes cannot keep what its cell
+        ; held: it holds what its new definition says, and the reply says so
+        ; (research round 32). Each global's type is kept, to tell the next
+        ; edit's from it.
+        (let [types (global-types modules)
+              committed (state-roots (primitive/code-session-state (empty-state)))
+              (mut reset) (ArrayList::new [(slice u8)] (malloc-allocator))]
+          (for [i 0 (primitive/code-count types)]
+            (let [t (primitive/code-nth types i)
+                  q (primitive/code-str (primitive/code-nth t 0))
+                  now (primitive/code-str (primitive/code-nth t 1))
+                  was (root-type-of committed q)]
+              (when (and (> (len was) 0) (!= was now))
+                (push! (mut reset) q)
+                (primitive/code-list-push! report
+                                           `(reset ~(primitive/datum->syntax (primitive/code-nth (primitive/code-nth modules 0) 0) (last-part q))
+                                                   "its type changed"))
+                0)))
+          ; the previous edit's list goes
+          (when (!= (primitive/cast i64 (.data (.handled (resets)))) 0) (free! (field (resets) handled)) 0)
+          (set! (.handled (resets)) (load reset))
+          (let [roots (with-root-types (state-roots state) types)]
+            ; the state is staged again only when what is paused, or a global's
+            ; type, changes: a staged state is the compiler's to keep
+            (unless (and (same-text? (load paused) (state-paused state))
+                         (same-text? roots (state-roots state)))
+              (primitive/code-session-stage! (with-paused (with-roots state roots) (load paused)))
+              0)))
         (let [done (primitive/code-list-done pending)
               words (primitive/code-source (primitive/code-list-done report))
               text (primitive/code-nth `(~words) 0)]
@@ -8110,7 +8230,11 @@
             (for [mi 0 (primitive/code-count done)]
               (primitive/code-list-push! out
                                          (module-loop-points
-                                           (without-deferrals (with-placeholder (with-report (primitive/code-nth done mi) text)
+                                           ; the compiler's answers are of the checked
+                                           ; forms: what is written again has none
+                                           (without-deferrals (with-placeholder (with-report (without-relays (primitive/code-nth done mi)
+                                                                                                             (field (resets) handled))
+                                                                                             text)
                                                                                 (reach-placeholder)
                                                                                 reach)
                                                               dropped)))))

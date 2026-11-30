@@ -566,6 +566,14 @@ as two migration files would give, are refused, at both: which was meant is
 not live's to choose, and a sync holds both files. The compiler says what each node of the code that builds
 values again names (`refuse-rebuilt-reads!`).
 
+A global whose type an edit changes, `(def g (var-static i64 5))` sent again
+as `(def g (var-static f64 9.5))`, cannot keep what its cell held, which is of
+the type it had: it holds what its new definition says, and the reply says
+`(reset g "its type changed")` (research round 32). Its type is the checker's
+for its value, `(mut (coil.var.Var i64))`, kept with the global's record. One
+whose type stays keeps what it held, a struct the edit lays out anew
+included.
+
 A constant computed from a type, `(sizeof T)`, is defined again with it, and
 what reads it is compiled again. A constant computed at compile time by calling a live
 function, `(const S (comptime (fsum 6)))`, keeps its value when the function

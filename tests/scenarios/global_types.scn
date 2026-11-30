@@ -1,0 +1,73 @@
+; A global whose type an edit changes cannot keep what its cell held, which is of the type
+; it had: it holds what its new definition says, and the reply says so (research round 32).
+; One whose type stays keeps what it held, a struct the edit lays out anew included.
+
+;;@ scenario global-types.to-f64: an i64 global becomes an f64: it holds 9.5, its new value
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(def g (var-static i64 5))
+(def after (var-static i64 77))
+(defn after-now [] (-> i64) (primitive/load (.cell after)))
+;;@ expect (after-now) = 77
+;;@ edit
+(module app)
+(def g (var-static f64 9.5))
+(defn g-int [] (-> i64) (primitive/cast i64 (* 2.0 (primitive/load (.cell g)))))
+;;@ reports (reset g "its type changed")
+;;@ expect (g-int) = 19
+;;@ expect (after-now) = 77
+
+;;@ scenario global-types.to-array: an i64 global becomes an array of four
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(def g (var-static i64 5))
+;;@ edit
+(module app)
+(def g (var-static (array i64 4) [1 2 3 4]))
+(defn g-sum [] (-> i64) (let [(mut t) 0] (for [i 0 4] (set! t (+ (load t) (primitive/load (primitive/index (.cell g) i))))) (load t)))
+;;@ reports (reset g "its type changed")
+;;@ expect (g-sum) = 10
+
+;;@ scenario global-types.to-struct: an i64 global becomes a struct of two
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(def g (var-static i64 5))
+;;@ edit
+(module app)
+(defstruct Pt [(x i64) (y i64)])
+(def g (var-static Pt (Pt :x 1 :y 2)))
+(defn g-xy [] (-> i64) (+ (.x (.cell g)) (* 10 (.y (.cell g)))))
+;;@ reports (reset g "its type changed")
+;;@ expect (g-xy) = 21
+
+;;@ scenario global-types.same-type: a global sent again with its type and another initializer keeps what it held
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(def g (var-static i64 5))
+(defn g-now [] (-> i64) (primitive/load (.cell g)))
+;;@ edit
+(module app)
+(def g (var-static i64 9))
+;;@ expect (g-now) = 5
+
+;;@ scenario global-types.struct-laid-out-anew: a global of a struct the edit lays out anew keeps what it held
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct Pt [(x i64) (y i64)])
+(def g (var-static Pt (Pt :x 3 :y 4)))
+(defn g-xy [] (-> i64) (+ (.x (.cell g)) (* 10 (.y (.cell g)))))
+;;@ expect (g-xy) = 43
+;;@ edit
+(module app)
+(defstruct Pt [(z i64 :default 9) (x i64) (y i64)])
+;;@ expect (g-xy) = 43
