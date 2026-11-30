@@ -3572,7 +3572,17 @@
                         (name Code)
                         (names (ptr (ArrayList (slice u8))))] (-> i64)
               (let [module (primitive/code-nth known 0)
-                    form (written-at (primitive/code-nth known 3) name)]
+                    form (written-at (primitive/code-nth known 3) name)
+                    reader (type-reader owner)]
+               (if (> (len reader) 0)
+                ; a type was made from the value it has: it keeps it, and the
+                ; reply says so (research round 29)
+                (do
+                  (primitive/code-list-push! (.report l)
+                                             `(kept ~local
+                                                    ~(primitive/code-nth `(~(primitive/code-str "`" reader "` was made from the value it has")) 0)))
+                  0)
+               (do
                 ; computed with what it calls as it is now
                 (records-put! (.roots l)
                               (primitive/code-str "const " (key-of module local))
@@ -3594,7 +3604,24 @@
                 ; a constant that reads it is computed again with it (research
                 ; round 28)
                 (constants-again! l entries name owner names)
-                0))
+                0))))
+
+;;; A type the compiler says reads OWNER, a constant: a struct, a sum, a trait
+;;; or an alias made from its value, which an edit does not change under it; ""
+;;; when none does.
+(defn type-reader [(owner Code)] (-> (slice u8))
+  (let [(mut found) ""
+        owners (match (meta/dependents owner)
+                 (primitive/Answer [records] records)
+                 (primitive/NotInProgram [] `())
+                 (primitive/NoProgram [] `()))]
+    (for [i 0 (primitive/code-count owners)]
+      (let [o (primitive/code-nth (primitive/code-nth owners i) 0)
+            kind (fixed-by-constant o)]
+        (when (and (= (len (load found)) 0) (> (len kind) 0) (!= kind "constant"))
+          (set! found (primitive/code-source o))
+          0)))
+    (load found)))
 
 ;;; Lower F, `(live/const-again NAME)`, which the submission that follows an edit
 ;;; sends for a constant of L's module computed by calling a function the edit

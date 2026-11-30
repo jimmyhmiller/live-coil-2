@@ -578,7 +578,9 @@ reply's report goes on from the edit's. One that kept its value is marked so: se
 in a later edit, unchanged, it is computed again then, once (research round
 27). What it depends on is followed up through every function that calls the
 redefined one, however far, and a constant computed again has the constants
-that read it computed again with it (research round 28). A `comptime` that panics, or never ends, takes the program down, or
+that read it computed again with it (research round 28). One a type was made
+from, a struct whose array it sizes, keeps its value: the reply says
+`(kept N "`app.Buf` was made from the value it has")` (research round 29). A `comptime` that panics, or never ends, takes the program down, or
 holds its nREPL server for good: the compiler, embedded, does not yet turn
 the one into a compile error (asked of Coil), which an `interrupt` of an
 edit's compile at a loop point would raise for the other. A constant that sizes a struct's array is

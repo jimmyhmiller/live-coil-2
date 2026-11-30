@@ -71,3 +71,26 @@
 (const S (comptime (fsum 6)))
 ;;@ reports (redefined S2)
 ;;@ expect (probe) = 2142
+
+;;@ scenario constants.comptime-sizes-a-struct: N, computed at compile time with fsum, sizes a struct's array; fsum is defined again with N sent again: N keeps its value, as the struct was made from it, and the reply says so (research round 29)
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defn fsum [(n i64)] (-> i64) (let [(mut t) 0] (for [i 0 n] (set! t (+ (load t) 1))) (load t)))
+(const N (comptime (fsum 3)))
+(defstruct Buf [(xs (array i64 N)) (tag i64)])
+(def buf (var-static Buf (Buf :xs (primitive/zeroed (array i64 N)) :tag 77)))
+(defn fill! [] (-> i64) (for [i 0 N] (primitive/store! (primitive/index (primitive/field (.cell buf) xs) i) (+ i 1))) 0)
+(defn total [] (-> i64) (let [(mut t) 0] (for [i 0 N] (set! t (+ (load t) (primitive/load (primitive/index (primitive/field (.cell buf) xs) i))))) (load t)))
+(defn tag [] (-> i64) (.tag (.cell buf)))
+;;@ expect (fill!) = 0
+;;@ expect (total) = 6
+;;@ edit
+(module app)
+(defn fsum [(n i64)] (-> i64) (let [(mut t) 0] (for [i 0 n] (set! t (+ (load t) 2))) (load t)))
+(const N (comptime (fsum 3)))
+;;@ reports (kept N "`app.Buf` was made from the value it has")
+;;@ expect (fill!) = 0
+;;@ expect (total) = 6
+;;@ expect (tag) = 77
