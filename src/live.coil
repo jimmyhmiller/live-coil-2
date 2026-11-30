@@ -3453,6 +3453,14 @@
           (let [where (primitive/code-str (module-of-name spelled) " " (last-part spelled))
                 key (primitive/code-str "const " where)
                 known (records-get (.roots l) key)]
+            ; one the edit does not send keeps its value, and is marked: sent
+            ; again later, it is computed again (`lower-const!`)
+            (when (and (entry? known)
+                       later
+                       (not (const-sent? l (primitive/code-nth known 0) (last-part spelled)))
+                       (not (stale-const? known)))
+              (records-put! (.roots l) key `(~@known (stale)))
+              0)
             (when (and (entry? known)
                        (or (not later) (const-sent? l (primitive/code-nth known 0) (last-part spelled)))
                        (match (get (load (.handled l)) (primitive/code-str "again " key))
@@ -3468,6 +3476,16 @@
             0))
         0))
     0))
+
+;;; Whether KNOWN, a constant's record, is marked as kept, its value computed
+;;; at compile time with a function an edit has defined again since
+;;; (`constants-again-of!`): sent again, unchanged, it is computed again
+;;; (research round 27).
+(defn stale-const? [(known Code)] (-> bool)
+  (and (> (primitive/code-count known) 4)
+       (primitive/code-list? (primitive/code-nth known 4))
+       (> (primitive/code-count (primitive/code-nth known 4)) 0)
+       (= (primitive/code-source (primitive/code-nth (primitive/code-nth known 4) 0)) "stale")))
 
 ;;; Whether the edit L lowers sends the constant NAME of MODULE itself.
 (defn const-sent? [(l (ptr Lowering)) (module Code) (name (slice u8))] (-> bool)
@@ -3493,6 +3511,10 @@
                         (names (ptr (ArrayList (slice u8))))] (-> i64)
               (let [module (primitive/code-nth known 0)
                     form (written-at (primitive/code-nth known 3) name)]
+                ; computed with what it calls as it is now
+                (records-put! (.roots l)
+                              (primitive/code-str "const " (key-of module local))
+                              `(~module ~(primitive/code-nth known 1) ~(primitive/code-nth known 2) ~(primitive/code-nth known 3)))
                 (if (same-text? module (.module l))
                     (do
                       (primitive/code-list-push! (.out l) `(retire-const ~local))
@@ -5135,6 +5157,17 @@
             (do
               (primitive/code-list-push! (.out l) f)
               (records-put! (.roots l) key `(~(.module l) ~name () ~f))
+              0)
+          (and (entry? known) (same-text? (primitive/code-nth known 3) f) (stale-const? known))
+            ; computed with a function as it was, sent again: computed again
+            ; once the edit has landed, with the function as it is then
+            (let [again (primitive/code-str "again " key)]
+              (unless (match (get (load (.handled l)) again) (Some [_] true) (None [] false))
+                (set! (.handled l) again 1)
+                (primitive/code-list-push! (.updates l)
+                                           `(rt/const-again-later! ~(primitive/code-nth `(~(primitive/code-source (.module l))) 0)
+                                                                   ~(primitive/code-nth `(~(primitive/code-source name)) 0)))
+                0)
               0)
           (and (entry? known) (same-text? (primitive/code-nth known 3) f)) 0
           :else

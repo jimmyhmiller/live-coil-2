@@ -16,3 +16,25 @@
 (const S (comptime (fsum 6)))
 ;;@ reports (redefined S)
 ;;@ expect (probe) = 19
+
+;;@ scenario constants.comptime-resent-later: the function alone is defined again, and the const keeps its value; sent again in a later edit, unchanged, it is computed again with the function as it is (research round 27)
+;;@ edit
+(module app) (import "live")
+(defn fsum [(n i64)] (-> i64) (let [(mut t) 0] (for [i 0 n] (set! t (+ (load t) i))) (load t)))
+(const S (comptime (fsum 6)))
+(defn probe [] (-> i64) (- S 2))
+;;@ expect (probe) = 13
+;;@ edit
+(module app)
+(defn fsum [(n i64)] (-> i64) (let [(mut t) 0] (for [i 0 n] (set! t (+ (load t) i 1))) (load t)))
+;;@ expect (probe) = 13
+;;@ edit
+(module app)
+(const S (comptime (fsum 6)))
+;;@ reports (redefined S)
+;;@ expect (probe) = 19
+;;@ edit
+(module app)
+(const S (comptime (fsum 6)))
+;;@ report ()
+;;@ expect (probe) = 19

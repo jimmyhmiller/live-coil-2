@@ -574,7 +574,12 @@ it is, it is computed again (research round 26): the compiler has it depend
 on the function its `comptime` is hoisted into, which calls `fsum`, and it is
 computed in a submission that follows the edit, `(live/const-again S)`, once
 `fsum`'s cell holds what the edit gave it (`live.rt/again-source`); the
-reply's report goes on from the edit's. A constant that sizes a struct's array is
+reply's report goes on from the edit's. One that kept its value is marked so: sent again
+in a later edit, unchanged, it is computed again then, once (research round
+27). A `comptime` that panics, or never ends, takes the program down, or
+holds its nREPL server for good: the compiler, embedded, does not yet turn
+the one into a compile error (asked of Coil), which an `interrupt` of an
+edit's compile at a loop point would raise for the other. A constant that sizes a struct's array is
 not changed under it (refused, `not-implemented`).
 
 A closure is live (Jimmy, 2026-11-29). live writes
