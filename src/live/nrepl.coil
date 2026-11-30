@@ -68,8 +68,10 @@
    ; their module and name alternately: the next submission to a module
    ; retires its own
    (finished (ArrayList (slice u8)))
-   ; the expressions running, for `interrupt`
+   ; the expressions running, for `interrupt`, under a lock of their own: an
+   ; interrupt is not held up by a compile that holds the session's lock
    (runs (ArrayList (ptr Running)))
+   (runs-lock sync/Mutex)
    ; the report of the submission that followed the last edit, which goes on
    ; from the edit's (`follow-edit!`), or ""
    (followed (slice u8))
@@ -499,7 +501,7 @@
 (defn interrupt-op! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
   (let [s (server)
         (mut found) false]
-    (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+    (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
     ; ids are the client's own: an expression of this connection, and of its
     ; session when the request names one (research round 24)
     (for [i 0 (len (.runs s))]
@@ -511,10 +513,9 @@
                    (rt/interrupt! (primitive/cast (ptr i8) run)))
           (set! found true)
           0)))
-    (must "live.nrepl: the session's lock could not be released" (unlock! (field s lock)))
-    ; an edit is not among them: it lands whole or not at all, and the
-    ; connection reads its next request, an interrupt, once it has
+    (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))
     (done! c request (if (load found) "done" "interrupt-id-mismatch"))))
+
 
 ;;; What RUN, an expression, holds once it has run or been stopped: its
 ;;; client, and the function it was compiled as, which the next submission to
@@ -527,6 +528,7 @@
       (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
       (push! (mut (.finished s)) (.ns run))
       (push! (mut (.finished s)) (.name run))
+      (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
       (let [(mut kept) 0]
         (for [i 0 (len (.runs s))]
           (unless (= (primitive/cast i64 (get (.runs s) i)) (primitive/cast i64 run))
@@ -534,6 +536,7 @@
             (set! kept (+ (load kept) 1))
             0))
         (loop (if (<= (len (.runs s)) (load kept)) (break) (do (pop! (mut (.runs s))) 0))))
+      (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))
       (must "live.nrepl: the session's lock could not be released"
             (unlock! (field s lock))))
     (free! (field run out))
@@ -912,7 +915,11 @@
             (rt/land! (= status 0))
             (if (= status 0)
                 (do (set! (.followed s) (copy (rt/last-report))) 0)
-                (break))
+                (do
+                  ; the edit has landed: its reply says what was not computed
+                  (rt/again-failed! (jit/jit-diagnostic (field s session)))
+                  (set! (.followed s) (copy (rt/last-report)))
+                  (break)))
             0))))
   0)
 
@@ -953,7 +960,9 @@
                         :label (text3 a "the expression sent as `" id "`")))
         (mut worker) (primitive/zeroed thread/Thread)]
     (retain! c)
+    (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field (server) runs-lock)))
     (push! (mut (.runs (server))) run)
+    (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field (server) runs-lock)))
     (when (!= (thread/Thread::spawn (mut worker)
                                     (primitive/fnptr-of run-expression)
                                     (primitive/cast (ptr i8) run))
@@ -2859,6 +2868,7 @@
         a (alloc/malloc-allocator)]
     (set! (.module s) module)
     (set! (.runs s) (ArrayList::new [(ptr Running)] a))
+    (must "live.nrepl: the lock of the running expressions could not be made" (sync/Mutex::init (field s runs-lock)))
     ; before any edit can arrive, or any thread of the program can race one
     (rt/ready-gate)
     (rt/set-realizer! (primitive/fnptr-of realize))

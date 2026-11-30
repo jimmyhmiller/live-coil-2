@@ -94,3 +94,27 @@
 ;;@ expect (fill!) = 0
 ;;@ expect (total) = 6
 ;;@ expect (tag) = 77
+
+;;@ scenario constants.comptime-panics: fsum is defined again to panic, and S sent again with it: computing S at compile time fails, which the reply says; fsum lands, S keeps its value and is marked, and once fsum is right S sent again is computed (research round 27; Coil f9fbd08d)
+;;@ edit
+(module app) (import "live")
+(defn fsum [(n i64)] (-> i64) (let [(mut t) 0] (for [i 0 n] (set! t (+ (load t) i))) (load t)))
+(const S (comptime (fsum 6)))
+(defn probe [] (-> i64) (- S 2))
+(defn six [] (-> i64) (fsum 6))
+;;@ expect (probe) = 13
+;;@ edit
+(module app)
+(defn fsum [(n i64)] (-> i64) (if (= n 6) (panic "no six") n))
+(const S (comptime (fsum 6)))
+;;@ reports (not-computed-again "
+;;@ expect (probe) = 13
+;;@ edit
+(module app)
+(defn fsum [(n i64)] (-> i64) (let [(mut t) 0] (for [i 0 n] (set! t (+ (load t) i 1))) (load t)))
+;;@ expect (six) = 21
+;;@ edit
+(module app)
+(const S (comptime (fsum 6)))
+;;@ reports (redefined S)
+;;@ expect (probe) = 19

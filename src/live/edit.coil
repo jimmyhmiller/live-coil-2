@@ -33,7 +33,14 @@
           (break)
           (let [status (compile! session a text)]
             (land! (lander session) status)
-            (when (!= status 0) (break) 0)
+            (when (!= status 0)
+              ; the edit has landed: its report says what was not computed
+              (let [failed (program-function session "live.rt.again-failed-of-program")
+                    why (jit/jit-diagnostic session)]
+                (unless (= (primitive/cast i64 failed) 0)
+                  (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr u8) i64] i64) failed) (data why) (len why))
+                  0))
+              (break))
             0))))
   0)
 

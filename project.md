@@ -580,10 +580,14 @@ in a later edit, unchanged, it is computed again then, once (research round
 redefined one, however far, and a constant computed again has the constants
 that read it computed again with it (research round 28). One a type was made
 from, a struct whose array it sizes, keeps its value: the reply says
-`(kept N "`app.Buf` was made from the value it has")` (research round 29). A `comptime` that panics, or never ends, takes the program down, or
-holds its nREPL server for good: the compiler, embedded, does not yet turn
-the one into a compile error (asked of Coil), which an `interrupt` of an
-edit's compile at a loop point would raise for the other. A constant that sizes a struct's array is
+`(kept N "`app.Buf` was made from the value it has")` (research round 29). A `comptime` that panics fails its submission
+with Coil's compile error (Coil f9fbd08d): a constant sent again with a
+function whose code panics at compile time is not computed again, the reply
+says `(not-computed-again "…")`, and it stays marked, to be computed when it
+is sent again. One that never ends holds the nREPL server for good: an
+interrupt cannot stop it yet, as the compiler runs it on a thread of its own
+that nothing tells from a program thread (asked of Coil: a way to tell code
+run at compile time, or to cancel a compile). A constant that sizes a struct's array is
 not changed under it (refused, `not-implemented`).
 
 A closure is live (Jimmy, 2026-11-29). live writes

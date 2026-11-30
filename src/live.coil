@@ -3471,9 +3471,14 @@
                          (None [] true)))
               (set! (.handled l) (primitive/code-str "again " key) 1)
               (if later
-                  (primitive/code-list-push! (.updates l)
-                                             `(rt/const-again-later! ~(primitive/code-nth `(~(primitive/code-source (primitive/code-nth known 0))) 0)
-                                                                     ~(primitive/code-nth `(~(last-part spelled)) 0)))
+                  (do
+                    ; marked until it is computed: a submission that fails to
+                    ; leaves it to be computed when it is sent again
+                    (unless (stale-const? known) (records-put! (.roots l) key `(~@known (stale))) 0)
+                    (primitive/code-list-push! (.updates l)
+                                               `(rt/const-again-later! ~(primitive/code-nth `(~(primitive/code-source (primitive/code-nth known 0))) 0)
+                                                                       ~(primitive/code-nth `(~(last-part spelled)) 0)))
+                    0)
                   (const-again-now! l entries owner known (primitive/datum->syntax (primitive/code-nth known 0) (last-part spelled)) name names))
               0)
             0))

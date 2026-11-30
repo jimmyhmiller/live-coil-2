@@ -23,6 +23,7 @@
 (export publish-begin!
         const-again-later!
         again-source
+        again-failed!
         strands?
         stranded-why
         keyed-behind!
@@ -357,6 +358,7 @@
    (stopped (slice u8))
    (stopped-at i64)
 
+
    ; where the program's own code is loaded: what tells its functions from
    ; the system's
    (image i64)])
@@ -525,8 +527,9 @@
 (defn uncovered! [(name (slice u8))] (-> i64)
   (let [g (ready-gate)
         (mut said) false]
-    ; an expression its client asked to be stopped stops at a live call
-    (when (.interrupted (member g)) (end-expression! g (member g)) 0)
+    ; an expression, or a compile, its client asked to be stopped stops at a
+    ; live call
+    (when (.interrupted (member g)) (stop-here! g (member g)) 0)
     (lock-gate! g)
     (for [i 0 (len (.strays g))]
       (when (= (get (.strays g) i) name)
@@ -1486,6 +1489,38 @@
 (defn again-length-of-program :cc (cc/C) [] (-> i64)
   (len (str (load (field (agains-of-program) source)))))
 
+;;; The submission that followed the last edit was refused, for WHY: the last
+;;; report, the edit's, says so, `(not-computed-again "WHY")`, and what was left
+;;; to compute again is dropped; each such constant is marked, and computed
+;;; again when it is sent again (research round 29).
+(defn again-failed! [(why (slice u8))] (-> i64)
+  (let [a (agains-of-program)
+        report (last-report)
+        (mut out) (StrBuf::new (alloc/malloc-allocator))
+        (mut first) (len why)]
+    (for [i 0 (len why)]
+      (when (and (= (load first) (len why)) (= (get why i) 10)) (set! first i) 0))
+    (set! (.carried a) "")
+    (clear! (field a modules))
+    (clear! (field a names))
+    (if (< (len report) 2)
+        (push-str! (mut out) "(")
+        (do
+          (push-str! (mut out) (subslice report 0 (- (len report) 1)))
+          (when (> (len report) 2) (push-str! (mut out) " ") 0)
+          0))
+    (push-str! (mut out) "(not-computed-again \"")
+    (for [i 0 (load first)]
+      (let [c (get why i)]
+        (when (or (= c 34) (= c 92)) (push-str! (mut out) "\\") 0)
+        (push-str! (mut out) (subslice why i (+ i 1)))))
+    (push-str! (mut out) "\"))")
+    (primitive/store! (report-cell) (finish! (mut out)))
+    0))
+
+(defn again-failed-of-program :cc (cc/C) [(why (ptr u8)) (length i64)] (-> i64)
+  (again-failed! (slice::new why length)))
+
 ;;; REPORT, a submission's, after the records of the edit it follows, when it
 ;;; follows one (`again-source`).
 (defn with-carried [(report (slice u8))] (-> (slice u8))
@@ -1619,10 +1654,14 @@
         found (key-get (.key g))]
     (when (!= (primitive/cast i64 found) 0)
       (let [m (primitive/cast (ptr Member) found)]
-        (when (.interrupted m) (end-expression! (ready-gate) m) 0)
+        (when (.interrupted m) (stop-here! (ready-gate) m) 0)
         0)
       0)
     0))
+
+;;; M, the calling thread, was asked to stop: the expression it runs ends.
+(defn stop-here! [(g (ptr Gate)) (m (ptr Member))] (-> i64)
+  (if (!= (primitive/cast i64 (.expression m)) 0) (end-expression! g m) 0))
 
 (defn alone-end! [(took bool)] (-> i64)
   (let [g (gate)]
