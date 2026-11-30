@@ -6,7 +6,8 @@
 - an expression interrupted while it waits for the program, behind another,
   runs nothing of itself;
 - an expression that loops calling no live function stops at a turn of its
-  loop;
+  loop, written as `loop`, `for` or `while-let`, in its own code or in a
+  function of the program it calls; `for`'s forms are as they were;
 - one stopped holding a lock of the program's leaves it locked, as its defers
   do not run: its reply says so, and an edit that then waits on a thread held
   in its region says which expression was stopped;
@@ -70,6 +71,7 @@ APP = """(module app)
   (primitive/store! (.cell ticks) (+ (primitive/load (.cell ticks)) 1))
   0)
 (defn marks-now [] (-> i64) (primitive/load (.cell marks)))
+(defn busy [] (-> i64) (loop (primitive/store! (.cell tight) (+ (primitive/load (.cell tight)) 1))) 0)
 (defn tight-now [] (-> i64) (primitive/load (.cell tight)))
 
 (defn* main [] (-> i64)
@@ -192,6 +194,23 @@ def main() -> int:
             check("a loop that calls no live function stops at a turn of it",
                   reply is not None and "interrupted" in reply.get("status", []), str(reply))
             check("and expressions run again", value(a, "(+ 1 2)") == "3", value(a, "(+ 1 2)"))
+
+            # for's forms, which a turn's interrupt point leaves as they are
+            for code, want in [("(let [(mut t) 0] (for [i 0 10] (set! t (+ (load t) i))) (load t))", "45"),
+                               ("(let [(mut t) 0] (for x (range 0 10) (set! t (+ (load t) x))) (load t))", "45"),
+                               ("(let [(mut t) 0] (while-let [(Some [n]) (if (< (load t) 5) (Some 1) (None))] (set! t (+ (load t) n))) (load t))", "5"),
+                               ("(let [(mut t) 0] (when true (for [i 0 4] (set! t (+ (load t) i)))) (load t))", "6")]:
+                check(f"{code} = {want}", value(a, code) == want, value(a, code))
+
+            # a while-let in the expression, and a loop in a function of the
+            # program, that call no live function
+            for code in ["(while-let [(Some [n]) (Some 1)] (primitive/store! (.cell tight) n))", "(busy)"]:
+                looping = a.send(op="eval", code=code, ns="app")
+                time.sleep(0.3)
+                r = interrupt(a, looping)
+                reply, _ = until_reply(a, looping, 20)
+                check(f"{code} stops at a turn of its loop", reply is not None and "interrupted" in reply.get("status", []),
+                      str(reply))
 
             # an edit whose migration runs
             editing = a.send(op="eval", code="(defstruct Other [(pad i64 :default 0) (n i64)]) (live/migrate (nap 1500))",

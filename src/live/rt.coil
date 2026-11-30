@@ -353,6 +353,8 @@
    (end (ptr i8))
    (stopped (slice u8))
    (stopped-at i64)
+   ; how many expressions are to be stopped and have not stopped yet
+   (stopping i64)
    ; where the program's own code is loaded: what tells its functions from
    ; the system's
    (image i64)])
@@ -560,6 +562,8 @@
     (set! (.running m) running)
     (set! (.expression m) running)
     (set! (.label m) label)
+    ; one asked to be stopped that returned first
+    (when (.interrupted m) (set! (.stopping g) (- (.stopping g) 1)) 0)
     (set! (.interrupted m) false)
     (unlock-gate! g)))
 
@@ -581,8 +585,11 @@
     (lock-gate! g)
     (for [i 0 (len (.members g))]
       (let [m (get (.members g) i)]
-        (when (and (!= (primitive/cast i64 running) 0) (= (.expression m) running))
+        (when (and (!= (primitive/cast i64 running) 0)
+                   (= (.expression m) running)
+                   (not (.interrupted m)))
           (set! (.interrupted m) true)
+          (set! (.stopping g) (+ (.stopping g) 1))
           (set! found true)
           0)))
     (wake! g)
@@ -608,6 +615,7 @@
     (drop-frames! m)
     (set! (.running m) (primitive/cast (ptr i8) 0))
     (set! (.expression m) (primitive/cast (ptr i8) 0))
+    (when (.interrupted m) (set! (.stopping g) (- (.stopping g) 1)) 0)
     (set! (.interrupted m) false)
     (when (> (len (.stopped g)) 0) (alloc/free (alloc/malloc-allocator) (.stopped g)) 0)
     (set! (.stopped g) (kept-text (.label m)))
@@ -1054,7 +1062,7 @@
               (push-str! (mut out) (.label om))
               (push-str! (mut out) " has had the program to itself for ")
               (push-i64! (mut out) (- now (.entered om)))
-              (push-str! (mut out) " ms; nREPL's interrupt stops it at its next call of a live function, or turn of a loop of its own")
+              (push-str! (mut out) " ms; nREPL's interrupt stops it at its next call of a live function, or turn of a loop of the program's own code")
               0)
             (do
               (push-str! (mut out)
@@ -1072,7 +1080,7 @@
                 (push-str! (mut out) (.label m))
                 (push-str! (mut out) ", which waited on a paused function and goes on inside a region, has been in it for ")
                 (push-i64! (mut out) (- now (.entered m)))
-                (push-str! (mut out) " ms; nREPL's interrupt stops it at its next call of a live function, or turn of a loop of its own")
+                (push-str! (mut out) " ms; nREPL's interrupt stops it at its next call of a live function, or turn of a loop of the program's own code")
                 0)
               (do
                 (push-str! (mut out) "\n  a thread has been inside (live/steady) at ")
@@ -1508,11 +1516,15 @@
 ;;; its client asked to be stopped stops here, as at a call of a live
 ;;; function (research round 24).
 (defn interrupt-point! [] (-> i64)
-  (let [found (key-get (.key (gate)))]
-    (when (!= (primitive/cast i64 found) 0)
-      (let [m (primitive/cast (ptr Member) found)]
-        (when (.interrupted m) (end-expression! (ready-gate) m) 0)
-        0)
+  (let [g (gate)]
+    ; one load when no expression is to be stopped
+    (when (> (.stopping g) 0)
+      (let [found (key-get (.key g))]
+        (when (!= (primitive/cast i64 found) 0)
+          (let [m (primitive/cast (ptr Member) found)]
+            (when (.interrupted m) (end-expression! (ready-gate) m) 0)
+            0)
+          0))
       0)
     0))
 

@@ -240,32 +240,42 @@
   `(defn* ~name [(~out (ptr StrBuf))] (-> i64)
      (let [took (rt/alone-begin!)]
        (defer (rt/alone-end! took))
-       ~(with-interrupt-points body)
+       ~body
        0)))
 
-;;; F, an expression's own code, with each turn of its loops (`loop`, `for`,
-;;; `while`) beginning where nREPL's interrupt stops it (`live.rt/interrupt-
-;;; point!`), as a call of a live function does: one that loops calling none
-;;; stops too (research round 24).
-(defn with-interrupt-points [(f Code)] (-> Code)
+;;; F, checked code of the program's, with each turn of each of its loops
+;;; beginning where nREPL's interrupt stops an expression a client sent
+;;; (`live.rt/interrupt-point!`, one load of the gate when none is to be
+;;; stopped): every loop is a `loop` once its macros are expanded, `for`,
+;;; `while`, `while-let` and the rest, in the expression's own code and in the
+;;; functions it calls (research round 25).
+(defn with-loop-points [(f Code)] (-> Code)
   (if (not (primitive/code-list? f))
       f
       (let [out (primitive/code-list-new)
-            head (if (> (primitive/code-count f) 0) (primitive/code-source (primitive/code-nth f 0)) "")
-            ; where the body of each turn begins
-            at (cond (= head "loop") 1
-                     (and (= head "for") (>= (primitive/code-count f) 2)) 2
-                     (and (= head "while") (>= (primitive/code-count f) 2)) 2
-                     :else -1)]
+            looping (and (> (primitive/code-count f) 0)
+                         (primitive/code-sym? (primitive/code-nth f 0))
+                         (= (primitive/code-source (primitive/code-nth f 0)) "loop"))]
         (for [i 0 (primitive/code-count f)]
-          (when (= i at)
+          (when (and looping (= i 1))
             (primitive/code-list-push! out `(rt/interrupt-point!))
             0)
-          (primitive/code-list-push! out (with-interrupt-points (primitive/code-nth f i))))
-        (when (= at (primitive/code-count f))
+          (primitive/code-list-push! out (with-loop-points (primitive/code-nth f i))))
+        (when (and looping (= (primitive/code-count f) 1))
           (primitive/code-list-push! out `(rt/interrupt-point!))
           0)
         (primitive/code-list-like f (primitive/code-list-done out)))))
+
+;;; M, a module of the checked program, with `with-loop-points` in each of its
+;;; forms, when it is the program's own.
+(defn module-loop-points [(m Code)] (-> Code)
+  (if (not (own-module? m))
+      m
+      (let [out (primitive/code-list-new)]
+        (primitive/code-list-push! out (primitive/code-nth m 0))
+        (for [i 1 (primitive/code-count m)]
+          (primitive/code-list-push! out (with-loop-points (primitive/code-nth m i))))
+        (primitive/code-list-like m (primitive/code-list-done out)))))
 
 ;;; What a printer `expression-printer` made calls, through `live`, which every
 ;;; submission imports: TEXT as it is, a value as `{}` and as `{:?}` print
@@ -7624,7 +7634,10 @@
       (do
         (say-carried! modules (types-written modules))
         (say-outside! modules)
-        `(do ~@modules))
+        (let [out (primitive/code-list-new)]
+          (for [i 0 (primitive/code-count modules)]
+            (primitive/code-list-push! out (module-loop-points (primitive/code-nth modules i))))
+          `(do ~@(primitive/code-list-done out))))
       (let [state (primitive/code-session-staged-state (empty-state))
             (mut table) (table-of (state-entries state))
             recheck (state-recheck state)
@@ -7769,10 +7782,11 @@
                 reach (migration-reach (mut table) modules (state-roots state))]
             (for [mi 0 (primitive/code-count done)]
               (primitive/code-list-push! out
-                                         (without-deferrals (with-placeholder (with-report (primitive/code-nth done mi) text)
-                                                                              (reach-placeholder)
-                                                                              reach)
-                                                            dropped))))
+                                         (module-loop-points
+                                           (without-deferrals (with-placeholder (with-report (primitive/code-nth done mi) text)
+                                                                                (reach-placeholder)
+                                                                                reach)
+                                                              dropped)))))
           (table-free! (mut table))
           (free! (mut seen))
           `(do ~@(primitive/code-list-done out))))))
