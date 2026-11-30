@@ -1,0 +1,18 @@
+;;; A submission a session accepts keeps none of its warnings: a macro of the
+;;; submission warns (`primitive/warn`), the submission is accepted, and
+;;; `jit-diagnostic-count` is 0 afterwards. The warning is only printed to
+;;; stderr. A client (an nREPL server) cannot tell its user.
+(module main)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.jit" :use *)
+
+(defn main [] (-> i64)
+  (let [(mut session) (jit-session-new (malloc-allocator))]
+    (jit-session-set-quiet! (mut session) true)
+    (let [status (jit-compile! (mut session)
+                   "(import \"coil.primitive\" :as primitive)
+                    (defn noisy [(x Code)] (-> Code) (primitive/warn x \"a warning\") x)
+                    (defn f [] (-> i64) (noisy 1))")]
+      (println "status {} diagnostics {}" status (jit-diagnostic-count (mut session)))
+      (jit-reset! (mut session))
+      0)))

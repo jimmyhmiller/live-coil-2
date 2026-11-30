@@ -86,7 +86,10 @@
    (kind FormKind)
    (key (slice u8))
    (bound bool)
-   (shape (slice u8) :default "")])
+   (shape (slice u8) :default "")
+   ; of an impl, whether it has no trait: a type's methods may be written in
+   ; several such impls (research round 38)
+   (inherent bool :default false)])
 
 ;;; A file read: its forms in order, or why the reader refused it, with the
 ;;; line and column the reader's diagnostic is at.
@@ -115,6 +118,12 @@
               (> (reader/sexp-count ret) 0)
               (reader/sexp-sym? (reader/sexp-nth ret 0))
               (= (reader/sexp-sym (reader/sexp-nth ret 0)) "->")))))
+
+;;; Whether X, an impl, has no trait: its type is followed by its methods.
+(defn inherent-impl? [(x (ptr reader/Sexp))] (-> bool)
+  (let [n (reader/sexp-count x)
+        at (if (and (> n 1) (reader/sexp-vec? (reader/sexp-nth x 1))) 2 1)]
+    (or (>= (+ at 1) n) (method? (reader/sexp-nth x (+ at 1))))))
 
 ;;; An impl's header, as live keys its methods (`live/method-key`): its type
 ;;; parameters when it has them, its trait when it has one, and its type, each
@@ -212,10 +221,14 @@
               (code-type? (reader/sexp-nth (reader/sexp-nth x (load ret)) 1)))))))
 
 ;;; Whether X, a definition whose head is HEAD, is one Coil holds static and
-;;; live leaves as written: a `defn*`, a macro (`macro-form?`), or a `defn`
-;;; whose options (keywords and their values, after its name) give it a `:cc`.
+;;; live leaves as written: a `defn*`, an `extern`, a macro (`macro-form?`), or
+;;; a `defn` whose options (keywords and their values, after its name) give it
+;;; a `:cc`.
 (defn bound-form? [(head (slice u8)) (x (ptr reader/Sexp))] (-> bool)
   (cond (= head "defn*") true
+        ; Coil binds what calls an extern to the symbol it declared, and
+        ; refuses another declaration of it (research round 38c)
+        (= head "extern") true
         (and (= head "defn") (macro-form? x)) true
         (= head "defn")
           (let [(mut at) 2
@@ -299,7 +312,7 @@
                   :bound (bound-form? head x))
           (and (= head "impl") (> (reader/sexp-count x) 1))
             (Form :lo (.lo x) :hi (.hi x) :line line :column column :kind (Impl)
-                  :key (impl-key a text x) :bound false)
+                  :key (impl-key a text x) :bound false :inherent (inherent-impl? x))
           :else
             (Form :lo (.lo x) :hi (.hi x) :line line :column column :kind (Other)
                   :key (if (reader/sexp-list? x) (other-key a text x) (copy a (text-of text x)))
@@ -448,7 +461,11 @@
    (deletes (ArrayList (slice u8)))
    (kept (ArrayList i64))
    (restart (ArrayList i64))
-   (matched (ArrayList bool))])
+   (matched (ArrayList bool))
+   ; for each form of the text, why it is not sent, or "": the second of
+   ; two definitions of one name, or of two impls of one trait for one type,
+   ; which a build of the file refuses (research round 38)
+   (twice (ArrayList (slice u8)))])
 
 (defsum PlanProblem
   (Planned [(p Plan)])
@@ -486,7 +503,10 @@
       (let [(mut forms) read
             (mut module) ""
             (mut matched) (ArrayList::new [bool] a)
-            (mut touched) (ArrayList::new [i64] a)]
+            (mut touched) (ArrayList::new [i64] a)
+            ; for each form, the program's form it is, or -1
+            (mut found-of) (ArrayList::new [i64] a)
+            (mut twice) (ArrayList::new [(slice u8)] a)]
         (for [i 0 (len (.had t))] (push! (mut matched) false))
         (for [i 0 (len forms)]
           (let [f (elem (mut forms) i)
@@ -503,9 +523,65 @@
                          (= (.shape (elem (mut (.had t)) k)) (.shape f)))
                 (set! found k)
                 0))
+            (push! (mut found-of) (load found))
             (if (>= (load found) 0)
                 (set! (mut matched) (load found) true)
                 (push! (mut touched) i))))
+        ; the second of two definitions of one name, or of two impls of one
+        ; trait for one type, is not sent: a build of the file refuses it, and
+        ; the program keeps what it has (research round 38)
+        (for [i 0 (len forms)]
+          (let [f (elem (mut forms) i)
+                (mut first) -1]
+            (for [j 0 i]
+              (let [g (elem (mut forms) j)]
+                (when (and (< (load first) 0)
+                           (> (len (.key f)) 0)
+                           (= (.key f) (.key g))
+                           (match (.kind f)
+                             (Named [] (match (.kind g) (Named [] true) (_ false)))
+                             (Impl [] (and (not (.inherent f)) (not (.inherent g))
+                                           (match (.kind g) (Impl [] true) (_ false))))
+                             (_ false)))
+                  (set! first j)
+                  0)))
+            (push! (mut twice)
+                   (if (< (load first) 0)
+                       ""
+                       (let [(mut why) (StrBuf::new a)]
+                         (push-str! (mut why) "live: `")
+                         (push-str! (mut why) (.key f))
+                         (push-str! (mut why) "` is written twice in this file (first at line ")
+                         (push-i64! (mut why) (.line (elem (mut forms) (load first))))
+                         (push-str! (mut why) "), as a build of the file refuses: this one is not sent, and the program keeps what it has")
+                         (finish! (mut why)))))))
+        ; a form sent goes with the file's other inherent impls of its type:
+        ; to the program they are one impl, declared again whole
+        ; (`live/with-impls-merged`)
+        (let [(mut with) (ArrayList::new [i64] a)]
+          (for [i 0 (len forms)]
+            (let [f (elem (mut forms) i)
+                  (mut sent) (> (len (get twice i)) 0)
+                  (mut sibling) false]
+              (for [j 0 (len touched)]
+                (let [g (elem (mut forms) (get touched j))]
+                  (when (= (get touched j) i) (set! sent true) 0)
+                  (when (and (!= (get touched j) i)
+                             (.inherent f)
+                             (.inherent g)
+                             (= (.key f) (.key g)))
+                    (set! sibling true)
+                    0)))
+              (when (or (load sent) (load sibling))
+                (push! (mut with) i)
+                ; the program's form of it is sent again
+                (when (and (not (load sent)) (>= (get found-of i) 0))
+                  (set! (mut matched) (get found-of i) false)
+                  0)
+                0)))
+          (free! (mut touched))
+          (set! touched (load with)))
+        (free! (mut found-of))
         (cond (= (len (load module)) 0)
                 (do (free! (mut matched)) (free! (mut touched)) (free-forms! a (mut forms))
                     (NoModule))
@@ -519,7 +595,8 @@
                                     :deletes (ArrayList::new [(slice u8)] a)
                                     :kept (ArrayList::new [i64] a)
                                     :restart (ArrayList::new [i64] a)
-                                    :matched (load matched))]
+                                    :matched (load matched)
+                                    :twice (load twice))]
                   ; a changed bound definition is not sent: live does not give
                   ; the program another (`Form`), so it keeps the one it has
                   (for [j 0 (len touched)]
@@ -582,6 +659,9 @@
   (free! (mut (.kept p)))
   (free! (mut (.restart p)))
   (free! (mut (.matched p)))
+  (for [i 0 (len (.twice p))]
+    (when (> (len (get (.twice p) i)) 0) (alloc/free a (get (.twice p) i)) 0))
+  (free! (mut (.twice p)))
   0)
 
 ; ---- what landed ----------------------------------------------------------------------

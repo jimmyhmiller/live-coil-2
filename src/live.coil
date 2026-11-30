@@ -1893,7 +1893,19 @@
                   cell (if same (entry-cell e) (method-cell-name l name))
                   ; compiled again already by this edit, as what uses another
                   ; type it changes: the impl declared again takes that
-                  done (and (handled! l module key) (and again same))]
+                  done (or (and (handled! l module key) (and again same))
+                           ; a method the edit sends as the program has it, of
+                           ; an impl that stays (another of its header changed,
+                           ; `with-impls-merged`): nothing of it changes, unless
+                           ; it is paused (research round 38)
+                           (and (load bodies-only)
+                                (not again)
+                                same
+                                (same-text? (entry-source e) definition)
+                                (match (get (load (.handled l))
+                                            (primitive/code-str "paused " (key-of module key)))
+                                  (Some [_] false)
+                                  (None [] true))))]
               (unless done
                 (primitive/code-list-push! (.out l)
                                            (implementation-of implementation definition))
@@ -5648,6 +5660,118 @@
                                                           0))))
     (primitive/code-list-done out)))
 
+;;; The header of the impl F as written: its type parameters, its trait when it
+;;; has one, and its type.
+(defn impl-header-text [(f Code)] (-> (slice u8))
+  (let [listed (primitive/code-source `(~@(reload/rr-body f 1 (impl-methods-at f))))]
+    ; as written, without the list it is gathered in
+    (subslice listed 1 (- (len listed) 1))))
+
+;;; M, a module of a submission, with the inherent impls of one header made one
+;;; impl, at the place of the first: Coil retires them together
+;;; (`retire-inherent`) and live keys their methods by the header, so what the
+;;; program has of them is all of them. A file may write a type's methods in
+;;; several impls (research round 38).
+(defn with-impls-merged [(m Code)] (-> Code)
+  (let [(mut forms) (ArrayList::new [Code] (malloc-allocator))
+        (mut headers) (ArrayList::new [(slice u8)] (malloc-allocator))
+        (mut merged) false]
+    (for [i 1 (primitive/code-count m)]
+      (let [f (primitive/code-nth m i)
+            (mut at) -1]
+        (when (and (impl-form? f) (inherent? f))
+          (for [k 0 (len forms)]
+            (when (and (< (load at) 0) (= (get headers k) (impl-header-text f)))
+              (set! at k)
+              0))
+          0)
+        (if (>= (load at) 0)
+            (let [first (get forms (load at))]
+              (set! merged true)
+              (set! (mut forms) (load at)
+                    (primitive/code-list-like first
+                                              `(~@(reload/rr-body first 0 (primitive/code-count first))
+                                                ~@(reload/rr-body f (impl-methods-at f) (primitive/code-count f))))))
+            (do
+              (push! (mut forms) f)
+              (push! (mut headers) (if (and (impl-form? f) (inherent? f)) (impl-header-text f) ""))
+              0))))
+    (let [out (if (load merged)
+                  (let [list (primitive/code-list-new)]
+                    (primitive/code-list-push! list (primitive/code-nth m 0))
+                    (for [k 0 (len forms)] (primitive/code-list-push! list (get forms k)))
+                    (primitive/code-list-like m (primitive/code-list-done list)))
+                  m)]
+      (free! (mut forms))
+      (free! (mut headers))
+      out)))
+
+;;; The name F, a top-level form, defines, as Coil names it in a module: a
+;;; `def…` form's, a `const`'s or an `extern`'s; "" for any other.
+(defn defined-name [(f Code)] (-> (slice u8))
+  (if (and (primitive/code-list? f)
+           (>= (primitive/code-count f) 2)
+           (primitive/code-sym? (primitive/code-nth f 0))
+           (primitive/code-sym? (primitive/code-nth f 1))
+           (let [head (primitive/code-source (primitive/code-nth f 0))]
+             (or (starts-with head "def") (= head "const") (= head "extern"))))
+      (primitive/code-source (primitive/code-nth f 1))
+      ""))
+
+;;; Refuse what M, a module of a submission, defines twice, as a build of it is
+;;; refused: a name, or an impl of one trait for one type. Each is said at the
+;;; second (research round 38). True when M has none. An inherent method
+;;; written twice in M's impls of one header (`with-impls-merged`) too.
+(defn defined-once! [(m Code)] (-> bool)
+  (let [(mut names) (ArrayList::new [(slice u8)] (malloc-allocator))
+        (mut impls) (ArrayList::new [(slice u8)] (malloc-allocator))
+        (mut ok) true]
+    (for [i 1 (primitive/code-count m)]
+      (let [f (primitive/code-nth m i)
+            name (defined-name f)]
+        (cond (> (len name) 0)
+                (if (contains-text? (mut names) name)
+                    (do
+                      (set! ok false)
+                      (primitive/report f (primitive/code-str "live: `" name "` is defined twice in this module")))
+                    (do (push! (mut names) name) 0))
+              (impl-form? f)
+                (if (inherent? f)
+                    ; said at the second method: Coil says it of the impl
+                    ; merged (`with-impls-merged`), which is written nowhere
+                    (let [(mut methods) (ArrayList::new [(slice u8)] (malloc-allocator))]
+                      (for [k (impl-methods-at f) (primitive/code-count f)]
+                        (let [method (primitive/code-nth f k)
+                              method-name (if (and (primitive/code-list? method) (> (primitive/code-count method) 0))
+                                              (primitive/code-source (primitive/code-nth method 0))
+                                              "")]
+                          (if (and (> (len method-name) 0) (contains-text? (mut methods) method-name))
+                              (do
+                                (set! ok false)
+                                (primitive/report method
+                                                  (primitive/code-str "live: `" method-name "` is a method of `"
+                                                                      (impl-header-text f)
+                                                                      "` written twice in this module")))
+                              (do (push! (mut methods) method-name) 0))))
+                      (free! (mut methods)))
+                    (let [header (impl-header-text f)]
+                      (if (contains-text? (mut impls) header)
+                          (do
+                            (set! ok false)
+                            (primitive/report f (primitive/code-str "live: duplicate impl `(impl " header ")` in this module")))
+                          (do (push! (mut impls) header) 0))))
+              :else 0)))
+    (free! (mut names))
+    (free! (mut impls))
+    (load ok)))
+
+;;; Whether XS has TEXT.
+(defn contains-text? [(xs (ptr (ArrayList (slice u8)))) (text (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (len (load xs))]
+      (when (= (get (load xs) i) text) (set! found true) 0))
+    (load found)))
+
 (defn lower-module [(m Code)
                     (entries (ptr Table))
                     (recheck CodeBuilder)
@@ -5733,6 +5857,9 @@
                                       0))
         0)
       0)
+    ; what it defines twice is refused, as a build of it is: Coil sees it
+    ; only as live writes it (research round 38)
+    (when (primitive/code-session-active?) (defined-once! m) 0)
     (for [i 1 (primitive/code-count m)]
       (when (migrate-form? (primitive/code-nth m i)) (set! migrates true) 0))
     (for [i 1 (primitive/code-count m)]
@@ -5833,7 +5960,23 @@
                   (keep-form! (mut l) f)
                   (primitive/code-list-push! (.out l) f)
                   0)
-              :else (do (primitive/code-list-push! (.out l) f) 0))))
+              :else
+                (do
+                  (primitive/code-list-push! (.out l) f)
+                  ; a definition live leaves as written (a `defn*`, a
+                  ; function of a calling convention of its own, a macro),
+                  ; new to the program: the reply says so, as of any other
+                  ; (research round 38)
+                  (when (and (primitive/code-session-active?)
+                             (commits? m)
+                             (> (len (defined-name f)) 0)
+                             (match (primitive/definition-kind (qualified (.module l) (primitive/code-nth f 1)))
+                               (primitive/KindIs [_] false)
+                               (primitive/KindNotInProgram [] true)
+                               (primitive/KindNoProgram [] false)))
+                    (primitive/code-list-push! (.report l) `(defined ~(primitive/code-nth f 1)))
+                    0)
+                  0))))
     ; A migration is for a change the edit makes: one no changed type took is
     ; not for anything, and dropping it would lose what its author meant
     ; (RULES.md 7).
@@ -6853,7 +6996,7 @@
                   (when (and (lowers? m) (= (commits? m) (= pass 1)))
                     (set! (mut lowered)
                           i
-                          (lower-module m
+                          (lower-module (with-impls-merged m)
                                         (mut table)
                                         recheck
                                         report
@@ -7781,6 +7924,21 @@
                        (primitive/code-source (qualified (primitive/code-nth m 0) (primitive/code-nth f 1))))
                 0)))
           0)))
+    ; an edit's modules list only what it lowers: the program's live
+    ; functions are its state's entries (research round 38)
+    (when (primitive/code-session-active?)
+      (let [entries (state-entries (primitive/code-session-state (empty-state)))]
+        (for [i 0 (primitive/code-count entries)]
+          (let [e (primitive/code-nth entries i)]
+            (when (and (entry? e)
+                       (primitive/code-sym? (entry-name e))
+                       ; a function's, not a method's (`bark of Dog`)
+                       (match (find (primitive/code-source (entry-name e)) " ")
+                         (Some [_] false)
+                         (None [] true)))
+              (push! (mut out) (primitive/code-source (qualified (entry-module e) (entry-name e))))
+              0))))
+      0)
     (load out)))
 
 ;;; Whether F, or a form in it DEPTH levels or fewer from the top, is a call of
@@ -7801,6 +7959,13 @@
                 0))
             (load found))))
 
+;;; What `say-outside!` warned of in the submission being lowered, for an
+;;; edit's reply.
+(defstruct Warned [(said (ArrayList (slice u8)))])
+
+(defn warned [] (-> (ptr Warned))
+  (primitive/alloc-static Warned))
+
 ;;; Warn of each call of a live function that a function with a calling
 ;;; convention of its own (a thread's entry, a callback) makes outside every
 ;;; region: an edit can land while it runs, and what it writes to a global the
@@ -7808,6 +7973,9 @@
 ;;; program is told as it is built and as `coil check` reads it; the edit still
 ;;; lands.
 (defn say-outside! [(modules Code)] (-> i64)
+  ; the previous submission's go
+  (when (!= (primitive/cast i64 (.data (.said (warned)))) 0) (free! (field (warned) said)) 0)
+  (set! (.said (warned)) (ArrayList::new [(slice u8)] (malloc-allocator)))
   (let [(mut live) (live-stubs modules)
         ; the modules whose methods and traits are live: the program's own
         ; that import `live`, whose impls live makes live
@@ -7947,12 +8115,16 @@
                                                             (live-method? (primitive/code-decl f) lowering)))
                                                    (not (named? said callee)))
                                           (push! said callee)
-                                          (primitive/warn f
-                                                          (primitive/code-str "live: `"
-                                                                              callee
-                                                                              "` is live, and `"
-                                                                              (primitive/code-source (primitive/code-nth entry 1))
-                                                                              "` (a thread's entry or a callback: it has a calling convention of its own) calls it outside every region: an edit can land while it runs: what it writes to a global the edit builds again is lost, and what it reads may be laid out as it no longer is. Call it inside (live/steady …)"))
+                                          (let [text (primitive/code-str "live: `"
+                                                                         callee
+                                                                         "` is live, and `"
+                                                                         (primitive/code-source (primitive/code-nth entry 1))
+                                                                         "` (a thread's entry or a callback: it has a calling convention of its own) calls it outside every region: an edit can land while it runs: what it writes to a global the edit builds again is lost, and what it reads may be laid out as it no longer is. Call it inside (live/steady …)")]
+                                            (primitive/warn f text)
+                                            ; an edit's reply says it too: Coil
+                                            ; keeps no warnings of a submission it
+                                            ; accepts (research round 38)
+                                            (push! (field (warned) said) text))
                                           0)
                                         ; a function of the program's that is
                                         ; no cell's runs outside every region too
@@ -8389,6 +8561,10 @@
         (say-carried! modules (without-closure-objects (state-types state) (state-forms state)))
         ; a thread's entry or a callback that runs live code outside a region
         (say-outside! modules)
+        (for [i 0 (len (.said (warned)))]
+          (primitive/code-list-push! report
+                                     `(warning ~(primitive/code-nth `(~(get (.said (warned)) i)) 0)))
+          0)
         ; what builds the program's values again does not read a global the
         ; edit builds again: it is half built until every value is carried
         (refuse-rebuilt-reads! modules)

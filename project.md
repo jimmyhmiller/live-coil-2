@@ -574,6 +574,34 @@ for its value, `(mut (coil.var.Var i64))`, kept with the global's record. One
 whose type stays keeps what it held, a struct the edit lays out anew
 included.
 
+What a file writes twice (research round 38). A module's inherent impls of
+one header are merged into one before lowering (`with-impls-merged`): Coil
+retires them together, and live keys their methods by the header. Before
+this, the build lost the methods of all but the last impl, and a save that
+changed one deleted the others' methods. A method of such an impl that an
+edit sends unchanged is left alone, unless it is paused. In a session, a
+name defined twice in a module, an impl of one trait for one type written
+twice, or a method written twice in a type's inherent impls is refused at
+the second (`defined-once!`). Sync sends a form together with the file's
+other inherent impls of its type. It does not send the second of two forms
+of one name, or of one trait impl. That form is `(pending FILE LINE KEY
+"…written twice in this file…")`, and the program keeps what it has.
+
+A new `defn*`, or any definition live leaves as written, is reported
+`(defined NAME)` by live itself; sync no longer adds its own record.
+Coil keeps no warnings for a submission it accepts. That gap is filed in the
+`live-coil-factory-bugs` pad, with a repro in `bugs/accepted_warnings/`. So
+the warning that a thread's entry calls live code outside every region
+(`say-outside!`) is also put in the edit's reply as `(warning TEXT)`. In a
+session, the live functions it checks for are the state's entries, because
+an edit's modules do not carry `live--live`. The `live` CLI shows a warning
+record as a note (research round 38b).
+
+Sync treats an `extern` as bound, like a `defn*` (research round 38c): a
+changed one is a `(restart …)` and is not sent, and one the file no longer
+has is `(kept …)`. Before this, a changed extern was rejected with every save
+until a restart, and a removed one was a permanent `pending-delete`.
+
 `(live/delete NAME)` deletes a global or a constant too, as a sync sends it
 when the file no longer has one (research round 34): the name goes, and a
 function that reads it is paused. A deleted global's cell is no longer
@@ -616,10 +644,12 @@ refused, as a struct's is (research round 30). A `comptime` that panics fails it
 with Coil's compile error (Coil f9fbd08d): a constant sent again with a
 function whose code panics at compile time is not computed again, the reply
 says `(not-computed-again "…")`, and it stays marked, to be computed when it
-is sent again. One that never ends holds the nREPL server for good: an
-interrupt cannot stop it yet, as the compiler runs it on a thread of its own
-that nothing tells from a program thread (asked of Coil: a way to tell code
-run at compile time, or to cancel a compile). A constant that sizes a struct's array is
+is sent again. A computation that never ends holds the nREPL server for good. This is a
+documented limit of live-coil. An interrupt cannot stop it, because the
+compiler runs it on a thread of its own that nothing distinguishes from a
+program thread. Coil will not add a way to detect code running at compile
+time, nor a way to cancel a compile (Jimmy's decision, 2026-11-30). live's
+attempt to interrupt compiles stays backed out. A constant that sizes a struct's array is
 not changed under it (refused, `not-implemented`).
 
 A closure is live (Jimmy, 2026-11-29). live writes

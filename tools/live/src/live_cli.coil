@@ -258,6 +258,13 @@
                           (push-str! (mut (.notes v)) (shown-path a (arg value r 1)))
                           (push-str! (mut (.notes v)) " is not a file of the running program (a test, a tool, or a module nothing it runs imports yet), so nothing of it was sent. A new module joins the program when a file of the program imports it.\n")
                           0)
+                      ; what live warns of in an edit that landed (research
+                      ; round 38)
+                      (= head "warning")
+                        (do
+                          (push-str! (mut (.notes v)) (arg value r 1))
+                          (push-str! (mut (.notes v)) "\n")
+                          0)
                       (= head "deferred")
                         (do (set! (.deferred v) (+ (.deferred v) 1)) 0)
                       (= head "holding")

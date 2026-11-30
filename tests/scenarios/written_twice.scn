@@ -1,0 +1,41 @@
+; What a module defines twice, and a type's methods written in several impls (research
+; round 38). The inherent impls of one type are one impl to the program: an edit that
+; sends them changes what changed of them. A name defined twice, an impl of one trait
+; for one type written twice, and a method written twice in a type's impls are refused,
+; as a build of them is, at the second.
+
+;;@ scenario written-twice: inherent impls of one type are one impl; what a module writes twice is refused
+;;@ edit
+(module app) (import "live")
+(import "coil.var" :use [Var var-static])
+(defstruct Dog [(age i64)])
+(deftrait Speak [Self] (speak [(self (ptr Self))] (-> i64)))
+(def dog (var-static Dog (Dog :age 1)))
+(impl Speak Dog (speak [(self (ptr Dog))] (-> i64) (.age self)))
+(impl Dog (bark [(d (ptr Dog))] (-> i64) 5))
+(impl Dog (wag [(d (ptr Dog))] (-> i64) 6))
+(defn uses-bark [] (-> i64) (Dog::bark (.cell dog)))
+(defn uses-wag [] (-> i64) (Dog::wag (.cell dog)))
+(defn uses-speak [] (-> i64) (Speak::speak (.cell dog)))
+;;@ expect (uses-bark) = 5
+;;@ expect (uses-wag) = 6
+;;@ edit
+(module app)
+(impl Dog (bark [(d (ptr Dog))] (-> i64) 50))
+(impl Dog (wag [(d (ptr Dog))] (-> i64) 6))
+;;@ expect (uses-bark) = 50
+;;@ expect (uses-wag) = 6
+;;@ reject is defined twice in this module
+(module app)
+(defn uses-bark [] (-> i64) 1)
+(defn uses-bark [] (-> i64) 2)
+;;@ reject `bark` is a method of `Dog` written twice in this module
+(module app)
+(impl Dog (bark [(d (ptr Dog))] (-> i64) 50))
+(impl Dog (bark [(d (ptr Dog))] (-> i64) 55) (wag [(d (ptr Dog))] (-> i64) 6))
+;;@ reject duplicate impl `(impl Speak Dog)`
+(module app)
+(impl Speak Dog (speak [(self (ptr Dog))] (-> i64) (.age self)))
+(impl Speak Dog (speak [(self (ptr Dog))] (-> i64) 777))
+;;@ expect (uses-bark) = 50
+;;@ expect (uses-speak) = 1

@@ -1154,7 +1154,10 @@
                       (alloc/free a why)
                       0)
                   (!= (.status compiled) 0)
-                    (let [why (text3 a "live: the printer live made for this value does not compile, which is live's mistake:\n"
+                    ; it checked: what failed is past the check, in what live
+                    ; made to print it or in Coil's publishing it (a symbol an
+                    ; extern names that no library has, research round 38c)
+                    (let [why (text3 a "live: the expression checks, but compiling it to run, with the printer live made for its value, did not succeed:\n"
                                      (jit/jit-diagnostic (field s session)) "")]
                       (refuse! c id session "does-not-compile" why)
                       (alloc/free a why)
@@ -1560,7 +1563,11 @@
                                   (mut with-rest) (ArrayList::new [bool] a)
                                   (mut why) (ArrayList::new [(slice u8)] a)]
                               (for [x 0 (len (.touched p))]
-                                (push! (mut out) false) (push! (mut with-rest) false) (push! (mut why) ""))
+                                (let [twice (get (.twice p) (get (.touched p) x))]
+                                  ; a form the file writes twice is not sent
+                                  (push! (mut out) (> (len twice) 0))
+                                  (push! (mut with-rest) false)
+                                  (push! (mut why) (if (> (len twice) 0) (copy twice) ""))))
                               (for [x 0 (len (.deletes p))] (push! (mut out-deletes) false))
                               (push! parts (Part :file fi :plan p :out (load out)
                                                  :out-deletes (load out-deletes)
@@ -1926,7 +1933,11 @@
                           (mut with-rest) (ArrayList::new [bool] a)
                           (mut why) (ArrayList::new [(slice u8)] a)]
                       (for [k 0 (len (.touched plan))]
-                        (push! (mut out) false) (push! (mut with-rest) false) (push! (mut why) ""))
+                        (let [twice (get (.twice plan) (get (.touched plan) k))]
+                          ; a form the file writes twice is not sent
+                          (push! (mut out) (> (len twice) 0))
+                          (push! (mut with-rest) false)
+                          (push! (mut why) (if (> (len twice) 0) (copy twice) ""))))
                       (for [k 0 (len (.deletes plan))] (push! (mut out-deletes) false))
                       (push! (mut parts) (Part :file i :plan plan :out (load out)
                                                :out-deletes (load out-deletes)
@@ -2079,21 +2090,17 @@
                                 (when (> (len (.key form)) 0)
                                   (undrift! s a (.module (.tracked f)) (.key form))
                                   0)
-                                ; an import, and a bound definition (new:
-                                ; a changed one is not sent), are compiled as
-                                ; written, and their edit has no records
+                                ; an import is compiled as written, and
+                                ; its edit has no records; a bound
+                                ; definition (new: a changed one is not
+                                ; sent) live says is defined (research
+                                ; round 38)
                                 (match (.kind form)
                                   (files/Import []
                                     (do (open-record! (mut report) "(imported ")
                                         (push-str! (mut report) (.key form))
                                         (push-str! (mut report) ")")
                                         0))
-                                  (files/Named []
-                                    (when (.bound form)
-                                      (open-record! (mut report) "(defined ")
-                                      (push-str! (mut report) (.key form))
-                                      (push-str! (mut report) ")")
-                                      0))
                                   (_ 0)))
                               0))
                           (files/land! a (field f tracked) (get texts k) (field part plan)
