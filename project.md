@@ -298,7 +298,11 @@ and each of its instances is built again.
   names, as a struct's do (Jimmy, 2026-11-29): one whose fields are in
   another order, or that drops one, keeps each field it still has, of the
   same type, and what that field holds (pointers in it are found and placed as
-  in a struct's). One the edit removes, or whose fields it adds to or gives
+  in a struct's). A function the edit does not send that uses such a
+  variant, as the compiler says, is paused, saying why: a variant, unlike a
+  struct, is matched and built by position, and compiled again as written it
+  would take the fields in their new order (research round 20). One the edit
+  removes, or whose fields it adds to or gives
   another type, takes `(live/becomes Shape Square (Box :w side :h side))`,
   which reads the old variant's fields by name; a `live/becomes` for a
   variant that needs none is what it says.
@@ -380,6 +384,14 @@ migration, `coil.meta/dependents` up from the global, and a function the same
 edit defines as it is checked). A migration that does not use it would leave
 the map as it was, its lookups missing (Jimmy, 2026-11-29, after research
 round 14).
+
+One that uses it may still not build the map again: it reads it only, builds
+it in a branch it does not take, or writes another field of the struct the map
+is in. So such a map is looked at again once the migrations have run (Jimmy,
+2026-11-29, research round 19): its keys' bytes as the rewrite found them are
+kept, and each entry still keyed by those bytes, which the edit lays out as
+other bytes, is one a lookup does not find. The reply then has
+`(stale-keys app.m N)`, and standard error says so; the edit has landed.
 
 What live cannot see by type it does not find, and the edit lands (Jimmy,
 2026-11-28): a pointer in bytes (a `(ptr u8)` buffer, an integer, a cast), of
@@ -569,13 +581,18 @@ own mistake, so a sync leaves it out and lands the rest of the save.
 
 An edit to a type the closure's captures, parameters or return hold lays its
 environment and object out anew and compiles its functions again. Its code is
-compiled again in place of the one it was. Each object the program holds
-stays where it is: its environment, which only the object points at, is
+compiled again in place of the one it was. `NAME-new` says each object it
+makes, and `NAME-free` each it gives back (`live.rt/closure-made!`), and the
+edit goes through every object of the closure, whatever holds it, a global,
+a map, or only a thread's local (`NAME--again-S`, `live.rt/closures-again!`):
+each stays where it is, its environment, which only the object points at, is
 built again once in memory of the size it takes now, the memory it had given
-back, and the object is pointed at it and at the code as it is now (the
-impls of `live.rt/Reshape` and `live.rt/Repoint` for `(ptr NAME)`, and
-`live.rt/closure-again!`). What an environment holds is walked as a global's
-value is. Two things refuse such an edit, `not-implemented`, as the code
+back, and the object is pointed at it and at the code as it is now. What an
+environment holds is surveyed and walked as a global's value is. A pointer to
+an object a thread keeps between regions is not warned of as carried. An
+object given back other than by `NAME-free` (an `alloc/destroy` of it) stays
+among the closure's objects, and an edit to its types would touch memory that
+is no longer its: give closures back with `NAME-free`. Two things refuse such an edit, `not-implemented`, as the code
 they hold or give is compiled once for the types as they were: a function of
 the program's that reads an object's `code` itself, when the edit lays out
 anew a type the closure's parameters or return hold (the compiler's
