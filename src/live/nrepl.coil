@@ -62,6 +62,7 @@
    ; who is told when the edit has to wait
    (editing (ptr Connection))
    (editing-id (slice u8))
+
    (editing-session (slice u8))
    ; the expressions that have run and whose functions are still defined, as
    ; their module and name alternately: the next submission to a module
@@ -478,6 +479,7 @@
     (unless (.answered run)
       (let [(mut reply) (reply-to a (.id run))]
         (reply-session! (mut reply) (.session run))
+        (reply-string! (mut reply) "err" "live: the expression was stopped, as its client asked: its defers did not run, so what it locked is locked still, and what it would have given back is not\n")
         (reply-status-2! (mut reply) "interrupted" "done")
         (let [bytes (reply-finish! (mut reply))]
           (send! (.connection run) bytes)
@@ -495,14 +497,20 @@
   (let [s (server)
         (mut found) false]
     (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+    ; ids are the client's own: an expression of this connection, and of its
+    ; session when the request names one (research round 24)
     (for [i 0 (len (.runs s))]
       (let [run (get (.runs s) i)]
         (when (and (not (load found))
+                   (= (primitive/cast i64 (.connection run)) (primitive/cast i64 c))
                    (= (.id run) (.interrupt-id request))
+                   (or (= (len (.session request)) 0) (= (.session run) (.session request)))
                    (rt/interrupt! (primitive/cast (ptr i8) run)))
           (set! found true)
           0)))
     (must "live.nrepl: the session's lock could not be released" (unlock! (field s lock)))
+    ; an edit is not among them: it lands whole or not at all, and the
+    ; connection reads its next request, an interrupt, once it has
     (done! c request (if (load found) "done" "interrupt-id-mismatch"))))
 
 ;;; What RUN, an expression, holds once it has run or been stopped: its

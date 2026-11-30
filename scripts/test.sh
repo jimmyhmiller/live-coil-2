@@ -151,6 +151,11 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/interrupt_more.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # An expression that calls a paused function is answered `paused`, not left
 # waiting; a thread of the program still waits.
 if [ $# = 0 ]; then

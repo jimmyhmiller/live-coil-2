@@ -240,8 +240,32 @@
   `(defn* ~name [(~out (ptr StrBuf))] (-> i64)
      (let [took (rt/alone-begin!)]
        (defer (rt/alone-end! took))
-       ~body
+       ~(with-interrupt-points body)
        0)))
+
+;;; F, an expression's own code, with each turn of its loops (`loop`, `for`,
+;;; `while`) beginning where nREPL's interrupt stops it (`live.rt/interrupt-
+;;; point!`), as a call of a live function does: one that loops calling none
+;;; stops too (research round 24).
+(defn with-interrupt-points [(f Code)] (-> Code)
+  (if (not (primitive/code-list? f))
+      f
+      (let [out (primitive/code-list-new)
+            head (if (> (primitive/code-count f) 0) (primitive/code-source (primitive/code-nth f 0)) "")
+            ; where the body of each turn begins
+            at (cond (= head "loop") 1
+                     (and (= head "for") (>= (primitive/code-count f) 2)) 2
+                     (and (= head "while") (>= (primitive/code-count f) 2)) 2
+                     :else -1)]
+        (for [i 0 (primitive/code-count f)]
+          (when (= i at)
+            (primitive/code-list-push! out `(rt/interrupt-point!))
+            0)
+          (primitive/code-list-push! out (with-interrupt-points (primitive/code-nth f i))))
+        (when (= at (primitive/code-count f))
+          (primitive/code-list-push! out `(rt/interrupt-point!))
+          0)
+        (primitive/code-list-like f (primitive/code-list-done out)))))
 
 ;;; What a printer `expression-printer` made calls, through `live`, which every
 ;;; submission imports: TEXT as it is, a value as `{}` and as `{:?}` print

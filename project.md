@@ -668,14 +668,24 @@ what a thread inside its region waits for. An edit does not land under it,
 but it runs alongside the program's threads, and what it writes may race
 theirs (research round 22). What it answers is dropped.
 
-nREPL's `interrupt`, with the id of an expression that runs still, stops it
-(research round 23): at its next call of a live function, or as it waits on a
-paused one, it lets go of what it has of the program and its region, its
-client is answered `interrupted`, and its thread ends; its defers do not run,
-as nREPL's do not on the JVM. An edit that waits behind an expression says
-which it is (`the expression sent as `N``) and for how long, and that an
-interrupt stops it. An interrupt of an id nothing runs is answered
-`interrupt-id-mismatch`.
+nREPL's `interrupt`, with the id of an expression its own connection sent
+that runs still, stops it (research rounds 23 and 24): ids are a client's own,
+so one of another connection's is a mismatch. It stops at its next call of a
+live function, at a turn of a loop of its own code (`loop`, `for`, `while`,
+each turn of which begins with `live.rt/interrupt-point!`), as it waits on a
+paused function, or, sent while it waits for the program, before it runs
+anything. It lets go of what it has of the program and its region, its client
+is answered `interrupted`, and its thread ends. Its defers do not run (Coil
+does not unwind a thread, as the JVM's `ThreadDeath` does): the reply says
+so, as what it locked is locked still, and an edit that waits on a thread
+held in its region says which expression was stopped. A loop in a function of
+the program that calls no live function, and a `live/blocking` call, are not
+cut short: they stop once they make a live call or return. An edit is not
+interrupted: it lands whole, and its connection reads an interrupt sent after
+it once it has. An interrupt sent while its expression still compiles finds
+nothing yet. An edit that waits behind an expression says which it is (`the
+expression sent as `N``) and for how long. An interrupt of an id nothing runs
+is answered `interrupt-id-mismatch`.
 
 An edit that gives a paused function another signature, while a thread waits
 on it, is refused as `old-code-in-use` (`live.rt/strands?`; research round

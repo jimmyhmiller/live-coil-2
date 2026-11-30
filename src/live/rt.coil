@@ -146,6 +146,7 @@
         set-stop!
         set-end!
         interrupt!
+        interrupt-point!
         running!
         last-report
         held
@@ -347,8 +348,11 @@
    ; or null
    (stop (ptr i8))
    ; what answers the client of an expression it asked to be stopped, and
-   ; ends its thread (`interrupt!`), or null
+   ; ends its thread (`interrupt!`), or null; and the last such expression,
+   ; and when it was stopped: what it locked is locked still
    (end (ptr i8))
+   (stopped (slice u8))
+   (stopped-at i64)
    ; where the program's own code is loaded: what tells its functions from
    ; the system's
    (image i64)])
@@ -605,6 +609,9 @@
     (set! (.running m) (primitive/cast (ptr i8) 0))
     (set! (.expression m) (primitive/cast (ptr i8) 0))
     (set! (.interrupted m) false)
+    (when (> (len (.stopped g)) 0) (alloc/free (alloc/malloc-allocator) (.stopped g)) 0)
+    (set! (.stopped g) (kept-text (.label m)))
+    (set! (.stopped-at g) (now-ms))
     (wake! g)
     (unlock-gate! g)
     (when (!= (primitive/cast i64 (.end g)) 0)
@@ -1047,7 +1054,7 @@
               (push-str! (mut out) (.label om))
               (push-str! (mut out) " has had the program to itself for ")
               (push-i64! (mut out) (- now (.entered om)))
-              (push-str! (mut out) " ms; nREPL's interrupt stops it")
+              (push-str! (mut out) " ms; nREPL's interrupt stops it at its next call of a live function, or turn of a loop of its own")
               0)
             (do
               (push-str! (mut out)
@@ -1065,7 +1072,7 @@
                 (push-str! (mut out) (.label m))
                 (push-str! (mut out) ", which waited on a paused function and goes on inside a region, has been in it for ")
                 (push-i64! (mut out) (- now (.entered m)))
-                (push-str! (mut out) " ms; nREPL's interrupt stops it")
+                (push-str! (mut out) " ms; nREPL's interrupt stops it at its next call of a live function, or turn of a loop of its own")
                 0)
               (do
                 (push-str! (mut out) "\n  a thread has been inside (live/steady) at ")
@@ -1101,6 +1108,14 @@
           (push-str! (mut out)
                      ": the edit lays out anew what that holds, and waits for the thread to come back and leave its region")
           0)))
+    ; a thread held in its region by what a stopped expression left locked
+    (when (and (> (len (.stopped g)) 0) (> (.inside g) 0))
+      (push-str! (mut out) "\n  ")
+      (push-str! (mut out) (.stopped g))
+      (push-str! (mut out) " was interrupted ")
+      (push-i64! (mut out) (- now (.stopped-at g)))
+      (push-str! (mut out) " ms ago, and its defers did not run: what it locked is locked still, and a thread that waits on that inside its region waits for good")
+      0)
     (push-str! (mut out) "\n")
     (let [text (finish! (mut out))
           told
@@ -1484,7 +1499,22 @@
                 (lock-gate! g)
                 (alone! g self true false)
                 (unlock-gate! g)
+                ; one its client asked to be stopped while it waited for the
+                ; program runs nothing (research round 24)
+                (when (.interrupted m) (end-expression! g m) 0)
                 true))))))
+
+;;; A turn of a loop of an expression a client sent (`expression-into`): one
+;;; its client asked to be stopped stops here, as at a call of a live
+;;; function (research round 24).
+(defn interrupt-point! [] (-> i64)
+  (let [found (key-get (.key (gate)))]
+    (when (!= (primitive/cast i64 found) 0)
+      (let [m (primitive/cast (ptr Member) found)]
+        (when (.interrupted m) (end-expression! (ready-gate) m) 0)
+        0)
+      0)
+    0))
 
 (defn alone-end! [(took bool)] (-> i64)
   (let [g (gate)]
@@ -3046,9 +3076,17 @@
                                 (for [u 0 (len (.unreached w))]
                                   (when (= (get (.unreached w) u) (.key km)) (set! said true) 0))
                                 (not (load said))))
-                     (push-str! (mut b) "a pointer to a ")
-                     (push-str! (mut b) (.name f))
-                     (push-str! (mut b) (if (= (.depth kd) 0) " whose keys are of " ", to a map whose keys are of "))
+                     (if (= (.depth kd) 0)
+                         (do
+                           (push-str! (mut b) "a pointer to a ")
+                           (push-str! (mut b) (.name f))
+                           (push-str! (mut b) " whose keys are of ")
+                           0)
+                         (do
+                           (push-str! (mut b) "a pointer to a pointer, ")
+                           (push-i64! (mut b) (+ (.depth kd) 1))
+                           (push-str! (mut b) " deep, to a map whose keys are of ")
+                           0))
                      (push-str! (mut b) (.key-name km))
                      (push-str! (mut b) ", which the edit lays out anew, in memory live does not build again: a map finds a key by its bytes and its hash, and live does not build its entries again. Say how in a (live/migrate …) of the edit that builds the map again from `")
                      (push-str! (mut b) (.root f))

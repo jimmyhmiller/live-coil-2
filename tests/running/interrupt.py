@@ -134,9 +134,11 @@ def main() -> int:
             check("an edit waits behind it, saying which expression it is",
                   reply is None and f"the expression sent as `{spinning}`" in notes
                   and "nREPL's interrupt stops it" in notes, f"{reply} {notes}")
-            interrupted = nrepl.Client(port, timeout=60)
-            r = interrupted.request(op="interrupt", **{"interrupt-id": spinning})
-            check("an interrupt of it is done", r.get("status") == ["done"], str(r))
+            # on the connection that sent it, as an nREPL client sends it: ids
+            # are a client's own (research round 24)
+            stop = client.send(op="interrupt", **{"interrupt-id": spinning})
+            r, _ = until_reply(client, stop, 20)
+            check("an interrupt of it is done", r is not None and r.get("status") == ["done"], str(r))
             reply, _ = until_reply(client, spinning, 20)
             check("and its client is answered `interrupted`",
                   reply is not None and "interrupted" in reply.get("status", []), str(reply))
@@ -160,15 +162,20 @@ def main() -> int:
             check("an edit waits for it, naming it and how long it has been in its region",
                   reply is None and f"the expression sent as `{resumed}`" in notes and " ms;" in notes
                   and "for 0 ms" not in notes, f"{reply} {notes}")
-            r = interrupted.request(op="interrupt", **{"interrupt-id": resumed})
-            check("an interrupt of it is done", r.get("status") == ["done"], str(r))
+            other = nrepl.Client(port, timeout=60)
+            r = other.request(op="interrupt", **{"interrupt-id": resumed})
+            check("an interrupt from another connection does not stop it",
+                  "interrupt-id-mismatch" in r.get("status", []), str(r))
+            other.close()
+            stop = client.send(op="interrupt", **{"interrupt-id": resumed})
+            r, _ = until_reply(client, stop, 20)
+            check("an interrupt of it is done", r is not None and r.get("status") == ["done"], str(r))
             reply, _ = until_reply(side, waiting, 30)
             check("the edit that waited lands", reply is not None and "(changed Other)" in reply.get("value", ""),
                   str(reply))
             first = value(client, "(ticks-now)")
             time.sleep(0.3)
             check("the program ticks", value(client, "(ticks-now)") != first, first)
-            interrupted.close()
             side.close()
             client.close()
         finally:
