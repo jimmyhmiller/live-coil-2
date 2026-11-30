@@ -72,6 +72,7 @@
         Root
         cell-address
         relay-from!
+        refill!
         stood-aside?
         forget-landing!
         landed-clear?
@@ -2379,6 +2380,10 @@
 (deftrait Root [Self]
   (cell-address [(self Self)] (-> (ptr u8)))
   (relay-from! [(self Self) (was (ptr u8))] (-> i64))
+  ;; SELF, a global defined again after an edit deleted it, holds what FROM,
+  ;; its definition's value made afresh, holds: Coil gives it the storage the
+  ;; one deleted had, as it was (research round 34).
+  (refill! [(self Self) (from Self)] (-> i64))
   ;; Before the edit builds anything again: the global defined again, SELF,
   ;; is to be given what the one before it held at WAS. Say where that was, and
   ;; survey it (`Repoint`).
@@ -2391,6 +2396,8 @@
   (cell-address [(self T)] (-> (ptr u8))
     (primitive/cast (ptr u8) 0))
   (relay-from! [(self T) (was (ptr u8))] (-> i64)
+    0)
+  (refill! [(self T) (from T)] (-> i64)
     0)
   (survey-from! [(self T) (was (ptr u8))] (-> i64)
     0)
@@ -2413,6 +2420,11 @@
     (if (and (= (.mode (walk)) 1) (surveyed? (primitive/cast (ptr u8) (.cell self))))
         0
         (repoint! (Of [T]) (primitive/cast (ptr u8) (.cell self)))))
+  (refill! [(self (Var T)) (from (Var T))] (-> i64)
+    (mem/copy (primitive/cast (ptr u8) (.cell self))
+              (primitive/cast (ptr u8) (.cell from))
+              (primitive/cast i64 (primitive/sizeof T)))
+    0)
   (relay-from! [(self (Var T)) (was (ptr u8))] (-> i64)
     (cond (= (primitive/cast i64 was) 0) 0
           (!= (primitive/cast i64 was) (primitive/cast i64 (.cell self)))

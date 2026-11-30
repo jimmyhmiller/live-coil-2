@@ -1,0 +1,80 @@
+; `(live/delete NAME)` of a global or a constant, as a sync sends when the file no longer
+; has it: the name goes, and a function that reads it is paused, as one that calls a
+; deleted function is. What was made from it (a type, a global, another constant, a
+; declaration) is refused, unless the edit defines that again or deletes it too
+; (research round 34). A global defined again after it was deleted holds what its new
+; definition says, and what was paused for want of it is compiled again.
+
+;;@ scenario delete-values.global: a global deleted pauses the function that reads it
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(def counter (var-static i64 41))
+(defn uses-counter [] (-> i64) (primitive/load (.cell counter)))
+(defn other [] (-> i64) 3)
+;;@ expect (uses-counter) = 41
+;;@ edit
+(module app)
+(live/delete counter)
+;;@ reports (deleted counter)
+;;@ reports (paused uses-counter
+;;@ expect (other) = 3
+;;@ edit
+(module app)
+(def counter (var-static i64 9))
+;;@ reports (defined counter)
+;;@ reports (recompiled uses-counter)
+;;@ expect (uses-counter) = 9
+
+;;@ scenario delete-values.constant: a constant deleted pauses the function that reads it
+;;@ edit
+(module app) (import "live")
+(const K 7)
+(defn uses-k [] (-> i64) (* K 2))
+;;@ expect (uses-k) = 14
+;;@ edit
+(module app)
+(live/delete K)
+;;@ reports (deleted K)
+;;@ reports (paused uses-k
+;;@ edit
+(module app)
+(const K 3)
+;;@ reports (defined K)
+;;@ expect (uses-k) = 6
+
+;;@ scenario delete-values.function-again: a function deleted and defined again: what it paused goes on
+;;@ edit
+(module app) (import "live")
+(defn helper [] (-> i64) 10)
+(defn uses-helper [] (-> i64) (+ (helper) 1))
+;;@ edit
+(module app)
+(live/delete helper)
+;;@ reports (paused uses-helper
+;;@ edit
+(module app)
+(defn helper [] (-> i64) 20)
+;;@ reports (defined helper)
+;;@ expect (uses-helper) = 21
+
+;;@ scenario delete-values.made-from: a constant a global was made from is not deleted alone
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(const K 7)
+(def g (var-static i64 K))
+(defn g-now [] (-> i64) (primitive/load (.cell g)))
+;;@ reject `app.g`, a global, was made from `K`
+(module app)
+(live/delete K)
+;;@ edit
+(module app)
+(live/delete K)
+(live/delete g)
+(defn g-now [] (-> i64) 1)
+;;@ reports (deleted K)
+;;@ reports (deleted g)
+;;@ expect (g-now) = 1

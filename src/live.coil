@@ -400,6 +400,11 @@
 (defn state-types [(state Code)] (-> Code)
   (if (> (primitive/code-count state) 3) (primitive/code-nth state 3) `()))
 
+;;; What an edit deleted and none has defined again, each `(MODULE NAME
+;;; KIND)` (`deleted!`).
+(defn state-deleted [(state Code)] (-> Code)
+  (if (> (primitive/code-count state) 4) (primitive/code-nth state 4) `()))
+
 ;;; The impls and derives of the program as written, each `(MODULE FORM)`: what
 ;;; is declared again for a struct that changes.
 (defn state-forms [(state Code)] (-> Code)
@@ -1211,6 +1216,10 @@
    ; the program's live types and the impls and derives it has as written
    (types (ptr Records))
    (kept (ptr Records))
+   ; what an edit deleted, each `(MODULE NAME KIND)` by key (`deleted!`): a
+   ; global defined again is given its value afresh (`refill!` of
+   ; `live.rt/Root`), and what was paused is checked again (`readers-again!`)
+   (deleted (ptr Records))
    ; how many functions this submission has had to compile again so far
    (compiled (ptr i64))
    ; the structs this submission changes, by qualified name
@@ -1317,6 +1326,7 @@
     :elsewhere (.elsewhere l)
     :types (.types l)
     :kept (.kept l)
+    :deleted (.deleted l)
     :compiled (.compiled l)
     :changed (.changed l)
     :reordered (.reordered l)
@@ -1454,7 +1464,16 @@
                            (target Code)
                            (self Code)
                            (names (ptr (ArrayList (slice u8))))] (-> i64)
-  (let [dependents (dependent-entries entries target)]
+  (recheck-entries! l entries (dependent-entries entries target) self names))
+
+;;; Add DEPENDENTS, entries of the table, to the submission again from their
+;;; accepted source, as `recheck-dependents!` says.
+(defn recheck-entries! [(l (ptr Lowering))
+                        (entries (ptr Table))
+                        (dependents Code)
+                        (self Code)
+                        (names (ptr (ArrayList (slice u8))))] (-> i64)
+  (let []
     (for [d 0 (primitive/code-count dependents)]
       (let [e (primitive/code-nth dependents d)
             key (entry-name e)
@@ -1573,6 +1592,9 @@
             (push! (.retyped l) (primitive/code-source (qualified module name)))
             (constants-again-of! l entries name (qualified module name) (no-types) true)
             0)
+          ; defined again after an edit deleted it: what that paused is
+          ; checked again (research round 34)
+          (unless (entry? known) (readers-again! l entries name) 0)
           (primitive/code-list-push! (.report l)
                                      (if (entry? known)
                                          `(retyped ~name)
@@ -1608,16 +1630,20 @@
     (primitive/code-list-push! (.report l) `(migrated))
     0))
 
-(defn lower-deletion! [(l (ptr Lowering)) (entries (ptr Table)) (f Code)] (-> i64)
+(defn lower-deletion! [(l (ptr Lowering)) (entries (ptr Table)) (f Code) (m Code)] (-> i64)
   (let [name (primitive/code-nth f 1)
         known (entry-of entries (.module l) name)
         type (records-get (.types l) (key-of (.module l) name))]
     (cond (and (entry? type) (trait-form? (primitive/code-nth type 2)))
             (delete-trait! l entries name)
+          (entry? (records-get (.roots l) (key-of (.module l) name)))
+            (delete-value! l entries f m (key-of (.module l) name) false)
+          (entry? (records-get (.roots l) (primitive/code-str "const " (key-of (.module l) name))))
+            (delete-value! l entries f m (primitive/code-str "const " (key-of (.module l) name)) true)
           (not (entry? known))
         (do
           (primitive/report f
-                            "live/delete: this module has no live function or trait by that name")
+                            "live/delete: this module has no live function, trait, global or constant by that name")
           0)
           :else
         (do
@@ -1630,9 +1656,109 @@
                                name
                                (no-types))
           (primitive/code-list-push! (.report l) `(deleted ~name))
+          (deleted! l name "defn")
           (entries-put! entries (.module l) name `())
           0)))
   0)
+
+;;; NAME, of L's module, is defined. When an edit deleted it, what that paused
+;;; may typecheck again: each paused function is compiled again from its
+;;; source, and one that typechecks now is no longer paused (research round
+;;; 34). The compiler cannot name the readers of a name the program does not
+;;; have yet, so every paused function is.
+(defn readers-again! [(l (ptr Lowering)) (entries (ptr Table)) (name Code)] (-> i64)
+  (when (entry? (records-get (.deleted l) (key-of (.module l) name)))
+    (records-put! (.deleted l) (key-of (.module l) name) `())
+    (let [paused (state-paused (primitive/code-session-state (empty-state)))
+          again (primitive/code-list-new)]
+      (for [i 0 (primitive/code-count paused)]
+        (let [p (primitive/code-nth paused i)
+              e (entry-of entries (primitive/code-nth p 0) (primitive/code-nth p 1))]
+          (when (entry? e) (primitive/code-list-push! again e) 0)))
+      (recheck-entries! l entries (primitive/code-list-done again) name (no-types)))
+    0)
+  0)
+
+;;; NAME of L's module, KIND (`def`, `const`, `defn`), is deleted: remembered,
+;;; for when it is defined again (`readers-again!`).
+(defn deleted! [(l (ptr Lowering)) (name Code) (kind (slice u8))] (-> i64)
+  (records-put! (.deleted l) (key-of (.module l) name)
+                `(~(.module l) ~name ~(primitive/code-nth `(~kind) 0)))
+  0)
+
+;;; Whether M, a module of the submission, defines NAME again or deletes it.
+(defn module-touches? [(m Code) (name (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (for [i 1 (primitive/code-count m)]
+      (let [g (primitive/code-nth m i)]
+        (when (and (primitive/code-list? g)
+                   (>= (primitive/code-count g) 2)
+                   (primitive/code-sym? (primitive/code-nth g 0))
+                   (primitive/code-sym? (primitive/code-nth g 1))
+                   (or (delete-form? g)
+                       (starts-with (primitive/code-source (primitive/code-nth g 0)) "def")
+                       (= (primitive/code-source (primitive/code-nth g 0)) "const"))
+                   (= (primitive/code-source (primitive/code-nth g 1)) name))
+          (set! found true)
+          0)))
+    (load found)))
+
+;;; Lower F, `(live/delete NAME)` of the global or constant NAME of L's module
+;;; (KEY its record among the roots), the form of the module M: the name goes,
+;;; and a function that reads it no longer typechecks, and is paused, as one
+;;; that calls a function deleted is. Its cell, of a global, stays as it was:
+;;; what it holds is no longer walked, as nothing compiled after reads it. A
+;;; type, a global, another constant or a declaration made from it (the
+;;; compiler's dependents, `made-from-constant`) cannot be taken from under
+;;; what holds or calls it: the deletion is refused unless M defines that
+;;; again or deletes it too (research round 34).
+(defn delete-value! [(l (ptr Lowering)) (entries (ptr Table)) (f Code) (m Code)
+                     (key (slice u8)) (constant bool)] (-> i64)
+  (let [name (primitive/code-nth f 1)
+        target (qualified (.module l) name)
+        known (records-get (.roots l) key)
+        owners (match (meta/dependents target)
+                 (primitive/Answer [records] records)
+                 (primitive/NotInProgram [] `())
+                 (primitive/NoProgram [] `()))
+        (mut refused) false]
+    (for [i 0 (primitive/code-count owners)]
+      (let [record (primitive/code-nth owners i)
+            owner (primitive/code-nth record 0)
+            kind (made-from-constant record)]
+        (when (and (not (load refused))
+                   (> (len kind) 0)
+                   ; one of the module M is of, which M defines again or deletes
+                   (not (and (= (primitive/code-source owner)
+                                (primitive/code-str (primitive/code-source (.module l)) "." (last-part (primitive/code-source owner))))
+                             (module-touches? m (last-part (primitive/code-source owner))))))
+          (set! refused true)
+          (primitive/report f
+                            (primitive/code-str "live/delete: `"
+                                                (primitive/code-source owner)
+                                                "`, a "
+                                                kind
+                                                ", was made from `"
+                                                (primitive/code-source name)
+                                                "`, and would be left without it: define it again without `"
+                                                (primitive/code-source name)
+                                                "`, or delete it, in the same edit"))
+          0)))
+    (unless (load refused)
+      (primitive/code-list-push! (.out l) (if constant `(retire-const ~name) `(retire-def ~name)))
+      (unless constant
+        ; the function that answers its cell goes when the edit has landed,
+        ; and the module's walk is written again without it
+        (primitive/code-list-push! (.leftovers l) `(~(.module l) defn ~(primitive/code-nth known 2)))
+        (set! (.handled l) (primitive/code-str "walk " (primitive/code-source (.module l))) 1)
+        0)
+      (deleted! l name (if constant "const" "def"))
+      (records-put! (.roots l) key `())
+      (recheck-dependents! l entries target name (no-types))
+      (recheck-through-fixed! l entries target name (no-types))
+      (primitive/code-list-push! (.report l) `(deleted ~name))
+      0)
+    0))
 
 ;;; The entries that are methods of the impl F.
 (defn impl-entries [(t (ptr Table)) (module Code) (f Code)] (-> Code)
@@ -3358,7 +3484,25 @@
           :else
             (do
               (primitive/code-list-push! (.out l) f)
-              (define-root! l name f)))))
+              (define-root! l name f)
+              ; one an edit deleted is given the storage it had, as it was:
+              ; it holds what this definition says, made afresh
+              ; (`(def NAME--afreshN VALUE)` in its module, which goes once the
+              ; edit has landed)
+              (when (and (entry? (records-get (.deleted l) (key-of (.module l) name)))
+                         (= (primitive/code-str (primitive/code-nth (records-get (.deleted l) (key-of (.module l) name)) 2)) "def"))
+                (let [afresh (numbered name "--afresh")]
+                  (primitive/code-list-push! (.report l) `(defined ~name))
+                  (primitive/code-list-push! (.out l) `(def ~afresh ~(primitive/code-nth f 2)))
+                  (primitive/code-list-push! (.leftovers l) `(~(.module l) def ~afresh))
+                  (primitive/code-list-push! (.relays l)
+                                             `(rt/refill! ~(primitive/datum->syntax name
+                                                                                  (primitive/code-source (qualified (.module l) name)))
+                                                          ~(primitive/datum->syntax name
+                                                                                  (primitive/code-source (qualified (.module l) afresh)))))
+                  0))
+              (readers-again! l entries name)
+              0))))
 
 ;;; The globals of the program that depend on the type TARGET, a qualified
 ;;; symbol, which this edit lays out anew, are defined again from their
@@ -5300,6 +5444,7 @@
               (primitive/code-list-push! (.out l) f)
               (records-put! (.roots l) key `(~(.module l) ~name () ~f))
               (primitive/code-list-push! (.report l) `(defined ~name))
+              (readers-again! l entries name)
               0)
           (and (entry? known) (same-text? (primitive/code-nth known 3) f) (stale-const? known))
             ; computed with a function as it was, sent again: computed again
@@ -5511,6 +5656,7 @@
                     (elsewhere CodeBuilder)
                     (types (ptr Records))
                     (kept (ptr Records))
+                    (deleted (ptr Records))
                     (roots (ptr Records))
                     (compiled (ptr i64))
                     (changed (ptr (ArrayList (slice u8))))
@@ -5544,6 +5690,7 @@
             :elsewhere elsewhere
             :types types
             :kept kept
+            :deleted deleted
             :compiled compiled
             :changed changed
             :reordered reordered
@@ -5591,7 +5738,7 @@
     (for [i 1 (primitive/code-count m)]
       (let [f (primitive/code-nth m i)]
         (cond (commit-entry? f) 0
-              (delete-form? f) (lower-deletion! (mut l) entries f)
+              (delete-form? f) (lower-deletion! (mut l) entries f m)
               (migrate-form? f) (lower-migration! (mut l) f i)
               (and (primitive/code-list? f)
                    (= (primitive/code-count f) 2)
@@ -6571,6 +6718,7 @@
               (mut compiled) 0
               (mut types) (records-new)
               (mut kept) (records-new)
+              (mut deleted) (records-new)
               (mut changed) (ArrayList::new [(slice u8)] (malloc-allocator))
               (mut reordered) (ArrayList::new [(slice u8)] (malloc-allocator))
               (mut retyped) (ArrayList::new [(slice u8)] (malloc-allocator))
@@ -6588,6 +6736,9 @@
               (records-put! (mut types)
                             (key-of (primitive/code-nth t 0) (primitive/code-nth t 1))
                             t)))
+          (for [i 0 (primitive/code-count (state-deleted state))]
+            (let [d (primitive/code-nth (state-deleted state) i)]
+              (records-put! (mut deleted) (key-of (primitive/code-nth d 0) (primitive/code-nth d 1)) d)))
           (for [i 0 (primitive/code-count (state-roots state))]
             (let [r (primitive/code-nth (state-roots state) i)]
               ; a constant is kept under a key of its own (`lower-const!`)
@@ -6710,6 +6861,7 @@
                                         elsewhere
                                         (mut types)
                                         (mut kept)
+                                        (mut deleted)
                                         (mut roots)
                                         (mut compiled)
                                         (mut changed)
@@ -6735,6 +6887,7 @@
                                            `(~module
                                                ~(cond (= kind "struct") `(retire-struct ~name)
                                                       (= kind "sum") `(retire-sum ~name)
+                                                      (= kind "def") `(retire-def ~name)
                                                       :else `(retire-defn ~name)))))))
           ; each module whose globals this submission defines or defines again
           ; has its walker written again
@@ -6760,8 +6913,7 @@
           (primitive/code-session-stage! `(~(table-entries (mut table)) ~(primitive/code-list-done recheck)
                                              ~(primitive/code-list-done report)
                                              ~(records-list (mut types))
-                                             ; unused: a list an earlier version kept
-                                             ()
+                                             ~(records-list (mut deleted))
                                              ~(records-list (mut kept))
                                              ~(records-list (mut roots))
                                              ~(if (wholly? modules) `(whole) `())

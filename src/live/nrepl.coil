@@ -1410,14 +1410,26 @@
    (plan files/Plan)
    (out (ArrayList bool))
    (out-deletes (ArrayList bool))
+   ; for each delete left out for a diagnostic of its own, the diagnostic;
+   ; "" for one left out with the rest of a submission that did not compile
+   (delete-whys (ArrayList (slice u8)))
    ; for each touched form left out, whether it was left out with the rest of
    ; a submission that did not compile, with no diagnostic of its own
    (with-rest (ArrayList bool))])
+
+;;; N empty diagnostics, one for each delete of a plan.
+(defn blank-whys [(a (dyn Allocator)) (n i64)] (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] a)]
+    (for [i 0 n] (push! (mut out) ""))
+    (load out)))
 
 (defn part-free! [(a (dyn Allocator)) (p (ptr Part))] (-> i64)
   (files/plan-free! a (field p plan))
   (free! (field p out))
   (free! (field p out-deletes))
+  (for [i 0 (len (.delete-whys p))]
+    (when (> (len (get (.delete-whys p) i)) 0) (alloc/free a (get (.delete-whys p) i)) 0))
+  (free! (field p delete-whys))
   (free! (field p with-rest))
   0)
 
@@ -1517,6 +1529,7 @@
                               (for [x 0 (len (.deletes p))] (push! (mut out-deletes) false))
                               (push! parts (Part :file fi :plan p :out (load out)
                                                  :out-deletes (load out-deletes)
+                                                 :delete-whys (blank-whys a (len (.deletes p)))
                                                  :with-rest (load with-rest)))
                               (push! texts text)
                               (push! whys (load why))
@@ -1649,6 +1662,17 @@
                              (files/Impl [] true)
                              (files/Other [] (not (starts-with text "(live/")))
                              (_ false))]
+            ; a definition a file has that an eval deletes: the file's
+            ; tracker forgets it, and the next sync sends it again (research
+            ; round 34)
+            (when (starts-with text "(live/delete ")
+              (let [name (trim (subslice text (len "(live/delete ") (- (len text) 1)))]
+                (for [k 0 (len (.files s))]
+                  (let [file (elem (mut (.files s)) k)]
+                    (when (= (.module (.tracked file)) ns)
+                      (files/forget! a (field file tracked) name)
+                      0))))
+              0)
             (when definition
               ; a definition sent again replaces what was sent of it before
               (when (> (len (.key f)) 0) (undrift! s a ns (.key f)) 0)
@@ -1871,6 +1895,7 @@
                       (for [k 0 (len (.deletes plan))] (push! (mut out-deletes) false))
                       (push! (mut parts) (Part :file i :plan plan :out (load out)
                                                :out-deletes (load out-deletes)
+                                               :delete-whys (blank-whys a (len (.deletes plan)))
                                                :with-rest (load with-rest)))
                       (push! (mut texts) text)
                       (push! (mut whys) (load why))
@@ -2101,6 +2126,10 @@
                                             (set! blamed (+ (load blamed) 1))
                                             0)
                                           (set! (field part out-deletes) (.delete item) true)
+                                          (let [old (get (.delete-whys part) (.delete item))]
+                                            (when (> (len old) 0) (alloc/free a old) 0)
+                                            (set! (field part delete-whys) (.delete item)
+                                                  (copy (jit/jit-diagnostic-text (field s session) d))))
                                           0))))
                                   0))))))
                       (when (= (load blamed) 0)
@@ -2191,6 +2220,14 @@
                 (push-quoted! (mut st) (get (get whys k) i))
                 (push-str! (mut st) ")"))
               0))
+          (for [i 0 (len (.deletes (.plan part)))]
+            (when (and (get (.out-deletes part) i) (> (len (get (.delete-whys part) i)) 0))
+              (push-str! (mut st) " (pending-delete ")
+              (push-quoted! (mut st) (get (.deletes (.plan part)) i))
+              (push-str! (mut st) " ")
+              (push-quoted! (mut st) (get (.delete-whys part) i))
+              (push-str! (mut st) ")")
+              0))
           (for [i 0 (len (.kept (.plan part)))]
             (push-str! (mut st) " (kept ")
             (push-quoted! (mut st) (files/tracked-text (field f tracked) (get (.kept (.plan part)) i)))
@@ -2229,6 +2266,30 @@
                     (push-str! (mut report) " ")
                     (push-quoted! (mut report) (get (get whys k) i))
                     (push-str! (mut report) ")")
+                    0)))
+            0))
+        ; a definition the file no longer has that the program could not
+        ; delete: it still has it (research round 34)
+        (for [i 0 (len (.deletes (.plan part)))]
+          (when (get (.out-deletes part) i)
+            (let [name (get (.deletes (.plan part)) i)
+                  why (get (.delete-whys part) i)]
+              (if (> (len why) 0)
+                  (do
+                    (open-record! (mut report) "(pending-delete ")
+                    (push-quoted! (mut report) (.path f))
+                    (push-str! (mut report) " ")
+                    (push-quoted! (mut report) name)
+                    (push-str! (mut report) " ")
+                    (push-quoted! (mut report) why)
+                    (push-str! (mut report) ")")
+                    0)
+                  (do
+                    (open-record! (mut rest) "(with-rest ")
+                    (push-quoted! (mut rest) (.path f))
+                    (push-str! (mut rest) " 0 ")
+                    (push-quoted! (mut rest) name)
+                    (push-str! (mut rest) ")")
                     0)))
             0))
         (for [i 0 (len (.kept (.plan part)))]

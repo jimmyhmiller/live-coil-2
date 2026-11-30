@@ -574,6 +574,20 @@ for its value, `(mut (coil.var.Var i64))`, kept with the global's record. One
 whose type stays keeps what it held, a struct the edit lays out anew
 included.
 
+`(live/delete NAME)` deletes a global or a constant too, as a sync sends it
+when the file no longer has one (research round 34): the name goes, and a
+function that reads it is paused. A deleted global's cell is no longer
+walked. A type, global, constant or declaration made from it refuses the
+delete, unless the same edit defines that again or deletes it. Sync reports
+a delete that did not land as `(pending-delete FILE NAME WHY)`, and the
+`live` CLI counts it as a problem. What an edit deleted is remembered in the
+state (slot 4). When it is defined again, the program's paused functions are
+compiled again, and those that now typecheck go on. A global defined again
+gets the storage it had (Coil keeps a name's `alloc-static` storage), so its
+cell is overwritten with its new definition's value, made in a
+`NAME--afreshN` def. A definition that an eval deletes and a file still has
+is forgotten by the file's tracker, so the next sync sends it again.
+
 An edit whose globals defined again each change type, and that changes no
 type, lays nothing out anew: each such global gets a cell of its own and the
 one it had stays as it was. It does not wait for threads parked on paused

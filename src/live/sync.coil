@@ -40,6 +40,7 @@
         tracked-free!
         tracked-count
         tracked-text
+        forget!
         Plan
         plan
         plan-free!
@@ -604,6 +605,23 @@
               (set! (mut (.matched p)) (load k) (get (.matched p) last))
               (pop! (mut (.had t)))
               (pop! (mut (.matched p)))
+              0)
+            (set! k (+ (load k) 1)))))
+    0))
+
+;;; The program no longer has the definition KEY that T has of its file: an
+;;; eval deleted it. T forgets it, so the file's form of it is one the program
+;;; does not have, and the next sync sends it (research round 34).
+(defn forget! [(a (dyn Allocator)) (t (ptr Tracked)) (key (slice u8))] (-> i64)
+  (let [(mut k) 0]
+    (loop
+      (when (>= (load k) (len (.had t))) (break))
+      (let [h (elem (mut (.had t)) (load k))]
+        (if (and (= (.key h) key) (match (.kind h) (Named [] true) (_ false)))
+            (let [last (- (len (.had t)) 1)]
+              (had-free! a h)
+              (set! (mut (.had t)) (load k) (get (.had t) last))
+              (pop! (mut (.had t)))
               0)
             (set! k (+ (load k) 1)))))
     0))

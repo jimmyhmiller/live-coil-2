@@ -179,6 +179,17 @@
                           (problem! (mut v) (str (load b)))
                           (problem-detail! (mut v) (arg value r 4))
                           (free! (mut b)))
+                      (= head "pending-delete")
+                        (let [(mut b) (StrBuf::new a)]
+                          (set! (.pendings v) (+ (.pendings v) 1))
+                          (push-str! (mut b) "`") (push-str! (mut b) (arg value r 2))
+                          (push-str! (mut b) "` is no longer in ") (push-str! (mut b) (shown-path a (arg value r 1)))
+                          (push-str! (mut b) (if (.holding v)
+                                                 ", but deleting it would not land, so the program would keep it:"
+                                                 ", but deleting it did not land, so the program still has it:"))
+                          (problem! (mut v) (str (load b)))
+                          (problem-detail! (mut v) (arg value r 3))
+                          (free! (mut b)))
                       (= head "paused")
                         (let [(mut b) (StrBuf::new a)]
                           (push-str! (mut b) "`") (push-str! (mut b) (arg value r 1))
