@@ -801,14 +801,26 @@ is cancelled, and its record says so (`"with the rest of its sync"` after
 the diagnostic): those are sent again once any file of that sync changes,
 since a form that was fine is not to wait on its own text (research,
 2026-11-30). `live sync --retry` (a sync request with `retry` "1") sends
-every cancelled form again. A connection's requests are served in order, and
+every cancelled form again. A cancelled form also goes again when a sync
+sends what it depends on: a definition its text names, or the one Coil's
+diagnostic says its compile-time code was running in when it was cancelled
+(the function a `comptime` ran on, fixed). It goes in an edit of the sync of
+its own, once the rest has landed, so that what it runs at compile time is
+the function as the sync gives it, not as the program had it (research
+round 40). Files held only check what they would send: such a form stays
+cancelled until they land. A connection's requests are served in order, and
 edits from several connections land in the order they take the edits' turn,
 as before; an interrupt that names no id cancels the ticket that compiles
 when it is read, never a later one. A request of the connection that waits behind another is
 taken out when interrupted, and answered `interrupted` with nothing of it
 done. An interrupt that names no id cancels whatever compiles, whoever sent
 it (the program's own watcher's sync too: `live interrupt`), and is answered
-`session-idle` when nothing compiles. Not cancelled: a C call made at
+`session-idle` when nothing compiles. An interrupt that comes while its
+request is served but compiles nothing yet, as the session adopts the
+program's state for the first request or the request waits its turn, marks
+it: each submission it makes is cancelled as it starts, and its client is
+answered `interrupted` (an interrupt that names no id marks the request the
+session adopts the state for; research round 40). Not cancelled: a C call made at
 compile time, until it returns, and Coil's own check and code generation,
 which run no program code. An edit that waits behind an expression says which it is (`the
 expression sent as `N``) and for how long. An interrupt of an id nothing runs

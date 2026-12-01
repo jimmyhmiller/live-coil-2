@@ -21,7 +21,12 @@ limited; only its client cancels it):
 - an interrupt that names no id cancels what compiles, whoever sent it, and
   is answered `session-idle` when nothing compiles;
 - an interrupt of an id nothing compiles or runs is a mismatch, and the next
-  compile is unharmed.
+  compile is unharmed;
+- an interrupt that comes while the session adopts the program's state for
+  the first request, before it compiles, cancels it as it starts: by its id,
+  and naming no id (research round 40);
+- a form cancelled because a function its `comptime` runs runs on goes again
+  when a sync sends that function fixed, and lands (research round 40).
 
     tests/running/cancel_compile.py         (compiler from $COIL, else `coil`)
 
@@ -62,6 +67,10 @@ APP = """(module app)
 (defn seed [] (-> i64) 1)
 (const S (comptime (seed)))
 (defn s-now [] (-> i64) S)
+(defn spin3 [(n i64)] (-> i64)
+  (let [(mut i) 0]
+    (loop (set! i (+ (load i) 1))))
+  n)
 
 (defn* main [] (-> i64)
   (println "serving {}" (live/start-nrepl! "127.0.0.1" 0))
@@ -130,17 +139,50 @@ def main() -> int:
         if build.returncode != 0:
             print(f"FAIL the program builds\n{build.stdout}{build.stderr}")
             return 1
-        program = subprocess.Popen([str(work / "app")], cwd=work, env=env,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        try:
+        programs = []
+
+        def start() -> int:
+            """Start the program afresh: the port it serves at."""
             port_file = work / ".nrepl-port"
-            for _ in range(200):
+            port_file.unlink(missing_ok=True)
+            programs.append(subprocess.Popen([str(work / "app")], cwd=work, env=env,
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            for _ in range(400):
                 if port_file.exists() and port_file.read_text().strip():
                     break
                 time.sleep(0.05)
-            port = int(port_file.read_text().strip())
+            return int(port_file.read_text().strip())
+
+        try:
+            # the first request: the session adopts the program's state for
+            # it before it compiles, and an interrupt of it then cancels it as
+            # it starts
+            cold = nrepl.Client(start(), timeout=60)
+            sent = cold.send(op="eval", code="(const C0 (comptime (spin 7)))", ns="app")
+            time.sleep(0.2)
+            stop = ask(cold, 20, op="interrupt", **{"interrupt-id": sent})
+            check("an interrupt of the first request, as the session adopts the program's state, is done",
+                  stop is not None and stop.get("status") == ["done"], stop)
+            reply = until_reply(cold, sent, 120)
+            check("and the request is answered `interrupted`",
+                  reply is not None and "interrupted" in reply.get("status", []), reply)
+            r = ask(cold, op="eval", code="(base)", ns="app")
+            check("and the program goes on answering", r is not None and r.get("value") == "1", r)
+            cold.close()
+            programs[-1].kill()
+            programs[-1].wait()
+
+            port = start()
             a = nrepl.Client(port, timeout=60)
             b = nrepl.Client(port, timeout=60)
+            sent = a.send(op="eval", code="(const C1 (comptime (spin 8)))", ns="app")
+            time.sleep(0.2)
+            stop = ask(b, 20, op="interrupt")
+            check("an interrupt naming no id, as the session adopts the program's state, cancels the request",
+                  stop is not None and stop.get("status") == ["done"], stop)
+            reply = until_reply(a, sent, 120)
+            check("whose client is answered `interrupted`",
+                  reply is not None and "interrupted" in reply.get("status", []), reply)
 
             def value(c, code: str) -> str:
                 r = ask(c, op="eval", code=code, ns="app")
@@ -293,11 +335,33 @@ def main() -> int:
             check("a save whose new constant runs a new function that runs on: the constant is cancelled",
                   f'(cancelled "{app}" {k2_line} "K2" ' in said and "with the rest of its sync" not in said, said)
             check("and the function, which compiles, lands", "(defined spin2)" in said, said)
+
+            # a constant cancelled as the program's own function runs on,
+            # then the function fixed: the constant goes with it, in an edit
+            # of its own once the function has landed, and is computed with
+            # the function as it is fixed. (The function is the build's: a
+            # comptime calling one an earlier eval or sync defined again
+            # kills the process, Coil's bug, coil-bugs c50yufpwa6n.)
+            app.write_text(app.read_text() + "(const K3 (comptime (spin3 4)))\n")
+            sent = a.send(op="sync")
+            stop, reply = cancelled_by(a, sent)
+            said = (reply or {}).get("value", "")
+            check("a constant whose comptime runs a function of the program that runs on is cancelled",
+                  '"K3"' in said and "(cancelled " in said, said)
+            app.write_text(app.read_text().replace(
+                "(defn spin3 [(n i64)] (-> i64)\n  (let [(mut i) 0]\n    (loop (set! i (+ (load i) 1))))\n  n)",
+                "(defn spin3 [(n i64)] (-> i64)\n  n)"))
+            r = ask(a, 60, op="sync")
+            said = (r or {}).get("value", "")
+            check("a sync that sends the function fixed sends the constant cancelled for it again, and it lands",
+                  "(redefined spin3)" in said and "(defined K3)" in said and '"K3"' not in said, said)
+            check("computed with the function as fixed", value(a, "K3") == "4", value(a, "K3"))
             a.close()
             b.close()
         finally:
-            program.kill()
-            program.wait()
+            for program in programs:
+                program.kill()
+                program.wait()
     print(f"cancel compile: {len(failures)} failed")
     return 1 if failures else 0
 

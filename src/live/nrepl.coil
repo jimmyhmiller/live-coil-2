@@ -77,6 +77,10 @@
    ; whom (`submitting!`), which an interrupt cancels (`interrupt-op!`)
    (askers (ArrayList Asker))
    (compiling Compiling)
+   ; under `runs-lock` too: while the session adopts the program's state, the
+   ; thread that has it adopt it, serving a request (`ready?`)
+   (adopting bool)
+   (adopter i64)
    ; whether a submission since the last `forget-interrupted!` was cancelled
    ; by an interrupt (`jit-cancelled?`). Under the session's lock
    (interrupted bool)
@@ -116,12 +120,16 @@
 
 ;;; A thread of the server serving a client's request: the thread
 ;;; (`thread/current-id`), the client's connection, and the request's id and
-;;; session, which are the request's while it is served.
+;;; session, which are the request's while it is served. CANCELLED: an
+;;; interrupt of the request came while it was served but compiled nothing,
+;;; adopting the program's state or waiting its turn: each submission it makes
+;;; is cancelled as it starts (research round 40).
 (defstruct Asker
   [(thread i64)
    (connection (ptr Connection))
    (id (slice u8))
-   (session (slice u8))])
+   (session (slice u8))
+   (cancelled bool)])
 
 ;;; The submission the session compiles, while it does (ACTIVE): its ticket
 ;;; (`jit-next-ticket`), and whom it is for, as an `Asker` says; CONNECTION is
@@ -222,6 +230,14 @@
           (None [] (text3 a (self-path a) ".state" ""))))
     (Err [_] (text3 a (self-path a) ".state" ""))))
 
+;;; Whether the session adopts the program's state now, on this thread, for
+;;; what an interrupt that names no id cancels (`interrupt-op!`).
+(defn adopting! [(s (ptr Server)) (now bool)] (-> i64)
+  (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
+  (set! (.adopting s) now)
+  (set! (.adopter s) (thread/current-id))
+  (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock))))
+
 ;;; Make the session and give it the program's state, once. Called with the
 ;;; server's lock held. False, with `unavailable` saying why, when it cannot.
 (defn ready? [(s (ptr Server))] (-> bool)
@@ -243,7 +259,11 @@
                   (do
                     (set! (.session s) (jit/jit-session-new a))
                     (jit/jit-session-set-quiet! (field s session) true)
-                    (if (= (jit/jit-session-adopt! (field s session) bytes) 0)
+                    (adopting! s true)
+                    (if (= (let [r (jit/jit-session-adopt! (field s session) bytes)]
+                             (adopting! s false)
+                             r)
+                           0)
                         (do (set! (.adopted s) true) (know-files! s) true)
                         (do
                           (set! (.unavailable s)
@@ -555,12 +575,17 @@
 ;;;   (Jimmy, 2026-11-30: compile time is never limited, only cancelled by its
 ;;;   client);
 ;;; - a request of this connection that waits behind another: it is never
-;;;   served, and its client is answered `interrupted`.
+;;;   served, and its client is answered `interrupted`;
+;;; - a request served that compiles nothing yet, as the session adopts the
+;;;   program's state for it or it waits its turn: each submission it makes is
+;;;   cancelled as it starts, and its client is answered `interrupted`
+;;;   (research round 40).
 ;;; Ids are the client's own: an expression or request of this connection, and
 ;;; of its session when the request names one (research round 24). An interrupt
 ;;; that names no id cancels the submission the session compiles, whoever's
-;;; it is (the program's own watcher's sync too), or is answered `session-idle`
-;;; when it compiles none.
+;;; it is (the program's own watcher's sync too), or the request the session
+;;; adopts the program's state for, or is answered `session-idle` when there
+;;; is neither.
 (defn interrupt-op! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
   (let [s (server)
         wanted (.interrupt-id request)
@@ -605,6 +630,24 @@
         (rt/cancel-compile!)
         (set! found true)
         0))
+    ; a request served that compiles nothing yet: the session adopts the
+    ; program's state for it, or it waits its turn. What it submits is
+    ; cancelled as it starts (`submitting!`)
+    (when (and (not (load found)) (not (load queued)))
+      (for [i 0 (len (.askers s))]
+        (let [asker (get (.askers s) i)]
+          (when (and (not (load found))
+                     (if any
+                         (and (.adopting s) (= (.thread asker) (.adopter s)))
+                         (and (= (primitive/cast i64 (.connection asker)) (primitive/cast i64 c))
+                              (= (.id asker) wanted)
+                              (or (= (len (.session request)) 0) (= (.session asker) (.session request))))))
+            (let [(mut marked) asker]
+              (set! (.cancelled marked) true)
+              (set! (mut (.askers s)) i (load marked)))
+            (set! found true)
+            0)))
+      0)
     (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))
     (when (load queued)
       (interrupted! c (.id taken) (.session taken)
@@ -641,7 +684,8 @@
   (let [s (server)]
     (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
     (push! (mut (.askers s)) (Asker :thread (thread/current-id) :connection c
-                                    :id (.id request) :session (.session request)))
+                                    :id (.id request) :session (.session request)
+                                    :cancelled false))
     (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))))
 
 ;;; This thread has served its request.
@@ -674,6 +718,11 @@
           (set! (.connection k) (.connection asker))
           (set! (.id k) (.id asker))
           (set! (.session k) (.session asker))
+          ; interrupted before it compiled: cancelled as it starts
+          (when (.cancelled asker)
+            (jit/jit-cancel! (field s session) (.ticket k))
+            (rt/cancel-compile!)
+            0)
           0)))
     (set! (.compiling s) (load k))
     (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))))
@@ -1416,11 +1465,12 @@
   [(path (slice u8))
    (tracked files/Tracked)
    (failed (ArrayList (slice u8)))
-   ; the forms whose compile was cancelled by an interrupt, each as three
-   ; texts: its text, Coil's diagnostic, and "1" when it was cancelled with
-   ; the rest of its sync (no one form was to blame), else "". A sync does not
-   ; send one again while the file has it as it is, for it would run on again;
-   ; it is said to be `cancelled` instead
+   ; the forms whose compile was cancelled by an interrupt, each as
+   ; CANCEL-TEXTS texts: its text, Coil's diagnostic, "1" when it was
+   ; cancelled with the rest of its sync (no one form was to blame), else "",
+   ; and the names it depends on (`cancel-depends`). A sync does not send one
+   ; again while the file has it as it is and nothing it depends on is sent,
+   ; for it would run on again; it is said to be `cancelled` instead
    (cancelled (ArrayList (slice u8)))
    ; what the last sync of the file found, for `.live/status`: a hash of the
    ; text it read (`text-hash`), and its records for the file, the server's
@@ -1541,7 +1591,9 @@
    (forms (ArrayList files/Form))
    (out bool)
    (why (slice u8))
-   (sent bool)])
+   (sent bool)
+   ; landed with an edit of this sync: a later edit of it does not send it
+   (applied bool :default false)])
 
 ;;; Where migrations wait, beside the program: in the directory it runs in, as
 ;;; `.nrepl-port` is.
@@ -1679,7 +1731,12 @@
    ; compile was cancelled, by an interrupt of this sync or of an earlier one,
    ; and whether it was cancelled with the rest of its sync (`batch`)
    (cancelled (ArrayList bool))
-   (batch (ArrayList bool))])
+   (batch (ArrayList bool))
+   ; for each touched form left out as cancelled, whether it goes in an edit
+   ; of this sync of its own, once the rest has landed: what it depends on is
+   ; sent (`resend-cancelled-dependents!`), and its compile-time code is to run
+   ; with what that edit gives the program, not with what it had
+   (after (ArrayList bool))])
 
 ;;; N empty diagnostics, one for each delete of a plan.
 (defn blank-whys [(a (dyn Allocator)) (n i64)] (-> (ArrayList (slice u8)))
@@ -1697,6 +1754,7 @@
   (free! (field p with-rest))
   (free! (field p cancelled))
   (free! (field p batch))
+  (free! (field p after))
   0)
 
 ;;; What the forms of the file F that were sent and did not land are now:
@@ -1706,15 +1764,18 @@
     (for [i 0 n] (push! (mut out) false))
     (load out)))
 
-;;; Where in F's cancelled forms (`cancelled`, by threes) the form whose text
-;;; is TEXT is, when its compile was cancelled and F has it as it was then;
-;;; -1 otherwise.
+;;; How many texts each cancelled form of a file is kept as (`cancelled`).
+(const CANCEL-TEXTS 4)
+
+;;; Where in F's cancelled forms (`cancelled`, by CANCEL-TEXTS) the form whose
+;;; text is TEXT is, when its compile was cancelled and F has it as it was
+;;; then; -1 otherwise.
 (defn cancelled-at [(f (ptr File)) (text (slice u8))] (-> i64)
   (let [(mut at) -1
-        n (/ (len (.cancelled f)) 3)]
+        n (/ (len (.cancelled f)) CANCEL-TEXTS)]
     (for [i 0 n]
-      (when (= (get (.cancelled f) (* 3 i)) text)
-        (set! at (* 3 i))
+      (when (= (get (.cancelled f) (* CANCEL-TEXTS i)) text)
+        (set! at (* CANCEL-TEXTS i))
         0))
     (load at)))
 
@@ -1722,11 +1783,11 @@
 ;;; else those cancelled with the rest of their sync.
 (defn forget-file-cancels! [(a (dyn Allocator)) (f (ptr File)) (all bool)] (-> i64)
   (let [(mut kept) (ArrayList::new [(slice u8)] a)
-        n (/ (len (.cancelled f)) 3)]
+        n (/ (len (.cancelled f)) CANCEL-TEXTS)]
     (for [i 0 n]
-      (if (or all (= (get (.cancelled f) (+ (* 3 i) 2)) "1"))
-          (for [j 0 3] (alloc/free a (get (.cancelled f) (+ (* 3 i) j))))
-          (for [j 0 3] (push! (mut kept) (get (.cancelled f) (+ (* 3 i) j))))))
+      (if (or all (= (get (.cancelled f) (+ (* CANCEL-TEXTS i) 2)) "1"))
+          (for [j 0 CANCEL-TEXTS] (alloc/free a (get (.cancelled f) (+ (* CANCEL-TEXTS i) j))))
+          (for [j 0 CANCEL-TEXTS] (push! (mut kept) (get (.cancelled f) (+ (* CANCEL-TEXTS i) j))))))
     (free! (field f cancelled))
     (set! (.cancelled f) (load kept))
     0))
@@ -1753,19 +1814,163 @@
       0)
     0))
 
+;;; Whether C ends a name in a form's text: a space, a bracket, a quote.
+(defn name-end? [(c u8)] (-> bool)
+  (or (= c 32) (= c 10) (= c 9) (= c 13) (= c 40) (= c 41) (= c 91) (= c 93)
+      (= c 123) (= c 125) (= c 34) (= c 39) (= c 96) (= c 126) (= c 64) (= c 44) (= c 59)))
+
+;;; Push to OUT each name TEXT says, as it is defined: a qualified one without
+;;; its module (`sh/area` is `area`), each followed by a space.
+(defn push-names! [(out (ptr StrBuf)) (text (slice u8))] (-> i64)
+  (let [(mut from) 0
+        (mut slash) -1]
+    (for [i 0 (+ (len text) 1)]
+      (if (or (= i (len text)) (name-end? (get text i)))
+          (do
+            (let [start (if (>= (load slash) 0) (+ (load slash) 1) (load from))]
+              (when (> i start)
+                (push-str! out (subslice text start i))
+                (push-str! out " ")
+                0))
+            (set! from (+ i 1))
+            (set! slash -1)
+            0)
+          (do (when (= (get text i) 47) (set! slash i) 0) 0)))
+    0))
+
+;;; The key of the definition of the sync's files (PARTS, read as TEXTS) that
+;;; the place PLACE (`PATH:LINE:COLUMN`) is in, or "".
+(defn key-at [(s (ptr Server)) (parts (ptr (ArrayList Part))) (place (slice u8))] (-> (slice u8))
+  (let [(mut last) -1
+        (mut before) -1]
+    (for [i 0 (len place)]
+      (when (= (get place i) 58) (set! before (load last)) (set! last i) 0))
+    (if (< (load before) 0)
+        ""
+        (let [path (subslice place 0 (load before))
+              line (match (parse-int (subslice place (+ (load before) 1) (load last)))
+                     (Some [n] n)
+                     (None [] -1))
+              (mut key) ""]
+          (for [k 0 (len (load parts))]
+            (let [part (elem parts k)
+                  f (elem (mut (.files s)) (.file part))]
+              (when (= (.path f) path)
+                (for [i 0 (len (.forms (.plan part)))]
+                  (let [form (get (.forms (.plan part)) i)]
+                    (when (<= (.line form) line) (set! key (.key form)) 0)))
+                0)))
+          (load key)))))
+
+;;; The names the cancelled form TEXT depends on, each between spaces: those
+;;; its text says, and the definitions of the sync's files (PARTS) that Coil's
+;;; diagnostic of it, DIAG, says compile-time code was running in when it was
+;;; cancelled. A sync that sends one of them sends the form again (research
+;;; round 40): the function a `comptime` ran on may be what was fixed.
+(defn cancel-depends [(s (ptr Server)) (a (dyn Allocator)) (parts (ptr (ArrayList Part)))
+                      (text (slice u8)) (diag (slice u8))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)
+        marker "was running here when it was cancelled"
+        arrow "--> "]
+    (push-str! (mut out) " ")
+    (push-names! (mut out) text)
+    (let [(mut rest) diag]
+      (loop
+        (match (find (load rest) marker)
+          (None [] (break))
+          (Some [at]
+              (let [after (subslice (load rest) (+ at (len marker)) (len (load rest)))]
+                (set! rest after)
+                (match (find after arrow)
+                  (None [] (break))
+                  (Some [p]
+                      (let [from (+ p (len arrow))
+                            (mut to) from]
+                        (loop (if (or (>= (load to) (len after)) (= (get after (load to)) 10))
+                                  (break)
+                                  (set! to (+ (load to) 1))))
+                        (let [key (key-at s parts (subslice after from (load to)))]
+                          (when (> (len key) 0)
+                            (push-str! (mut out) key)
+                            (push-str! (mut out) " ")
+                            0))
+                        0))))))))
+    (finish! (mut out))))
+
+;;; Whether DEPENDS and SENT, names each between spaces (SENT beginning with
+;;; one), share a name.
+(defn shares-name? [(depends (slice u8)) (sent (slice u8))] (-> bool)
+  (let [(mut from) 0
+        (mut shared) false
+        a (alloc/malloc-allocator)]
+    (for [i 0 (len depends)]
+      (when (= (get depends i) 32)
+        (when (and (not (load shared)) (> i (load from)))
+          (let [wanted (text3 a " " (subslice depends (load from) i) " ")]
+            (match (find sent wanted) (Some [_] (set! shared true)) (None [] 0))
+            (alloc/free a wanted)
+            0))
+        (set! from (+ i 1))
+        0))
+    (load shared)))
+
+;;; A form whose compile was cancelled goes again with what it depends on:
+;;; when this sync sends a definition the form's text names, or the one its
+;;; compile-time code was running in (`cancel-depends`), the form is sent in an
+;;; edit of its own once that one has landed (`after`), so that what it runs at
+;;; compile time is the function as the sync gives it (research round 40).
+;;; Files held only check what they would send: the form stays cancelled until
+;;; they land.
+(defn resend-cancelled-dependents! [(s (ptr Server))
+                                    (a (dyn Allocator))
+                                    (parts (ptr (ArrayList Part)))
+                                    (texts (ptr (ArrayList (slice u8))))
+                                    (whys (ptr (ArrayList (ArrayList (slice u8)))))] (-> i64)
+  (let [(mut sent) (StrBuf::new a)]
+    (push-str! (mut sent) " ")
+    (for [k 0 (len (load parts))]
+      (let [part (elem parts k)]
+        (for [i 0 (len (.touched (.plan part)))]
+          (unless (get (.out part) i)
+            (push-str! (mut sent) (.key (get (.forms (.plan part)) (get (.touched (.plan part)) i))))
+            (push-str! (mut sent) " ")
+            0))))
+    (let [names (str (load sent))]
+      (when (> (len names) 1)
+        (for [k 0 (len (load parts))]
+          (let [part (elem parts k)
+                f (elem (mut (.files s)) (.file part))
+                text (get (load texts) k)]
+            (for [i 0 (len (.touched (.plan part)))]
+              (when (and (get (.out part) i) (get (.cancelled part) i))
+                (let [form (get (.forms (.plan part)) (get (.touched (.plan part)) i))
+                      at (cancelled-at f (subslice text (.lo form) (.hi form)))]
+                  (when (and (>= at 0) (not (.held s)) (shares-name? (get (.cancelled f) (+ at 3)) names))
+                    (set! (field part after) i true)
+                    0))
+                0))))
+        0))
+    (free! (mut sent))
+    0))
+
 ;;; The forms of F whose compile was cancelled are now those PART left out as
 ;;; cancelled, read from TEXT: one the file has as it was stays, and one it no
-;;; longer has, or has changed, is forgotten.
-(defn record-cancelled! [(a (dyn Allocator)) (f (ptr File)) (text (slice u8))
-                         (part (ptr Part)) (whys (ptr (ArrayList (slice u8))))] (-> i64)
+;;; longer has, or has changed, is forgotten. PARTS are the sync's files, for
+;;; what each depends on (`cancel-depends`).
+(defn record-cancelled! [(s (ptr Server)) (a (dyn Allocator)) (f (ptr File)) (text (slice u8))
+                         (part (ptr Part)) (whys (ptr (ArrayList (slice u8))))
+                         (parts (ptr (ArrayList Part)))] (-> i64)
   (for [i 0 (len (.cancelled f))] (alloc/free a (get (.cancelled f) i)))
   (clear! (field f cancelled))
   (for [i 0 (len (.touched (.plan part)))]
     (when (and (get (.out part) i) (get (.cancelled part) i))
-      (let [form (get (.forms (.plan part)) (get (.touched (.plan part)) i))]
-        (push! (field f cancelled) (copy (subslice text (.lo form) (.hi form))))
-        (push! (field f cancelled) (copy (get (load whys) i)))
-        (push! (field f cancelled) (copy (if (get (.batch part) i) "1" ""))))
+      (let [form (get (.forms (.plan part)) (get (.touched (.plan part)) i))
+            form-text (subslice text (.lo form) (.hi form))
+            diag (get (load whys) i)]
+        (push! (field f cancelled) (copy form-text))
+        (push! (field f cancelled) (copy diag))
+        (push! (field f cancelled) (copy (if (get (.batch part) i) "1" "")))
+        (push! (field f cancelled) (cancel-depends s (alloc/malloc-allocator) parts form-text diag)))
       0))
   0)
 
@@ -1885,7 +2090,8 @@
                                                  :delete-whys (blank-whys a (len (.deletes p)))
                                                  :with-rest (load with-rest)
                                                  :cancelled (falses a (len (.touched p)))
-                                                 :batch (falses a (len (.touched p)))))
+                                                 :batch (falses a (len (.touched p)))
+                                                 :after (falses a (len (.touched p)))))
                               (push! texts text)
                               (push! whys (load why))
                               0))
@@ -2273,7 +2479,8 @@
                                                :delete-whys (blank-whys a (len (.deletes plan)))
                                                :with-rest (load with-rest)
                                                :cancelled (load cancelled)
-                                               :batch (load batch)))
+                                               :batch (load batch)
+                                               :after (falses a (len (.touched plan)))))
                       (push! (mut texts) text)
                       (push! (mut whys) (load why))
                       0)))))))
@@ -2286,6 +2493,8 @@
     ; a module's forms after those of the modules it imports, the order the
     ; build reads them in
     (order-parts! s a (mut parts) (mut texts) (mut whys))
+    ; a cancelled form goes again with what it depends on
+    (resend-cancelled-dependents! s a (mut parts) (mut texts) (mut whys))
     ; send what is left, until it lands or nothing is left
     (let [(mut done) false
           ; whether this sync holds the edits' turn: it is let go after each
@@ -2337,7 +2546,7 @@
                     (when (load touching)
                       (for [m 0 (len migrations)]
                         (let [mig (elem (mut migrations) m)]
-                          (when (and (not (.out mig)) (= (.module mig) module))
+                          (when (and (not (.out mig)) (not (.applied mig)) (= (.module mig) module))
                             (let [start (len (str (load source)))]
                               (for [i 0 (len (.forms mig))]
                                 (let [form (get (.forms mig) i)
@@ -2406,11 +2615,18 @@
                       (set! done true)
                       0)
                   (= status 0)
-                    (do
+                    (let [; cancelled forms that go in an edit of their own,
+                          ; now that this one has landed
+                          (mut later) false]
+                      (for [k 0 (len parts)]
+                        (let [part (elem (mut parts) k)]
+                          (for [i 0 (len (.after part))]
+                            (when (get (.after part) i) (set! later true) 0))))
+                      ; the records of the sync's first edit on are what it took
+                      (unless (load sent) (set! landed-from (len (str (load report)))) 0)
                       (set! sent true)
                       (for [r 0 (len retiring)] (retired! s (get retiring r)))
                       ; the edit's own records, then what each file now has
-                      (set! landed-from (len (str (load report))))
                       (push-records! (mut report) (rt/last-report))
                       (for [k 0 (len parts)]
                         (let [part (elem (mut parts) k)
@@ -2445,6 +2661,21 @@
                             (for [i 0 (len in)] (when (get in i) (set! any true) 0))
                             (for [i 0 (len in-deletes)] (when (get in-deletes i) (set! any true) 0))
                             (when (load any) (push! (mut took) k) 0))
+                          ; the next edit sends the forms left for it, and
+                          ; not what has landed
+                          (when (load later)
+                            (for [i 0 (len in)]
+                              (when (get in i) (set! (field part out) i true) 0)
+                              (when (get (.after part) i)
+                                (set! (field part out) i false)
+                                (set! (field part cancelled) i false)
+                                (set! (field part batch) i false)
+                                (set! (field part after) i false)
+                                (set-why! a (mut whys) k i "")
+                                0))
+                            (for [i 0 (len in-deletes)]
+                              (when (get in-deletes i) (set! (field part out-deletes) i true) 0))
+                            0)
                           (free! (mut in))
                           (free! (mut in-deletes))))
                       ; what a sync of every file took, for a hook that asks
@@ -2461,13 +2692,14 @@
                                 (do (set! (.took f) (copy "")) 0)))))
                       (for [m 0 (len migrations)]
                         (let [mig (elem (mut migrations) m)]
-                          (when (and (.sent mig) (not (.out mig)))
+                          (when (and (.sent mig) (not (.out mig)) (not (.applied mig)))
                             (applied! a mig)
+                            (set! (.applied mig) true)
                             (open-record! (mut report) "(migrated ")
                             (push-quoted! (mut report) (.path mig))
                             (push-str! (mut report) ")")
                             0)))
-                      (set! done true)
+                      (set! done (not (load later)))
                       0)
                   ; which forms the diagnostics are in
                   :else
@@ -2607,7 +2839,7 @@
             f (elem (mut (.files s)) (.file part))
             text (get texts k)]
         (record-failed! a f text part (elem (mut whys) k))
-        (record-cancelled! a f text part (elem (mut whys) k))
+        (record-cancelled! s a f text part (elem (mut whys) k) (mut parts))
         ; what this sync found of the file, for `.live/status`
         (let [(mut st) (StrBuf::new a)]
           (for [i 0 (len (.touched (.plan part)))]
