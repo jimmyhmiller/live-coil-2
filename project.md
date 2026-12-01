@@ -647,7 +647,18 @@ from, a struct whose array it sizes, keeps its value: the reply says
 `(kept N "`app.Buf` was made from the value it has")` (research round 29).
 So does one a global reads, its type or its value, or a function's signature
 (an array parameter sized by it): sent with another value, such a constant is
-refused, as a struct's is (research round 30). A `comptime` that panics fails its submission
+refused, as a struct's is (research round 30). A sync is different: the
+files are what the program is to be, so a sync that defines a function again
+computes again, after its edit lands, each constant whose compile-time code
+reaches the function, as if sent with it, and compiles again what reads it
+(each module of a sync's submission says `(live/files-say)`). Until round 41
+a sync left such a constant with the value the old function gave it, and the
+next sync said `()`: the program silently differed from its files
+(live-coil-2-bugs c52gy0qn248). A sync's edits are followed by
+`live/const-again` as an eval's are. A constant new to the program, in an
+edit (sync or eval) that defines again a function it names, or one that calls
+it, is computed again once the edit lands: its `comptime` ran with the cell
+as it was, and it has no value of its own to keep. A `comptime` that panics fails its submission
 with Coil's compile error (Coil f9fbd08d): a constant sent again with a
 function whose code panics at compile time is not computed again, the reply
 says `(not-computed-again "…")`, and it stays marked, to be computed when it

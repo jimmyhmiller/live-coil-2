@@ -1150,6 +1150,17 @@
     ; paused functions again, is not answered: it waits for its turn
     (if (and (.fixing s) (!= status 0) (= kind 2) (not cancelled)) 1 0)))
 
+;;; The records WHOLE, a report that goes on from BEFORE (`live.rt/with-carried`),
+;;; has after BEFORE's: what came after the edit.
+(defn report-after [(whole (slice u8)) (before (slice u8))] (-> (slice u8))
+  (if (and (>= (len before) 2)
+           (>= (len whole) (- (len before) 1))
+           (= (subslice whole 0 (- (len before) 1)) (subslice before 0 (- (len before) 1))))
+      (let [rest (subslice whole (- (len before) 1) (len whole))
+            from (if (and (> (len rest) 0) (= (get rest 0) 32)) 1 0)]
+        (text3 (alloc/malloc-allocator) "(" (subslice rest from (len rest)) ""))
+      whole))
+
 ;;; The edit that landed last is followed by the submissions that compute again
 ;;; what it left to (`live.rt/again-source`): a constant computed at compile
 ;;; time by calling a function the edit defined again, now that the function's
@@ -1736,7 +1747,11 @@
    ; of this sync of its own, once the rest has landed: what it depends on is
    ; sent (`resend-cancelled-dependents!`), and its compile-time code is to run
    ; with what that edit gives the program, not with what it had
-   (after (ArrayList bool))])
+   (after (ArrayList bool))
+   ; for each touched form, whether an earlier edit of this sync landed it:
+   ; left out of the later ones, and said as landed, not as left out
+   (landed (ArrayList bool))
+   (landed-deletes (ArrayList bool))])
 
 ;;; N empty diagnostics, one for each delete of a plan.
 (defn blank-whys [(a (dyn Allocator)) (n i64)] (-> (ArrayList (slice u8)))
@@ -1755,6 +1770,8 @@
   (free! (field p cancelled))
   (free! (field p batch))
   (free! (field p after))
+  (free! (field p landed))
+  (free! (field p landed-deletes))
   0)
 
 ;;; What the forms of the file F that were sent and did not land are now:
@@ -2091,7 +2108,9 @@
                                                  :with-rest (load with-rest)
                                                  :cancelled (falses a (len (.touched p)))
                                                  :batch (falses a (len (.touched p)))
-                                                 :after (falses a (len (.touched p)))))
+                                                 :after (falses a (len (.touched p)))
+                                                 :landed (falses a (len (.touched p)))
+                                                 :landed-deletes (falses a (len (.deletes p)))))
                               (push! texts text)
                               (push! whys (load why))
                               0))
@@ -2480,7 +2499,9 @@
                                                :with-rest (load with-rest)
                                                :cancelled (load cancelled)
                                                :batch (load batch)
-                                               :after (falses a (len (.touched plan)))))
+                                               :after (falses a (len (.touched plan)))
+                                               :landed (falses a (len (.touched plan)))
+                                               :landed-deletes (falses a (len (.deletes plan)))))
                       (push! (mut texts) text)
                       (push! (mut whys) (load why))
                       0)))))))
@@ -2499,7 +2520,10 @@
     (let [(mut done) false
           ; whether this sync holds the edits' turn: it is let go after each
           ; edit, as an edit lets it go, and taken again to send what is left
-          (mut turn) true]
+          (mut turn) true
+          ; what the last edit that landed said (`rt/last-report`), which the
+          ; report of what follows it goes on from
+          (mut edit-said) ""]
       (loop
         (when (load done) (break))
         (for [m 0 (len migrations)] (set! (.sent (elem (mut migrations) m)) false))
@@ -2524,6 +2548,10 @@
                   (push-str! (mut source) "(module ")
                   (push-str! (mut source) module)
                   (push-str! (mut source) ")\n(import \"live\")\n")
+                  ; the files say what the program is to be: a constant
+                  ; they define is computed again with a function the sync
+                  ; defines again (`live/files-say`)
+                  (push-str! (mut source) "(live/files-say)\n")
                   (push-str! (mut source) retired)
                   (alloc/free a retired)
                   (for [i 0 (len (.touched (.plan part)))]
@@ -2628,6 +2656,8 @@
                       (for [r 0 (len retiring)] (retired! s (get retiring r)))
                       ; the edit's own records, then what each file now has
                       (push-records! (mut report) (rt/last-report))
+                      (alloc/free a (load edit-said))
+                      (set! edit-said (copy (rt/last-report)))
                       (for [k 0 (len parts)]
                         (let [part (elem (mut parts) k)
                               f (elem (mut (.files s)) (.file part))
@@ -2665,7 +2695,10 @@
                           ; not what has landed
                           (when (load later)
                             (for [i 0 (len in)]
-                              (when (get in i) (set! (field part out) i true) 0)
+                              (when (get in i)
+                                (set! (field part out) i true)
+                                (set! (field part landed) i true)
+                                0)
                               (when (get (.after part) i)
                                 (set! (field part out) i false)
                                 (set! (field part cancelled) i false)
@@ -2674,7 +2707,10 @@
                                 (set-why! a (mut whys) k i "")
                                 0))
                             (for [i 0 (len in-deletes)]
-                              (when (get in-deletes i) (set! (field part out-deletes) i true) 0))
+                              (when (get in-deletes i)
+                                (set! (field part out-deletes) i true)
+                                (set! (field part landed-deletes) i true)
+                                0))
                             0)
                           (free! (mut in))
                           (free! (mut in-deletes))))
@@ -2819,6 +2855,16 @@
                   (set! turn true)
                   0)
                 (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+                ; what the edit left to compute again, a constant computed
+                ; with a function it defined again, follows it, as an eval's
+                ; edit is followed (`follow-edit!`)
+                (when (and (= status 0) (not (.held s)))
+                  (set! (.followed s) "")
+                  (follow-edit! s a)
+                  (when (> (len (.followed s)) 0)
+                    (push-records! (mut report) (report-after (.followed s) (load edit-said)))
+                    0)
+                  0)
                 (when (and (= status 0) (rt/landed-clear?))
                   (jit/jit-reclaim-retired! (field s session))
                   0)
@@ -2830,6 +2876,14 @@
       (when (load turn)
         (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
         0))
+    ; what an earlier edit of the sync landed was left out of the later ones
+    ; only: it landed
+    (for [k 0 (len parts)]
+      (let [part (elem (mut parts) k)]
+        (for [i 0 (len (.landed part))]
+          (when (get (.landed part) i) (set! (field part out) i false) 0))
+        (for [i 0 (len (.landed-deletes part))]
+          (when (get (.landed-deletes part) i) (set! (field part out-deletes) i false) 0))))
     ; what did not land, and what the program keeps that the files do not have:
     ; the forms left out for diagnostics of their own first, then why the rest
     ; did not compile, with the forms that went with it (`rest`)

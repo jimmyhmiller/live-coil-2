@@ -355,6 +355,8 @@ def main() -> int:
             said = (r or {}).get("value", "")
             check("a sync that sends the function fixed sends the constant cancelled for it again, and it lands",
                   "(redefined spin3)" in said and "(defined K3)" in said and '"K3"' not in said, said)
+            check("and says nothing of the function as left out: it landed with the first edit",
+                  "(pending " not in said and '"spin3"' not in said, said)
             check("computed with the function as fixed", value(a, "K3") == "4", value(a, "K3"))
             a.close()
             b.close()

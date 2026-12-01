@@ -50,6 +50,7 @@
 (export commit
         commit-fix
         const-again
+        files-say
         delete
         last-report
         report-address
@@ -713,6 +714,28 @@
 (defn const-again [(name Code)] (-> Code)
   (primitive/error "live/const-again is a top-level form of the submission that follows an edit"))
 
+;;; `(live/files-say)`: a top-level form of each module of a sync's
+;;; submission. The files are what the program is to be: a constant they
+;;; define whose compile-time code reaches a function the sync defines again
+;;; is computed again once the edit has landed, as if sent with it, not kept
+;;; with the value the function gave it before (research round 41; an eval's
+;;; edit that defines the function alone keeps it, "Keeps old value").
+(defn files-say [] (-> Code)
+  (primitive/error "live/files-say is a top-level form of a sync's submission"))
+
+;;; Whether F is `(live/files-say)`.
+(defn files-say-form? [(f Code)] (-> bool)
+  (and (primitive/code-list? f)
+       (= (primitive/code-count f) 1)
+       (primitive/code-eq (primitive/code-nth f 0) `live/files-say)))
+
+;;; Whether M, a module of a submission, is a sync's (`live/files-say`).
+(defn files-say? [(m Code)] (-> bool)
+  (let [(mut found) false]
+    (for [i 1 (primitive/code-count m)]
+      (when (files-say-form? (primitive/code-nth m i)) (set! found true) 0))
+    (load found)))
+
 ;;; Whether MODULES has the entry `(live/commit-fix)`.
 (defn fixing? [(modules Code)] (-> bool)
   (let [(mut found) false]
@@ -1249,7 +1272,10 @@
    (notes CodeBuilder)
    ; where among FORMS each `live/init` and `live/becomes` a changed type took
    ; its value from is (`member-value`): one no change took is a mistake
-   (used (ptr (ArrayList i64)))])
+   (used (ptr (ArrayList i64)))
+   ; whether the submission is a sync's, whose files say what the program is
+   ; to be (`live/files-say`)
+   (files-say bool :default false)])
 
 ;;; The updates that put IMPLEMENTATION in the cell named CELL of a live
 ;;; function whose definition is F: one store, or for a generic one for each
@@ -1341,7 +1367,8 @@
     :checked (checked-module? module)
     :notes (.notes l)
     ; its forms are only its module's name: it has no migrations of its own
-    :used (.used l)))
+    :used (.used l)
+    :files-say (.files-say l)))
 
 ;;; MODULE's name as a part of an identifier: each `.` in it is `--`.
 (defn module-tag [(module Code)] (-> (slice u8))
@@ -3643,12 +3670,16 @@
             ; again later, it is computed again (`lower-const!`)
             (when (and (entry? known)
                        later
+                       (not (.files-say l))
                        (not (const-sent? l (primitive/code-nth known 0) (last-part spelled)))
                        (not (stale-const? known)))
               (records-put! (.roots l) key `(~@known (stale)))
               0)
+            ; a sync's files say it as it is: it is sent with the edit
             (when (and (entry? known)
-                       (or (not later) (const-sent? l (primitive/code-nth known 0) (last-part spelled)))
+                       (or (not later)
+                           (.files-say l)
+                           (const-sent? l (primitive/code-nth known 0) (last-part spelled)))
                        (match (get (load (.handled l)) (primitive/code-str "again " key))
                          (Some [_] false)
                          (None [] true)))
@@ -5446,6 +5477,58 @@
             "global"
           :else "")))
 
+;;; Whether TEXT names NAME, as a name of its own (not part of another).
+(defn names-name? [(text (slice u8)) (name (slice u8))] (-> bool)
+  (let [(mut found) false
+        (mut rest) 0]
+    (when (> (len name) 0)
+      (loop
+        (if (or (load found) (> (+ (load rest) (len name)) (len text)))
+            (break)
+            (match (find (subslice text (load rest) (len text)) name)
+              (None [] (break))
+              (Some [at]
+                  (let [from (+ (load rest) at)
+                        to (+ from (len name))
+                        before (if (= from 0) 32 (get text (- from 1)))
+                        after (if (= to (len text)) 32 (get text to))]
+                    (when (and (name-edge? before) (name-edge? after)) (set! found true) 0)
+                    (set! rest (+ from 1))
+                    0)))))
+      0)
+    (load found)))
+
+;;; Whether C may stand next to a name: a space, a bracket, a quote, or the
+;;; `/` of a qualified one before it.
+(defn name-edge? [(c u8)] (-> bool)
+  (or (= c 32) (= c 10) (= c 9) (= c 13) (= c 40) (= c 41) (= c 91) (= c 93)
+      (= c 123) (= c 125) (= c 34) (= c 39) (= c 96) (= c 126) (= c 64) (= c 44) (= c 47)))
+
+;;; Whether F, a constant new to the program, names a live function this
+;;; submission defines again, or one that calls such a function however far
+;;; up (`dependents-through-calls`): what it computes at compile time may run
+;;; the function, which until the edit lands is the one the program has.
+(defn reaches-redefined? [(l (ptr Lowering)) (entries (ptr Table)) (f Code)] (-> bool)
+  (let [text (primitive/code-source f)
+        (mut found) false]
+    (for [i 0 (primitive/code-count (.submitted l))]
+      (let [r (primitive/code-nth (.submitted l) i)
+            module (primitive/code-nth r 0)
+            keys (primitive/code-nth r 1)]
+        (for [k 0 (primitive/code-count keys)]
+          (let [key (primitive/code-nth keys k)]
+            (when (and (not (load found))
+                       (primitive/code-sym? key)
+                       (entry? (entry-of entries module key)))
+              (when (names-name? text (primitive/code-source key)) (set! found true) 0)
+              (let [callers (dependents-through-calls entries (qualified module key))]
+                (for [c 0 (primitive/code-count callers)]
+                  (when (names-name? text (last-part (primitive/code-source (primitive/code-nth (primitive/code-nth callers c) 0))))
+                    (set! found true)
+                    0)))
+              0)))))
+    (load found)))
+
 ;;; Lower F, a constant. One the program has is defined again as F says, and
 ;;; what reads it is compiled again: a function, or a global, which keeps what
 ;;; its cell holds. A type or another constant that reads it was made from the
@@ -5466,6 +5549,17 @@
               (records-put! (.roots l) key `(~(.module l) ~name () ~f))
               (primitive/code-list-push! (.report l) `(defined ~name))
               (readers-again! l entries name)
+              ; what it computes at compile time with a function the edit
+              ; defines again runs the function the program has: computed
+              ; again once the edit has landed (research round 41)
+              (let [again (primitive/code-str "again " key)]
+                (when (and (match (get (load (.handled l)) again) (Some [_] false) (None [] true))
+                           (reaches-redefined? l entries f))
+                  (set! (.handled l) again 1)
+                  (primitive/code-list-push! (.updates l)
+                                             `(rt/const-again-later! ~(primitive/code-nth `(~(primitive/code-source (.module l))) 0)
+                                                                     ~(primitive/code-nth `(~(primitive/code-source name)) 0)))
+                  0))
               0)
           (and (entry? known) (same-text? (primitive/code-nth known 3) f) (stale-const? known))
             ; computed with a function as it was, sent again: computed again
@@ -5832,7 +5926,8 @@
             :handled handled
             :checked false
             :notes notes
-            :used (alloc/box! (malloc-allocator) (ArrayList i64) (ArrayList::new [i64] (malloc-allocator))))
+            :used (alloc/box! (malloc-allocator) (ArrayList i64) (ArrayList::new [i64] (malloc-allocator)))
+            :files-say (files-say? m))
         (mut migrates) false
         new
           (match (primitive/definition-kind (qualified (.module l)
@@ -5876,6 +5971,7 @@
         (cond (commit-entry? f) 0
               (delete-form? f) (lower-deletion! (mut l) entries f m)
               (migrate-form? f) (lower-migration! (mut l) f i)
+              (files-say-form? f) 0
               (and (primitive/code-list? f)
                    (= (primitive/code-count f) 2)
                    (primitive/code-eq (primitive/code-nth f 0) `live/const-again))
