@@ -12,7 +12,11 @@
   function it computes with, is computed with the function as it is defined
   now, not as the program had it;
 - an eval that defines the function alone keeps the constant's value, as
-  before (tests/scenarios/constants_again.scn, "Keeps old value").
+  before (tests/scenarios/constants_again.scn, "Keeps old value");
+- a computation again that runs on is cancelled by an interrupt of the sync:
+  the function lands, the reply names each constant not computed again
+  (research round 42), they keep their values, and the function fixed
+  computes them again.
 
     tests/running/sync_constants.py         (compiler from $COIL, else `coil`)
 
@@ -127,6 +131,34 @@ def main() -> int:
             r = c.eval("(defn seed [] (-> i64) 9)", ns="app")
             check("an eval that defines the function alone says only that", r.get("value") == "((redefined seed))", r)
             check("and the constant keeps its value", value("V") == "7", value("V"))
+
+            # the function made to run on: what is computed again with it is
+            # cancelled, and each such constant is named
+            looping = "(let [(mut t) 0] (loop (set! t (+ (load t) 1))) (load t))"
+            doubled = "(let [(mut t) 0] (for [i 0 n] (set! t (+ (load t) i i))) (load t))"
+            text = app.read_text()
+            app.write_text(text.replace(doubled, looping))
+            sent = c.send(op="sync")
+            time.sleep(1.5)
+            stop = c.request(op="interrupt", **{"interrupt-id": sent})
+            reply = None
+            while reply is None:
+                m = c.receive()
+                if m.get("id") == sent and "status" in m:
+                    reply = m
+            said = reply.get("value", "")
+            check("an interrupt of the sync as it computes the constants again is done",
+                  stop.get("status") == ["done"], stop)
+            check("the function lands, and the reply names each constant not computed again",
+                  "(redefined fsum)" in said and '(not-computed-again "' in said
+                  and " S" in said.split("(not-computed-again", 1)[-1]
+                  and " U" in said.split("(not-computed-again", 1)[-1], said)
+            check("they keep their values", value("S") == "30" and value("U") == "30", (value("S"), value("U")))
+            app.write_text(text.replace(doubled, "(let [(mut t) 0] (for [i 0 n] (set! t (+ (load t) i i i))) (load t))"))
+            said = sync()
+            check("the function fixed computes them again",
+                  "(redefined S)" in said and "(redefined U)" in said, said)
+            check("with it", value("S") == "45" and value("U") == "45", (value("S"), value("U")))
         finally:
             program.kill()
             program.wait()

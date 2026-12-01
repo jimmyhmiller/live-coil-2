@@ -1443,8 +1443,11 @@
 ;;; The constants a landed edit leaves to compute again, each its module and
 ;;; name, as a submission that follows it does (`again-source`), and what the
 ;;; edit said, which that submission's report goes on from (research round 26).
+;;; SENDING: the names of the constants the submission `again-source` gave last
+;;; computes, which a refusal of it says were not (`again-failed!`).
 (defstruct Agains
-  [(ready bool) (modules (ArrayList (slice u8))) (names (ArrayList (slice u8))) (source StrBuf) (carried (slice u8))])
+  [(ready bool) (modules (ArrayList (slice u8))) (names (ArrayList (slice u8))) (source StrBuf) (carried (slice u8))
+   (sending (ArrayList (slice u8)))])
 
 (defn agains-of-program [] (-> (ptr Agains))
   (let [a (primitive/alloc-static Agains)]
@@ -1453,6 +1456,7 @@
       (set! (.names a) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
       (set! (.source a) (StrBuf::new (alloc/malloc-allocator)))
       (set! (.carried a) "")
+      (set! (.sending a) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
       (set! (.ready a) true)
       0)
     a))
@@ -1476,6 +1480,7 @@
         (mut kept-names) (ArrayList::new [(slice u8)] (alloc/malloc-allocator))]
     (free! (field a source))
     (set! (.source a) (StrBuf::new (alloc/malloc-allocator)))
+    (clear! (field a sending))
     (for [i 0 (len (.modules a))]
       (let [m (get (.modules a) i)
             n (get (.names a) i)]
@@ -1490,6 +1495,7 @@
               (push-str! (field a source) "(live/const-again ")
               (push-str! (field a source) n)
               (push-str! (field a source) ")\n")
+              (push! (field a sending) n)
               0)
             (do (push! (mut kept-modules) m) (push! (mut kept-names) n) 0))))
     (free! (field a modules))
@@ -1508,9 +1514,11 @@
   (len (str (load (field (agains-of-program) source)))))
 
 ;;; The submission that followed the last edit was refused, for WHY: the last
-;;; report, the edit's, says so, `(not-computed-again "WHY")`, and what was left
-;;; to compute again is dropped; each such constant is marked, and computed
-;;; again when it is sent again (research round 29).
+;;; report, the edit's, says so, `(not-computed-again "WHY" NAME…)`, naming
+;;; each constant left with the value it had (research round 42: a sync may
+;;; leave several for one function), and what was left to compute again is
+;;; dropped; each such constant is marked, and computed again when it is sent
+;;; again (research round 29).
 (defn again-failed! [(why (slice u8))] (-> i64)
   (let [a (agains-of-program)
         report (last-report)
@@ -1519,8 +1527,6 @@
     (for [i 0 (len why)]
       (when (and (= (load first) (len why)) (= (get why i) 10)) (set! first i) 0))
     (set! (.carried a) "")
-    (clear! (field a modules))
-    (clear! (field a names))
     (if (< (len report) 2)
         (push-str! (mut out) "(")
         (do
@@ -1532,7 +1538,17 @@
       (let [c (get why i)]
         (when (or (= c 34) (= c 92)) (push-str! (mut out) "\\") 0)
         (push-str! (mut out) (subslice why i (+ i 1)))))
-    (push-str! (mut out) "\"))")
+    (push-str! (mut out) "\"")
+    (for [i 0 (len (.sending a))]
+      (push-str! (mut out) " ")
+      (push-str! (mut out) (get (.sending a) i)))
+    (for [i 0 (len (.names a))]
+      (push-str! (mut out) " ")
+      (push-str! (mut out) (get (.names a) i)))
+    (push-str! (mut out) "))")
+    (clear! (field a sending))
+    (clear! (field a modules))
+    (clear! (field a names))
     (primitive/store! (report-cell) (finish! (mut out)))
     0))
 
