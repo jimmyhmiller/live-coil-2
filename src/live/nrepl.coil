@@ -1536,9 +1536,6 @@
                             (files/tracked-free! a (mut t))
                             0))
                         (Some [at]
-                          ; a file the compiler names twice is one file
-                          (if (>= (file-at s at) 0)
-                            (do (alloc/free a at) (files/tracked-free! a (mut t)) 0)
                           (do
                             (alloc/free a (.path t))
                             (set! (.path t) (copy at))
@@ -1550,7 +1547,7 @@
                                          :seen (text-hash text)
                                          :status (copy "")
                                          :took (copy "") :took-hash 0))
-                            0)))))))))
+                            0))))))))
           0)))
     ; what was read of it is copied: the hold `jit-env-current` took goes
     (jit/jit-env-release! (field s session) env)
