@@ -170,6 +170,13 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# A sync follows every file of the program, not only the one it was built
+# from.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/sync_files.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # Code an eval sends that begins with (module NAME) is sent to NAME.
 if [ $# = 0 ]; then
   out=$(COIL="$COIL" python3 tests/running/eval_module.py 2>&1); rc=$?

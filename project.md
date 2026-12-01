@@ -830,8 +830,9 @@ it (the program's own watcher's sync too: `live interrupt`), and is answered
 request is served but compiles nothing yet, as the session adopts the
 program's state for the first request or the request waits its turn, marks
 it: each submission it makes is cancelled as it starts, and its client is
-answered `interrupted` (an interrupt that names no id marks the request the
-session adopts the state for; research round 40). Not cancelled: a C call made at
+answered `interrupted` (an interrupt that names no id marks the request
+whose thread holds the session, adopting the state for it or readying what
+it submits; research rounds 40 and 44). Not cancelled: a C call made at
 compile time, until it returns, and Coil's own check and code generation,
 which run no program code. An edit that waits behind an expression says which it is (`the
 expression sent as `N``) and for how long. An interrupt of an id nothing runs

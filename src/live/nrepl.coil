@@ -77,10 +77,10 @@
    ; whom (`submitting!`), which an interrupt cancels (`interrupt-op!`)
    (askers (ArrayList Asker))
    (compiling Compiling)
-   ; under `runs-lock` too: while the session adopts the program's state, the
-   ; thread that has it adopt it, serving a request (`ready?`)
-   (adopting bool)
-   (adopter i64)
+   ; under `runs-lock` too: the thread that holds the session's lock, or 0
+   ; (`take-session!`): the request it serves, if any, is the one the session
+   ; works on, adopting the program's state for it or compiling it
+   (holder i64)
    ; whether a submission since the last `forget-interrupted!` was cancelled
    ; by an interrupt (`jit-cancelled?`). Under the session's lock
    (interrupted bool)
@@ -230,13 +230,21 @@
           (None [] (text3 a (self-path a) ".state" ""))))
     (Err [_] (text3 a (self-path a) ".state" ""))))
 
-;;; Whether the session adopts the program's state now, on this thread, for
-;;; what an interrupt that names no id cancels (`interrupt-op!`).
-(defn adopting! [(s (ptr Server)) (now bool)] (-> i64)
+;;; Take the session's lock: this thread holds the session, and the request
+;;; it serves, if any, is what an interrupt that names no id cancels
+;;; (`interrupt-op!`).
+(defn take-session! [(s (ptr Server))] (-> i64)
+  (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
   (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
-  (set! (.adopting s) now)
-  (set! (.adopter s) (thread/current-id))
+  (set! (.holder s) (thread/current-id))
   (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock))))
+
+;;; Let go of the session's lock (`take-session!`).
+(defn leave-session! [(s (ptr Server))] (-> i64)
+  (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
+  (set! (.holder s) 0)
+  (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))
+  (must "live.nrepl: the session's lock could not be released" (unlock! (field s lock))))
 
 ;;; Make the session and give it the program's state, once. Called with the
 ;;; server's lock held. False, with `unavailable` saying why, when it cannot.
@@ -259,11 +267,7 @@
                   (do
                     (set! (.session s) (jit/jit-session-new a))
                     (jit/jit-session-set-quiet! (field s session) true)
-                    (adopting! s true)
-                    (if (= (let [r (jit/jit-session-adopt! (field s session) bytes)]
-                             (adopting! s false)
-                             r)
-                           0)
+                    (if (= (jit/jit-session-adopt! (field s session) bytes) 0)
                         (do (set! (.adopted s) true) (know-files! s) true)
                         (do
                           (set! (.unavailable s)
@@ -583,9 +587,10 @@
 ;;; Ids are the client's own: an expression or request of this connection, and
 ;;; of its session when the request names one (research round 24). An interrupt
 ;;; that names no id cancels the submission the session compiles, whoever's
-;;; it is (the program's own watcher's sync too), or the request the session
-;;; adopts the program's state for, or is answered `session-idle` when there
-;;; is neither.
+;;; it is (the program's own watcher's sync too), or else the request whose
+;;; thread holds the session (`take-session!`): it adopts the program's state
+;;; for it, or readies what it will submit. It is answered `session-idle` when
+;;; there is neither.
 (defn interrupt-op! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
   (let [s (server)
         wanted (.interrupt-id request)
@@ -638,7 +643,7 @@
         (let [asker (get (.askers s) i)]
           (when (and (not (load found))
                      (if any
-                         (and (.adopting s) (= (.thread asker) (.adopter s)))
+                         (= (.thread asker) (.holder s))
                          (and (= (primitive/cast i64 (.connection asker)) (primitive/cast i64 c))
                               (= (.id asker) wanted)
                               (or (= (len (.session request)) 0) (= (.session asker) (.session request))))))
@@ -757,7 +762,7 @@
     (release! (.connection run))
     ; the function has run: the next submission to its module retires it
     (let [s (server)]
-      (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+      (take-session! s)
       (push! (mut (.finished s)) (.ns run))
       (push! (mut (.finished s)) (.name run))
       (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
@@ -769,8 +774,7 @@
             0))
         (loop (if (<= (len (.runs s)) (load kept)) (break) (do (pop! (mut (.runs s))) 0))))
       (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))
-      (must "live.nrepl: the session's lock could not be released"
-            (unlock! (field s lock))))
+      (leave-session! s))
     (free! (field run out))
     (alloc/free a (.label run))
     (alloc/free a (.id run))
@@ -828,7 +832,7 @@
                          (length (ptr i64))] (-> i64)
   (let [s (server)
         (mut found) 0]
-    (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+    (take-session! s)
     (when (.adopted s)
       (let [(mut at) (primitive/cast (ptr i8) 0)
             text (jit/jit-symbol-at (field s session) address (mut at))]
@@ -840,8 +844,7 @@
             (set! found 1)
             0))
         0))
-    (must "live.nrepl: the session's lock could not be released"
-          (unlock! (field s lock)))
+    (leave-session! s)
     found))
 
 ;;; Where the code a request sent is written, as nREPL's `eval` says: FILE, and
@@ -936,11 +939,9 @@
                           ; a thread is inside a region: wait for the program
                           ; with the session free, and send it again
                           (do
-                            (must "live.nrepl: the session's lock could not be released"
-                                  (unlock! (field s lock)))
+                            (leave-session! s)
                             (rt/reserve! (primitive/cast (ptr i8) (primitive/fnptr-of locate)))
-                            (must "live.nrepl: the session's lock could not be taken"
-                                  (lock! (field s lock)))
+                            (take-session! s)
                             (place! s (mut none))
                             (let [again (do (submitting! s)
                                             (let [status (edit/compile-fix! (field s session) a source)]
@@ -998,11 +999,9 @@
               (do
                 ; wait for the program with the session free, keep it, and
                 ; send the edit again, at once
-                (must "live.nrepl: the session's lock could not be released"
-                      (unlock! (field s lock)))
+                (leave-session! s)
                 (rt/reserve! (primitive/cast (ptr i8) (primitive/fnptr-of locate)))
-                (must "live.nrepl: the session's lock could not be taken"
-                      (lock! (field s lock)))
+                (take-session! s)
                 (if (rt/reserved?)
                     (do
                       (set! status (submit-once! s a source places whole))
@@ -1106,15 +1105,14 @@
     ; The edit's migrations run with the session free for the next client, and
     ; the next edit's turn come: one that waits on a paused function waits for
     ; an edit only another client can send.
-    (must "live.nrepl: the session's lock could not be released"
-          (unlock! (field s lock)))
+    (leave-session! s)
     (when turn
       (must "live.nrepl: the edits' turn could not be released"
             (unlock! (field s turn)))
       0)
     ; this program's own `live.rt` is the one the edit was compiled against
     (rt/land! (= status 0))
-    (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+    (take-session! s)
     (set! (.followed s) "")
     (when (= status 0) (follow-edit! s a) 0)
     ; what earlier edits retired, once no thread can be running it
@@ -1538,6 +1536,9 @@
                             (files/tracked-free! a (mut t))
                             0))
                         (Some [at]
+                          ; a file the compiler names twice is one file
+                          (if (>= (file-at s at) 0)
+                            (do (alloc/free a at) (files/tracked-free! a (mut t)) 0)
                           (do
                             (alloc/free a (.path t))
                             (set! (.path t) (copy at))
@@ -1549,7 +1550,7 @@
                                          :seen (text-hash text)
                                          :status (copy "")
                                          :took (copy "") :took-hash 0))
-                            0))))))))
+                            0)))))))))
           0)))
     ; what was read of it is copied: the hold `jit-env-current` took goes
     (jit/jit-env-release! (field s session) env)
@@ -2839,7 +2840,7 @@
                       0))
                 ; as an edit does: the turn goes, migrations run, and what
                 ; earlier edits retired is given back
-                (must "live.nrepl: the session's lock could not be released" (unlock! (field s lock)))
+                (leave-session! s)
                 (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
                 (set! turn false)
                 ; a check sent the program nothing to land
@@ -2854,7 +2855,7 @@
                   (must "live.nrepl: the edits' turn could not be taken" (lock! (field s turn)))
                   (set! turn true)
                   0)
-                (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+                (take-session! s)
                 ; what the edit left to compute again, a constant computed
                 ; with a function it defined again, follows it, as an eval's
                 ; edit is followed (`follow-edit!`)
@@ -3113,7 +3114,7 @@
   (let [s (server)
         a (alloc/malloc-allocator)]
     (must "live.nrepl: the edits' turn could not be taken" (lock! (field s turn)))
-    (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+    (take-session! s)
     (if (not (ready? s))
         (do
           (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
@@ -3123,8 +3124,7 @@
           (answer! c (.id request) (.session request) (.module s) report)
           (alloc/free a report)
           0))
-    (must "live.nrepl: the session's lock could not be released"
-          (unlock! (field s lock)))))
+    (leave-session! s)))
 
 ;;; `hold`: from now on a sync checks what the program's files say against
 ;;; the program, and says what does not compile, but lands none of it; the
@@ -3134,7 +3134,7 @@
   (let [s (server)
         a (alloc/malloc-allocator)]
     (must "live.nrepl: the edits' turn could not be taken" (lock! (field s turn)))
-    (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+    (take-session! s)
     (if (not (ready? s))
         (do
           (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
@@ -3145,8 +3145,7 @@
           (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
           (answer! c (.id request) (.session request) (.module s) "((holding))")
           0))
-    (must "live.nrepl: the session's lock could not be released"
-          (unlock! (field s lock)))))
+    (leave-session! s)))
 
 ;;; `land`: the files are held no longer, and the program is sent everything
 ;;; they say that it does not have, as one edit, as `sync` sends it, but whole
@@ -3156,7 +3155,7 @@
   (let [s (server)
         a (alloc/malloc-allocator)]
     (must "live.nrepl: the edits' turn could not be taken" (lock! (field s turn)))
-    (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+    (take-session! s)
     (if (not (ready? s))
         (do
           (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
@@ -3169,8 +3168,7 @@
             (answer! c (.id request) (.session request) (.module s) report)
             (alloc/free a report)
             0)))
-    (must "live.nrepl: the session's lock could not be released"
-          (unlock! (field s lock)))))
+    (leave-session! s)))
 
 ;;; `eval`: one edit, or one expression.
 ;;; REQUEST's code begins with `(module NAME)`, as a file does: the code is
@@ -3232,12 +3230,11 @@
             (and edits
                  (rt/edit-awaits-parked?)
                  (do
-                   (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+                   (take-session! s)
                    (set! (.fixing s) true)
                    (let [landed (and (ready? s) (fix-ahead! c id session ns (.code request) origin))]
                      (set! (.fixing s) false)
-                     (must "live.nrepl: the session's lock could not be released"
-                           (unlock! (field s lock)))
+                     (leave-session! s)
                      landed)))]
       (when (and edits (not ahead))
         (must "live.nrepl: the edits' turn could not be taken" (lock! (field s turn)))
@@ -3257,7 +3254,7 @@
   (let [s (server)
         id (.id request)
         session (.session request)]
-    (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+    (take-session! s)
     ; Without the program's compiler state nothing can be compiled. That is
     ; not one of the semantic's rejections (SPEC.md A3), and has a category of
     ; its own.
@@ -3282,8 +3279,7 @@
                              (origin-at origin (.line l) (.column l))
                              print-length))
                 (None [] (evaluate! c id session ns "" origin code origin print-length)))))
-    (must "live.nrepl: the session's lock could not be released"
-          (unlock! (field s lock)))))
+    (leave-session! s)))
 
 (extern pthread_detach :cc (cc/C) [(ptr i8)] (-> i32))
 (extern pthread_exit :cc (cc/C) [(ptr i8)] (-> void))
@@ -3306,7 +3302,7 @@
     ; program's own, which no client's edit is ordered with, and a client's
     ; edit that waits for the program keeps the turn while it waits, maybe for
     ; the very thread that called the function.
-    (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+    (take-session! s)
     (let [status
             (if (not (ready? s))
                 1
@@ -3332,8 +3328,7 @@
                                   (jit/jit-diagnostic (field s session)))
                         0))
                   status))]
-      (must "live.nrepl: the session's lock could not be released"
-            (unlock! (field s lock)))
+      (leave-session! s)
       (rt/land! (= status 0))
       status)))
 
@@ -3388,21 +3383,21 @@
 ;;; standard error what was done, when anything was.
 (defn sync-all! [(s (ptr Server)) (a (dyn Allocator))] (-> i64)
   (must "live.nrepl: the edits' turn could not be taken" (lock! (field s turn)))
-  (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+  (take-session! s)
   (if (not (ready? s))
       (do
         (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
-        (must "live.nrepl: the session's lock could not be released" (unlock! (field s lock)))
+        (leave-session! s)
         (eprintln "live: the program's files are not followed: {}" (.unavailable s))
         1)
       (if (.held s)
           ; the files are held: what they say is sent when they are let go
           (do
             (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
-            (must "live.nrepl: the session's lock could not be released" (unlock! (field s lock)))
+            (leave-session! s)
             0)
           (let [report (converge! s a "" false false)]
-            (must "live.nrepl: the session's lock could not be released" (unlock! (field s lock)))
+            (leave-session! s)
             (when (!= report "()") (eprintln "live: sync {}" report) 0)
             (alloc/free a report)
             0))))
@@ -3422,11 +3417,11 @@
                 (Err [_] (panic "live.nrepl: the watcher's interval is not a duration")))]
     ; what changed between the build and now is sent first
     (when (= (sync-all! s a) 0)
-      (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+      (take-session! s)
       (let [(mut n) (len (.files s))
             (mut paths) (ArrayList::new [(slice u8)] a)]
         (for [i 0 (load n)] (push! (mut paths) (copy (.path (elem (mut (.files s)) i)))))
-        (must "live.nrepl: the session's lock could not be released" (unlock! (field s lock)))
+        (leave-session! s)
         (for [i 0 (load n)]
           (push! (mut seen) (match (fs/read-file a (get paths i)) (Ok [t] t) (Err [_] (copy ""))))
           (push! (mut settling) false))
@@ -3436,10 +3431,10 @@
           ; followed too. It may have been saved again since it was taken, so
           ; it is looked at as new: the sync that follows sends what changed,
           ; or nothing
-          (must "live.nrepl: the session's lock could not be taken" (lock! (field s lock)))
+          (take-session! s)
           (let [now (len (.files s))]
             (for [i (load n) now] (push! (mut paths) (copy (.path (elem (mut (.files s)) i)))))
-            (must "live.nrepl: the session's lock could not be released" (unlock! (field s lock)))
+            (leave-session! s)
             (for [i (load n) now]
               (push! (mut seen) (copy ""))
               (push! (mut settling) false))
