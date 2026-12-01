@@ -1,0 +1,27 @@
+define -> 0
+cancel ticket 2 -> 0
+first -> 1 cancelled? true
+error: compile-time evaluation was running here when it was cancelled
+  --> <jit>:1:61
+  |
+1 | (module app) (defn spin [(n i64)] (-> i64) (let [(mut i) 0] (loop (set! i (+ (load i) 1)))) n)
+  |                                                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+error: compile-time evaluation cancelled
+  --> <jit>:1:23
+  |
+1 | (module app) (const N (comptime (spin 1)))
+  |                       ^^^^^^^^^^^^^^^^^^^
+note: in expansion of macro `coil.core.comptime`
+    ::: <prelude>:270:1
+    |
+270 | (defn comptime [(value Code)] (-> Code)
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+again -> 1 cancelled? false
+error: in 'const app.N': call to undefined function 'hoisted$0'
+  --> <jit>:1:23
+  |
+1 | (module app) (const N (comptime (spin 1)))
+  |                       ^^^^^^^^^^^^^^^^^^^
+
+cancel ticket 3 -> 0

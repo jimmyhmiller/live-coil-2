@@ -1,0 +1,34 @@
+(module host)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.io" :use *)
+(import "coil.jit" :as jit)
+(import "coil.primitive" :as primitive)
+(import "coil.thread" :as thread)
+(import "coil.time" :as time)
+
+(defstruct Job [(session (ptr jit/JitSession)) (ticket i64)])
+
+(defn canceller [(arg (ptr i8))] (-> (ptr i8))
+  (let [job (primitive/cast (ptr Job) arg)]
+    (match (time/sleep (time/Duration :sec 1 :nsec 500000000)) (Ok [_] 0) (Err [_] 0))
+    (println "cancel ticket {} -> {}" (.ticket (primitive/load job))
+             (jit/jit-cancel! (.session (primitive/load job)) (.ticket (primitive/load job))))
+    arg))
+
+(defn attempt [(s (ptr jit/JitSession)) (what (slice u8)) (source (slice u8))] (-> i64)
+  (let [(mut job) (Job :session s :ticket (jit/jit-next-ticket s))
+        (mut worker) (primitive/zeroed thread/Thread)]
+    (thread/Thread::spawn (mut worker) (primitive/fnptr-of canceller) (primitive/cast (ptr i8) (mut job)))
+    (let [r (jit/jit-compile-with-entry! s source "0")]
+      (println "{} -> {} cancelled? {}\n{}" what r (jit/jit-cancelled? s) (jit/jit-diagnostic s))
+      (thread/Thread::join (mut worker))
+      r)))
+
+(defn main [] (-> i64)
+  (let [(mut s) (jit/jit-session-new (malloc-allocator))]
+    (jit/jit-session-set-quiet! (mut s) true)
+    (println "define -> {}" (jit/jit-compile-with-entry! (mut s)
+      "(module app) (defn spin [(n i64)] (-> i64) (let [(mut i) 0] (loop (set! i (+ (load i) 1)))) n)" "0"))
+    (attempt (mut s) "first" "(module app) (const N (comptime (spin 1)))")
+    (attempt (mut s) "again" "(module app) (const N (comptime (spin 1)))")
+    0))

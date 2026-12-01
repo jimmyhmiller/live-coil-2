@@ -1,0 +1,11 @@
+(module rw1)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.io" :use *)
+(import "coil.jit" :as jit)
+(defn main [] (-> i64)
+  (let [(mut s) (jit/jit-session-new (malloc-allocator))]
+    (jit/jit-session-set-quiet! (mut s) true)
+    (let [rc (jit/jit-compile-with-entry! (mut s) "(module app) (import \"live\")\n(defn F [(x i64)] (-> i64) (+ x 1))\n(defn G [] (-> i64) (F 2))" "(live/commit)")]
+      (println "rc {}" rc)
+      (println "{}" (jit/jit-diagnostic (mut s)))
+      0)))

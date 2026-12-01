@@ -1,0 +1,26 @@
+(module app)
+(import "live")
+(import "live.nrepl")
+(import "coil.io" :use *)
+(import "coil.time" :as time)
+
+(defn spin [(n i64)] (-> i64)
+  (let [(mut i) 0]
+    (loop (set! i (+ (load i) 1))))
+  n)
+(defn stuck [(x Code)] (-> Code)
+  (let [(mut i) 0]
+    (loop (set! i (+ (load i) 1))))
+  x)
+(defn base [] (-> i64) 1)
+(defn seed [] (-> i64) 1)
+(const S (comptime (seed)))
+(defn s-now [] (-> i64) S)
+
+(defn* main [] (-> i64)
+  (println "serving {}" (live/start-nrepl! "127.0.0.1" 0))
+  (loop
+    (match (time/Duration::millis 20)
+      (Ok [d] (time/sleep d))
+      (Err [_] 0)))
+  0)

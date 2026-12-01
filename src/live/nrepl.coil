@@ -72,6 +72,19 @@
    ; interrupt is not held up by a compile that holds the session's lock
    (runs (ArrayList (ptr Running)))
    (runs-lock sync/Mutex)
+   ; under `runs-lock` too: the threads serving a client's request, each with
+   ; the request (`asking!`), and the submission the session compiles, for
+   ; whom (`submitting!`), which an interrupt cancels (`interrupt-op!`)
+   (askers (ArrayList Asker))
+   (compiling Compiling)
+   ; whether a submission since the last `forget-interrupted!` was cancelled
+   ; by an interrupt (`jit-cancelled?`). Under the session's lock
+   (interrupted bool)
+   ; the files of the syncs whose cancel no one form was to blame for, each
+   ; as its index in `files` and a hash of the text it had then, alternately:
+   ; when one of them changes, the forms cancelled with the rest of their sync
+   ; are sent again (`forget-cancels!`)
+   (cancel-batch (ArrayList i64))
    ; the report of the submission that followed the last edit, which goes on
    ; from the edit's (`follow-edit!`), or ""
    (followed (slice u8))
@@ -101,6 +114,26 @@
    ; definition does not compile alone (ruling 3, 2026-11-28); "" otherwise
    (old-code (slice u8))])
 
+;;; A thread of the server serving a client's request: the thread
+;;; (`thread/current-id`), the client's connection, and the request's id and
+;;; session, which are the request's while it is served.
+(defstruct Asker
+  [(thread i64)
+   (connection (ptr Connection))
+   (id (slice u8))
+   (session (slice u8))])
+
+;;; The submission the session compiles, while it does (ACTIVE): its ticket
+;;; (`jit-next-ticket`), and whom it is for, as an `Asker` says; CONNECTION is
+;;; null for a submission no client asked for (the watcher's sync, a function
+;;; compiled when it is called).
+(defstruct Compiling
+  [(active bool)
+   (ticket i64)
+   (connection (ptr Connection))
+   (id (slice u8))
+   (session (slice u8))])
+
 ;;; A definition an `eval` gave the program: its module, what it defines (a
 ;;; name, or an impl's header), and its text. It is drift until a file of the
 ;;; program says it.
@@ -118,7 +151,17 @@
   [(socket socket/TcpConnection)
    ; held while a reply is written, and while `users` changes
    (lock sync/Mutex)
-   (users i64)])
+   (users i64)
+   ; the requests read and not yet served, in the order they came, each a copy
+   ; of its own (`request-copy`): a thread of the connection's own serves them
+   ; (`serve-requests`) while its reader reads on, so an `interrupt` is read
+   ; and answered while a request before it still compiles. Under `queue-lock`
+   (waiting (ArrayList Request))
+   (queue-lock sync/Mutex)
+   ; signalled when a request is added, and when the client has gone
+   (arrived sync/Condition)
+   ; whether the client has gone: its reader reads no more
+   (gone bool)])
 
 (defn must [(what Code) (r Code)] (-> Code)
   `(match ~r
@@ -233,6 +276,11 @@
     (when last
       (must "live.nrepl: a connection's lock could not be destroyed"
             (destroy! (field c lock)))
+      (must "live.nrepl: the lock of a connection's requests could not be destroyed"
+            (destroy! (field c queue-lock)))
+      (must "live.nrepl: the condition of a connection's requests could not be destroyed"
+            (destroy! (field c arrived)))
+      (free! (field c waiting))
       (alloc/free [Connection] (alloc/malloc-allocator) (slice::new c 1))
       0)
     0))
@@ -495,26 +543,161 @@
     (pthread_exit (primitive/cast (ptr i8) 0))
     0))
 
-;;; `interrupt`: stop the expression the request `interrupt-id` sent, which runs
-;;; still (nREPL's): it stops at its next call of a live function, or as it
-;;; waits on a paused one (`live.rt/interrupt!`; research round 23).
+;;; `interrupt`: stop what the request `interrupt-id` sent (nREPL's), which is
+;;; one of:
+;;; - an expression that runs still: it stops at its next call of a live
+;;;   function, or as it waits on a paused one (`live.rt/interrupt!`; research
+;;;   round 23);
+;;; - a request (an eval, a sync) whose submission the session compiles: the
+;;;   compile is cancelled (`jit-cancel!`), at the next loop turn or function
+;;;   call of what it runs at compile time, a `comptime` or a macro; nothing of
+;;;   it lands, and its client is answered `interrupted` with where it stopped
+;;;   (Jimmy, 2026-11-30: compile time is never limited, only cancelled by its
+;;;   client);
+;;; - a request of this connection that waits behind another: it is never
+;;;   served, and its client is answered `interrupted`.
+;;; Ids are the client's own: an expression or request of this connection, and
+;;; of its session when the request names one (research round 24). An interrupt
+;;; that names no id cancels the submission the session compiles, whoever's
+;;; it is (the program's own watcher's sync too), or is answered `session-idle`
+;;; when it compiles none.
 (defn interrupt-op! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
   (let [s (server)
-        (mut found) false]
+        wanted (.interrupt-id request)
+        any (= (len wanted) 0)
+        (mut found) false
+        ; a request of this connection that waits: taken out, to be answered
+        (mut queued) false
+        (mut taken) (primitive/zeroed Request)]
+    (unless any
+      (must "live.nrepl: the lock of a connection's requests could not be taken" (lock! (field c queue-lock)))
+      (for [i 0 (len (.waiting c))]
+        (let [w (get (.waiting c) i)]
+          (when (and (not (load queued))
+                     (= (.id w) wanted)
+                     (or (= (len (.session request)) 0) (= (.session w) (.session request))))
+            (set! taken (unqueue-at! c i))
+            (set! queued true)
+            0)))
+      (must "live.nrepl: the lock of a connection's requests could not be released" (unlock! (field c queue-lock)))
+      0)
     (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
-    ; ids are the client's own: an expression of this connection, and of its
-    ; session when the request names one (research round 24)
-    (for [i 0 (len (.runs s))]
-      (let [run (get (.runs s) i)]
-        (when (and (not (load found))
-                   (= (primitive/cast i64 (.connection run)) (primitive/cast i64 c))
-                   (= (.id run) (.interrupt-id request))
-                   (or (= (len (.session request)) 0) (= (.session run) (.session request)))
-                   (rt/interrupt! (primitive/cast (ptr i8) run)))
-          (set! found true)
-          0)))
+    (when (and (not any) (not (load queued)))
+      (for [i 0 (len (.runs s))]
+        (let [run (get (.runs s) i)]
+          (when (and (not (load found))
+                     (= (primitive/cast i64 (.connection run)) (primitive/cast i64 c))
+                     (= (.id run) wanted)
+                     (or (= (len (.session request)) 0) (= (.session run) (.session request)))
+                     (rt/interrupt! (primitive/cast (ptr i8) run)))
+            (set! found true)
+            0)))
+      0)
+    (let [k (.compiling s)]
+      (when (and (not (load found)) (not (load queued)) (.active k)
+                 (or any
+                     (and (= (primitive/cast i64 (.connection k)) (primitive/cast i64 c))
+                          (= (.id k) wanted)
+                          (or (= (len (.session request)) 0) (= (.session k) (.session request))))))
+        (jit/jit-cancel! (field s session) (.ticket k))
+        ; what it runs of the program's own code, compiled code Coil does not
+        ; poll, stops at live's own interrupt points
+        (rt/cancel-compile!)
+        (set! found true)
+        0))
     (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))
-    (done! c request (if (load found) "done" "interrupt-id-mismatch"))))
+    (when (load queued)
+      (interrupted! c (.id taken) (.session taken)
+                    "live: the request was interrupted before it was served: nothing of it was done\n")
+      (request-free! (load taken))
+      0)
+    (done! c request (cond (or (load found) (load queued)) "done"
+                           any "session-idle"
+                           :else "interrupt-id-mismatch"))))
+
+;;; Fail the compile the calling thread runs code at compile time for, when an
+;;; interrupt cancelled it, saying it was running at WHERE (the text and its
+;;; length): the program's own code a `comptime` runs, compiled code Coil does
+;;; not poll, polls here at live's points (`live.rt/compile-poll!`).
+(defn cancel-poll :cc (cc/C) [(where (ptr u8)) (length i64)] (-> i64)
+  (jit/jit-cancel-poll! (slice::new where length)))
+
+;;; Answer the request ID `interrupted`, saying WHY.
+(defn interrupted! [(c (ptr Connection)) (id (slice u8)) (session (slice u8)) (why (slice u8))] (-> i64)
+  (let [a (alloc/malloc-allocator)
+        (mut reply) (reply-to a id)]
+    (reply-session! (mut reply) session)
+    (reply-string! (mut reply) "err" why)
+    (reply-string! (mut reply) "ex" "interrupted")
+    (reply-status-2! (mut reply) "interrupted" "done")
+    (let [bytes (reply-finish! (mut reply))]
+      (send! c bytes)
+      (alloc/free a bytes)
+      0)))
+
+;;; This thread serves REQUEST, of the client C: a submission it makes is the
+;;; request's, which an interrupt of it cancels.
+(defn asking! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
+  (let [s (server)]
+    (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
+    (push! (mut (.askers s)) (Asker :thread (thread/current-id) :connection c
+                                    :id (.id request) :session (.session request)))
+    (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))))
+
+;;; This thread has served its request.
+(defn asked! [] (-> i64)
+  (let [s (server)
+        self (thread/current-id)
+        (mut kept) 0]
+    (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
+    (for [i 0 (len (.askers s))]
+      (unless (= (.thread (get (.askers s) i)) self)
+        (set! (mut (.askers s)) (load kept) (get (.askers s) i))
+        (set! kept (+ (load kept) 1))
+        0))
+    (loop (if (<= (len (.askers s)) (load kept)) (break) (do (pop! (mut (.askers s))) 0)))
+    (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))))
+
+;;; The session is about to compile a submission, for the request this thread
+;;; serves, if any: an interrupt of the request cancels it. Called with the
+;;; server's lock held, on the thread that submits, right before it does.
+(defn submitting! [(s (ptr Server))] (-> i64)
+  (let [self (thread/current-id)
+        (mut k) (Compiling :active true
+                           :ticket (jit/jit-next-ticket (field s session))
+                           :connection (primitive/cast (ptr Connection) 0)
+                           :id "" :session "")]
+    (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
+    (for [i 0 (len (.askers s))]
+      (let [asker (get (.askers s) i)]
+        (when (= (.thread asker) self)
+          (set! (.connection k) (.connection asker))
+          (set! (.id k) (.id asker))
+          (set! (.session k) (.session asker))
+          0)))
+    (set! (.compiling s) (load k))
+    (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))))
+
+;;; The submission `submitting!` announced has been compiled, landed or not:
+;;; answers whether an interrupt cancelled it, which `interrupted` then says
+;;; too. Called with the server's lock held.
+(defn submitted! [(s (ptr Server))] (-> bool)
+  (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
+  (set! (.active (field s compiling)) false)
+  (set! (.id (field s compiling)) "")
+  (set! (.session (field s compiling)) "")
+  ; under the lock, so an interrupt that found it compiling has done all it
+  ; does to it
+  (rt/compile-ended!)
+  (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))
+  (let [cancelled (jit/jit-cancelled? (field s session))]
+    (when cancelled (set! (.interrupted s) true) 0)
+    cancelled))
+
+;;; No submission since is cancelled, as yet (`interrupted`).
+(defn forget-interrupted! [(s (ptr Server))] (-> i64)
+  (set! (.interrupted s) false)
+  0)
 
 
 ;;; What RUN, an expression, holds once it has run or been stopped: its
@@ -696,7 +879,10 @@
                     (place! s (mut none))
                     ; it lands ahead of the edit that waits, which goes on
                     ; saying what it replaces
-                    (let [first (edit/compile-fix! (field s session) a source)]
+                    (let [first (do (submitting! s)
+                                    (let [status (edit/compile-fix! (field s session) a source)]
+                                      (submitted! s)
+                                      status))]
                       (if (and (!= first 0) (rt/stood-aside?))
                           ; a thread is inside a region: wait for the program
                           ; with the session free, and send it again
@@ -707,7 +893,10 @@
                             (must "live.nrepl: the session's lock could not be taken"
                                   (lock! (field s lock)))
                             (place! s (mut none))
-                            (let [again (edit/compile-fix! (field s session) a source)]
+                            (let [again (do (submitting! s)
+                                            (let [status (edit/compile-fix! (field s session) a source)]
+                                              (submitted! s)
+                                              status))]
                               (when (!= again 0) (rt/release-reserved!) 0)
                               again))
                           first)))]
@@ -788,9 +977,12 @@
                     (places (ptr (ArrayList Place)))
                     (whole bool)] (-> i64)
   (place! s places)
-  (cond (.fixing s) (edit/compile-fix! (field s session) a source)
-        whole (edit/compile-whole! (field s session) a source)
-        :else (edit/compile! (field s session) a source)))
+  (submitting! s)
+  (let [status (cond (.fixing s) (edit/compile-fix! (field s session) a source)
+                     whole (edit/compile-whole! (field s session) a source)
+                     :else (edit/compile! (field s session) a source))]
+    (submitted! s)
+    status))
 
 ;;; `compile-edit!` does, with its transaction entry, but as a candidate that
 ;;; is prepared and then thrown away (`jit-prepare-with-entry!`, whose entry
@@ -803,7 +995,9 @@
                    (places (ptr (ArrayList Place)))]
   (-> i64)
   (place! s places)
+  (submitting! s)
   (let [status (jit/jit-prepare-with-entry! (field s session) source "(live/commit-whole)")]
+    (submitted! s)
     (when (jit/jit-prepared? (field s session))
       (jit/jit-abort-prepared! (field s session))
       0)
@@ -839,12 +1033,15 @@
             (set! (.editing s) c)
             (set! (.editing-id s) id)
             (set! (.editing-session s) session)
+            (forget-interrupted! s)
             (let [status (compile-edit! s a source (mut places) false)]
               (set! (.editing s) (primitive/cast (ptr Connection) 0))
               (when (= status 0) (retired! s ns) 0)
               status))
         report (if (= status 0) (copy (rt/last-report)) (copy ""))
         kind (jit/jit-condition-kind (field s session))
+        ; its client interrupted it as it compiled: nothing of it landed
+        cancelled (and (!= status 0) (.interrupted s))
         ; refused by the survey its entry made: a value the edit would build
         ; again is reached by a pointer it cannot place
         refused (and (!= status 0) (> (len (rt/refusal)) 0))
@@ -852,6 +1049,7 @@
         stranded (and (!= status 0) (> (len (rt/stranded-why)) 0))
         old-code (and (!= status 0) (or stranded (> (len (.old-code s)) 0)))
         why (cond (= status 0) (copy "")
+                  cancelled (copy (jit/jit-diagnostic (field s session)))
                   refused (copy (rt/refusal))
                   stranded (copy (rt/stranded-why))
                   old-code (copy (.old-code s))
@@ -884,7 +1082,8 @@
       (drifted! s a ns code)
       (when (.adopted s) (write-status! s a) 0)
       0)
-    (cond (and (.fixing s) (!= status 0) (= kind 2)) 0
+    (cond cancelled (interrupted! c id session why)
+          (and (.fixing s) (!= status 0) (= kind 2)) 0
           ; with what the migrations left of maps they were to build again
           (= status 0) (answer! c id session ns (rt/with-stale-keys (if (> (len (.followed s)) 0) (.followed s) report)))
           refused (refuse! c id session "needs-migration" why)
@@ -900,7 +1099,7 @@
     (alloc/free a why)
     ; an edit tried ahead of one that waits, which does more than define
     ; paused functions again, is not answered: it waits for its turn
-    (if (and (.fixing s) (!= status 0) (= kind 2)) 1 0)))
+    (if (and (.fixing s) (!= status 0) (= kind 2) (not cancelled)) 1 0)))
 
 ;;; The edit that landed last is followed by the submissions that compute again
 ;;; what it left to (`live.rt/again-source`): a constant computed at compile
@@ -918,7 +1117,10 @@
                          (let [(mut none) (ArrayList::new [Place] a)]
                            (place! s (mut none))
                            (free! (mut none)))
-                         (edit/compile! (field s session) a text))]
+                         (submitting! s)
+                         (let [status (edit/compile! (field s session) a text)]
+                           (submitted! s)
+                           status))]
             (rt/land! (= status 0))
             (if (= status 0)
                 (do (set! (.followed s) (copy (rt/last-report))) 0)
@@ -1024,7 +1226,10 @@
         (push-str! (mut source) ")\n")
         (let [status (do
                        (place! s (mut places))
-                       (jit/jit-compile! (field s session) (str (load source))))
+                       (submitting! s)
+                       (let [status (jit/jit-compile! (field s session) (str (load source)))]
+                         (submitted! s)
+                         status))
               (mut in-code) false]
           (when (!= status 0)
             (for [d 0 (jit/jit-diagnostic-count (field s session))]
@@ -1116,11 +1321,15 @@
         retired (retirements s a ns)
         subject (expression-name! s a)
         head (text3 a "(live/expression-printer " subject "")
-        status (.status (compile-expression! s a ns imports imports-origin retired head code "" origin))]
+        status (do (forget-interrupted! s)
+                   (.status (compile-expression! s a ns imports imports-origin retired head code "" origin)))]
     (alloc/free a head)
     (if (!= status 0)
         (let [why (expression-diagnostic s a ns subject)]
-          (refuse! c id session "does-not-compile" why)
+          ; its client interrupted it as it compiled
+          (if (.interrupted s)
+              (interrupted! c id session why)
+              (refuse! c id session "does-not-compile" why))
           (alloc/free a why)
           0)
         (let [(mut printer) (StrBuf::new a)]
@@ -1145,7 +1354,12 @@
             (alloc/free a head)
             (alloc/free a tail)
             (free! (mut printer))
-            (cond (and (!= (.status compiled) 0) (.in-code compiled))
+            (cond (and (!= (.status compiled) 0) (.interrupted s))
+                    (let [why (expression-diagnostic s a ns printed)]
+                      (interrupted! c id session why)
+                      (alloc/free a why)
+                      0)
+                  (and (!= (.status compiled) 0) (.in-code compiled))
                     ; what Coil finds only after the check, in the expression
                     ; itself, which the printer's subject was checked for and
                     ; not compiled further: the expression's mistake
@@ -1202,6 +1416,12 @@
   [(path (slice u8))
    (tracked files/Tracked)
    (failed (ArrayList (slice u8)))
+   ; the forms whose compile was cancelled by an interrupt, each as three
+   ; texts: its text, Coil's diagnostic, and "1" when it was cancelled with
+   ; the rest of its sync (no one form was to blame), else "". A sync does not
+   ; send one again while the file has it as it is, for it would run on again;
+   ; it is said to be `cancelled` instead
+   (cancelled (ArrayList (slice u8)))
    ; what the last sync of the file found, for `.live/status`: a hash of the
    ; text it read (`text-hash`), and its records for the file, the server's
    (seen i64)
@@ -1264,6 +1484,7 @@
                                    (File :path at
                                          :tracked (load t)
                                          :failed (ArrayList::new [(slice u8)] a)
+                                         :cancelled (ArrayList::new [(slice u8)] a)
                                          :seen (text-hash text)
                                          :status (copy "")
                                          :took (copy "") :took-hash 0))
@@ -1453,7 +1674,12 @@
    (delete-whys (ArrayList (slice u8)))
    ; for each touched form left out, whether it was left out with the rest of
    ; a submission that did not compile, with no diagnostic of its own
-   (with-rest (ArrayList bool))])
+   (with-rest (ArrayList bool))
+   ; for each touched form left out, whether it is left out because its
+   ; compile was cancelled, by an interrupt of this sync or of an earlier one,
+   ; and whether it was cancelled with the rest of its sync (`batch`)
+   (cancelled (ArrayList bool))
+   (batch (ArrayList bool))])
 
 ;;; N empty diagnostics, one for each delete of a plan.
 (defn blank-whys [(a (dyn Allocator)) (n i64)] (-> (ArrayList (slice u8)))
@@ -1469,10 +1695,94 @@
     (when (> (len (get (.delete-whys p) i)) 0) (alloc/free a (get (.delete-whys p) i)) 0))
   (free! (field p delete-whys))
   (free! (field p with-rest))
+  (free! (field p cancelled))
+  (free! (field p batch))
   0)
 
 ;;; What the forms of the file F that were sent and did not land are now:
 ;;; those of PART's plan left out, each with WHYS's diagnostic for it.
+(defn falses [(a (dyn Allocator)) (n i64)] (-> (ArrayList bool))
+  (let [(mut out) (ArrayList::new [bool] a)]
+    (for [i 0 n] (push! (mut out) false))
+    (load out)))
+
+;;; Where in F's cancelled forms (`cancelled`, by threes) the form whose text
+;;; is TEXT is, when its compile was cancelled and F has it as it was then;
+;;; -1 otherwise.
+(defn cancelled-at [(f (ptr File)) (text (slice u8))] (-> i64)
+  (let [(mut at) -1
+        n (/ (len (.cancelled f)) 3)]
+    (for [i 0 n]
+      (when (= (get (.cancelled f) (* 3 i)) text)
+        (set! at (* 3 i))
+        0))
+    (load at)))
+
+;;; Forget the forms of F whose compile was cancelled: all of them when ALL,
+;;; else those cancelled with the rest of their sync.
+(defn forget-file-cancels! [(a (dyn Allocator)) (f (ptr File)) (all bool)] (-> i64)
+  (let [(mut kept) (ArrayList::new [(slice u8)] a)
+        n (/ (len (.cancelled f)) 3)]
+    (for [i 0 n]
+      (if (or all (= (get (.cancelled f) (+ (* 3 i) 2)) "1"))
+          (for [j 0 3] (alloc/free a (get (.cancelled f) (+ (* 3 i) j))))
+          (for [j 0 3] (push! (mut kept) (get (.cancelled f) (+ (* 3 i) j))))))
+    (free! (field f cancelled))
+    (set! (.cancelled f) (load kept))
+    0))
+
+;;; Before a sync: the forms cancelled with the rest of their sync are sent
+;;; again once a file of that sync has changed, and every cancelled form is
+;;; sent again when the sync asks to RETRY (`live sync --retry`).
+(defn forget-cancels! [(s (ptr Server)) (a (dyn Allocator)) (retry bool)] (-> i64)
+  (let [(mut changed) false
+        n (/ (len (.cancel-batch s)) 2)]
+    (for [i 0 n]
+      (let [f (elem (mut (.files s)) (get (.cancel-batch s) (* 2 i)))
+            was (get (.cancel-batch s) (+ (* 2 i) 1))]
+        (match (fs/read-file a (.path f))
+          (Err [_] (do (set! changed true) 0))
+          (Ok [text]
+              (do (when (!= (text-hash text) was) (set! changed true) 0)
+                  (alloc/free a text)
+                  0)))))
+    (when (or retry (load changed))
+      (for [i 0 (len (.files s))]
+        (forget-file-cancels! a (elem (mut (.files s)) i) retry))
+      (clear! (mut (.cancel-batch s)))
+      0)
+    0))
+
+;;; The forms of F whose compile was cancelled are now those PART left out as
+;;; cancelled, read from TEXT: one the file has as it was stays, and one it no
+;;; longer has, or has changed, is forgotten.
+(defn record-cancelled! [(a (dyn Allocator)) (f (ptr File)) (text (slice u8))
+                         (part (ptr Part)) (whys (ptr (ArrayList (slice u8))))] (-> i64)
+  (for [i 0 (len (.cancelled f))] (alloc/free a (get (.cancelled f) i)))
+  (clear! (field f cancelled))
+  (for [i 0 (len (.touched (.plan part)))]
+    (when (and (get (.out part) i) (get (.cancelled part) i))
+      (let [form (get (.forms (.plan part)) (get (.touched (.plan part)) i))]
+        (push! (field f cancelled) (copy (subslice text (.lo form) (.hi form))))
+        (push! (field f cancelled) (copy (get (load whys) i)))
+        (push! (field f cancelled) (copy (if (get (.batch part) i) "1" ""))))
+      0))
+  0)
+
+;;; The file FILE (its index in `files`), whose text is TEXT, was in a sync
+;;; whose cancel no one form was to blame for: when it changes, the forms
+;;; cancelled with the rest of that sync are sent again.
+(defn batch-file! [(s (ptr Server)) (file i64) (text (slice u8))] (-> i64)
+  (let [(mut known) false
+        n (/ (len (.cancel-batch s)) 2)]
+    (for [i 0 n]
+      (when (= (get (.cancel-batch s) (* 2 i)) file) (set! known true) 0))
+    (unless (load known)
+      (push! (mut (.cancel-batch s)) file)
+      (push! (mut (.cancel-batch s)) (text-hash text))
+      0)
+    0))
+
 (defn record-failed! [(a (dyn Allocator)) (f (ptr File)) (text (slice u8))
                       (part (ptr Part)) (whys (ptr (ArrayList (slice u8))))] (-> i64)
   (for [i 0 (len (.failed f))] (alloc/free a (get (.failed f) i)))
@@ -1553,6 +1863,7 @@
                       (push! (mut (.files s))
                              (File :path at :tracked t
                                    :failed (ArrayList::new [(slice u8)] a)
+                                   :cancelled (ArrayList::new [(slice u8)] a)
                                    :seen 0 :status (copy "")
                                    :took (copy "") :took-hash 0))
                       (let [fi (- (len (.files s)) 1)]
@@ -1572,7 +1883,9 @@
                               (push! parts (Part :file fi :plan p :out (load out)
                                                  :out-deletes (load out-deletes)
                                                  :delete-whys (blank-whys a (len (.deletes p)))
-                                                 :with-rest (load with-rest)))
+                                                 :with-rest (load with-rest)
+                                                 :cancelled (falses a (len (.touched p)))
+                                                 :batch (falses a (len (.touched p)))))
                               (push! texts text)
                               (push! whys (load why))
                               0))
@@ -1850,7 +2163,7 @@
 ;;; at the end says. Answers what was done, as a list of records (`sync`'s
 ;;; reply). Called with the edits' turn and the
 ;;; server's lock held; answers with the lock held and the turn let go.
-(defn converge! [(s (ptr Server)) (a (dyn Allocator)) (only (slice u8)) (whole bool)] (-> (slice u8))
+(defn converge! [(s (ptr Server)) (a (dyn Allocator)) (only (slice u8)) (whole bool) (retry bool)] (-> (slice u8))
   (let [(mut report) (StrBuf::new a)
         ; whether what WHOLE sends did not land, and the files are held again
         (mut unlanded) false
@@ -1870,6 +2183,9 @@
         (mut landed-from) 0
         (mut took) (ArrayList::new [i64] a)]
     (push-str! (mut report) "(")
+    ; forms cancelled with the rest of their sync go again once a file of it
+    ; changed; all cancelled forms go again when the sync asks to retry
+    (forget-cancels! s a retry)
     ; while the files are held, every answer says so first; and what they
     ; say is one change, so a sync that names one file checks all of them
     ; together, as they will land
@@ -1931,18 +2247,33 @@
                     (let [(mut out) (ArrayList::new [bool] a)
                           (mut out-deletes) (ArrayList::new [bool] a)
                           (mut with-rest) (ArrayList::new [bool] a)
+                          (mut cancelled) (ArrayList::new [bool] a)
+                          (mut batch) (ArrayList::new [bool] a)
                           (mut why) (ArrayList::new [(slice u8)] a)]
                       (for [k 0 (len (.touched plan))]
-                        (let [twice (get (.twice plan) (get (.touched plan) k))]
-                          ; a form the file writes twice is not sent
-                          (push! (mut out) (> (len twice) 0))
+                        (let [form (get (.forms plan) (get (.touched plan) k))
+                              twice (get (.twice plan) (get (.touched plan) k))
+                              ; a form whose compile was cancelled, as the
+                              ; file has it still: Coil's diagnostic of it
+                              at (cancelled-at f (subslice text (.lo form) (.hi form)))
+                              again (if (>= at 0) (get (.cancelled f) (+ at 1)) "")]
+                          ; a form the file writes twice is not sent, nor one
+                          ; that would run on again
+                          (push! (mut out) (or (> (len twice) 0) (> (len again) 0)))
                           (push! (mut with-rest) false)
-                          (push! (mut why) (if (> (len twice) 0) (copy twice) ""))))
+                          (push! (mut cancelled) (and (= (len twice) 0) (>= at 0)))
+                          (push! (mut batch) (and (= (len twice) 0) (>= at 0)
+                                                  (= (get (.cancelled f) (+ at 2)) "1")))
+                          (push! (mut why) (cond (> (len twice) 0) (copy twice)
+                                                 (> (len again) 0) (copy again)
+                                                 :else ""))))
                       (for [k 0 (len (.deletes plan))] (push! (mut out-deletes) false))
                       (push! (mut parts) (Part :file i :plan plan :out (load out)
                                                :out-deletes (load out-deletes)
                                                :delete-whys (blank-whys a (len (.deletes plan)))
-                                               :with-rest (load with-rest)))
+                                               :with-rest (load with-rest)
+                                               :cancelled (load cancelled)
+                                               :batch (load batch)))
                       (push! (mut texts) text)
                       (push! (mut whys) (load why))
                       0)))))))
@@ -2035,12 +2366,17 @@
           (if (= (len items) 0)
               (do (set! done true) 0)
               (let [status (if (.held s)
-                               (check-edit! s a (str (load source)) (mut places))
+                               (do (forget-interrupted! s)
+                                   (check-edit! s a (str (load source)) (mut places)))
                                (do
                                  (rt/forget-landing!)
                                  (set! (.editing s) (primitive/cast (ptr Connection) 0))
+                                 (forget-interrupted! s)
                                  (compile-edit! s a (str (load source)) (mut places) whole)))
-                    kind (jit/jit-condition-kind (field s session))]
+                    kind (jit/jit-condition-kind (field s session))
+                    ; an interrupt cancelled it as it compiled: the form it
+                    ; ran on in is not sent again while the file has it so
+                    cancel (and (!= status 0) (.interrupted s))]
                 (cond (and (= status 0) (.held s))
                     ; it checks: what it would send is said, and the program
                     ; and what it has of its files are as they were
@@ -2139,7 +2475,18 @@
                           count (jit/jit-diagnostic-count (field s session))]
                       (when (!= kind 1)
                         (for [d 0 count]
-                          (let [at (if (jit/jit-diagnostic-error? (field s session) d)
+                          ; a cancel is blamed on the comptime or macro use
+                          ; that began what ran on, not on where it was
+                          ; running (Coil says both: "… was running here …"
+                          ; and, for the program's own code, "… was running
+                          ; at WHERE …"): a function that loops compiles, and
+                          ; lands when sent alone
+                          (let [at (if (and (jit/jit-diagnostic-error? (field s session) d)
+                                            (not (and cancel
+                                                      (match (find (jit/jit-diagnostic-text (field s session) d)
+                                                                   "compile-time evaluation was running ")
+                                                        (Some [_] true)
+                                                        (None [] false)))))
                                        (jit/jit-diagnostic-offset (field s session) d)
                                        -1)]
                             (for [j 0 (len items)]
@@ -2160,6 +2507,7 @@
                                             (set! blamed (+ (load blamed) 1))
                                             0)
                                           (set! (field part out) (.form item) true)
+                                          (when cancel (set! (field part cancelled) (.form item) true) 0)
                                           (set-why! a (mut whys) (.file item) (.form item)
                                                     (jit/jit-diagnostic-text (field s session) d))
                                           0)
@@ -2189,19 +2537,29 @@
                             (if (>= (.form item) 0)
                                 (do
                                   (set! (field part out) (.form item) true)
-                                  (set! (field part with-rest) (.form item) true)
+                                  ; cancelled with no one form it ran on in:
+                                  ; each is cancelled, as all of them would
+                                  ; run on again
+                                  (if cancel
+                                      (do (set! (field part cancelled) (.form item) true)
+                                          (set! (field part batch) (.form item) true)
+                                          (batch-file! s (.file part) (get texts (.file item))))
+                                      (set! (field part with-rest) (.form item) true))
                                   (set-why! a (mut whys) (.file item) (.form item)
                                             (jit/jit-diagnostic (field s session)))
                                   0)
                                 (do (set! (field part out-deletes) (.delete item) true) 0))))))
-                        (set! rejected-kind (cond (> (len (rt/refusal)) 0) "needs-migration"
+                        (set! rejected-kind (cond cancel ""
+                                                  (> (len (rt/refusal)) 0) "needs-migration"
                                                   (> (len (.old-code s)) 0) "old-code-in-use"
                                                   (= kind 1) "not-implemented"
                                                   (= kind 3) "needs-migration"
                                                   :else "does-not-compile"))
-                        (set! rejected-why (copy (cond (> (len (rt/refusal)) 0) (rt/refusal)
-                                                       (> (len (.old-code s)) 0) (.old-code s)
-                                                       :else (jit/jit-diagnostic (field s session)))))
+                        (unless cancel
+                          (set! rejected-why (copy (cond (> (len (rt/refusal)) 0) (rt/refusal)
+                                                         (> (len (.old-code s)) 0) (.old-code s)
+                                                         :else (jit/jit-diagnostic (field s session)))))
+                          0)
                         (set! done true)
                         0)
                       ; what lands whole lands all of it or none: none of
@@ -2249,17 +2607,19 @@
             f (elem (mut (.files s)) (.file part))
             text (get texts k)]
         (record-failed! a f text part (elem (mut whys) k))
+        (record-cancelled! a f text part (elem (mut whys) k))
         ; what this sync found of the file, for `.live/status`
         (let [(mut st) (StrBuf::new a)]
           (for [i 0 (len (.touched (.plan part)))]
             (when (get (.out part) i)
               (let [form (get (.forms (.plan part)) (get (.touched (.plan part)) i))]
-                (push-str! (mut st) " (pending ")
+                (push-str! (mut st) (if (get (.cancelled part) i) " (cancelled " " (pending "))
                 (push-i64! (mut st) (.line form))
                 (push-str! (mut st) " ")
                 (push-quoted! (mut st) (.key form))
                 (push-str! (mut st) " ")
                 (push-quoted! (mut st) (get (get whys k) i))
+                (when (get (.batch part) i) (push-str! (mut st) " \"with the rest of its sync\"") 0)
                 (push-str! (mut st) ")"))
               0))
           (for [i 0 (len (.deletes (.plan part)))]
@@ -2299,7 +2659,7 @@
                     (push-str! (mut rest) ")")
                     0)
                   (do
-                    (open-record! (mut report) "(pending ")
+                    (open-record! (mut report) (if (get (.cancelled part) i) "(cancelled " "(pending "))
                     (push-quoted! (mut report) (.path f))
                     (push-str! (mut report) " ")
                     (push-i64! (mut report) (.line form))
@@ -2307,6 +2667,9 @@
                     (push-quoted! (mut report) (.key form))
                     (push-str! (mut report) " ")
                     (push-quoted! (mut report) (get (get whys k) i))
+                    (when (get (.batch part) i)
+                      (push-str! (mut report) " \"with the rest of its sync\"")
+                      0)
                     (push-str! (mut report) ")")
                     0)))
             0))
@@ -2451,7 +2814,11 @@
 ;;; `(rejected CATEGORY DIAGNOSTIC)` when what was left to send did not compile
 ;;; and no one form of it was to blame, after the `pending` forms left out
 ;;; before it, and then `(with-rest FILE LINE NAME)` for each form that did not
-;;; land with it; while the files are held, `(held FILE LINE NAME)` for each
+;;; land with it; `(cancelled FILE LINE NAME DIAGNOSTIC)` for each form whose
+;;; compile an interrupt cancelled, which is not sent again until its text
+;;; changes, with `"with the rest of its sync"` after it when no one form was
+;;; to blame (sent again too once a file of that sync changes); a request with
+;;; `retry` "1" sends every cancelled form again; while the files are held, `(held FILE LINE NAME)` for each
 ;;; form that checks and waits to land (LINE 0: a definition taken out), after
 ;;; `(asked FILE)`, the file the request names; `(unreadable FILE LINE COLUMN MESSAGE)`, `(module-changed FILE WAS
 ;;; NOW)`, `(no-module FILE)`, `(gone FILE)` and `(not-in-program FILE)`
@@ -2466,7 +2833,7 @@
           (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
           (refuse! c (.id request) (.session request) "state-unavailable" (.unavailable s)))
         ; `converge!` lets go of the turn
-        (let [report (converge! s a (.file request) false)]
+        (let [report (converge! s a (.file request) false (= (.retry request) "1"))]
           (answer! c (.id request) (.session request) (.module s) report)
           (alloc/free a report)
           0))
@@ -2512,7 +2879,7 @@
           (set! (.held s) false)
           ; `converge!` lets go of the turn; it holds the files again when
           ; what they say does not land whole
-          (let [report (converge! s a "" true)]
+          (let [report (converge! s a "" true false)]
             (answer! c (.id request) (.session request) (.module s) report)
             (alloc/free a report)
             0)))
@@ -2633,7 +3000,7 @@
           (unlock! (field s lock)))))
 
 (extern pthread_detach :cc (cc/C) [(ptr i8)] (-> i32))
-(extern pthread_exit :cc (cc/C) [(ptr i8)] (-> i32))
+(extern pthread_exit :cc (cc/C) [(ptr i8)] (-> void))
 
 ; ---- functions compiled when they are called -------------------------------------------
 
@@ -2748,7 +3115,7 @@
             (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
             (must "live.nrepl: the session's lock could not be released" (unlock! (field s lock)))
             0)
-          (let [report (converge! s a "" false)]
+          (let [report (converge! s a "" false false)]
             (must "live.nrepl: the session's lock could not be released" (unlock! (field s lock)))
             (when (!= report "()") (eprintln "live: sync {}" report) 0)
             (alloc/free a report)
@@ -2904,13 +3271,99 @@
                           (< taken 0) (break :client 0)
                           :else
                             (do
-                              (dispatch! c (mut request))
+                              ; an interrupt is served at once, by the reader:
+                              ; what it stops may be what the connection's
+                              ; own thread is serving
+                              (if (= (.op request) "interrupt")
+                                  (interrupt-op! c (mut request))
+                                  (queue-request! c (mut request)))
                               (mem/move (data buffer)
                                         (primitive/index (data buffer) taken)
                                         (- (load used) taken))
                               (set! used (- (load used) taken))))))))))
       0)
     (alloc/free a buffer)
+    ; the client has gone: what it sent is served, and then its thread ends
+    (must "live.nrepl: the lock of a connection's requests could not be taken" (lock! (field c queue-lock)))
+    (set! (.gone c) true)
+    (must "live.nrepl: a connection's thread could not be told its client has gone"
+          (notify-all! (field c arrived)))
+    (must "live.nrepl: the lock of a connection's requests could not be released" (unlock! (field c queue-lock)))
+    (release! c)
+    (primitive/cast (ptr i8) 0)))
+
+;;; REQUEST, read by C's reader into the reader's buffer, as a copy of its own
+;;; that C's thread serves when the requests before it are served.
+(defn queue-request! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
+  (must "live.nrepl: the lock of a connection's requests could not be taken" (lock! (field c queue-lock)))
+  (push! (field c waiting) (request-copy (load request)))
+  (must "live.nrepl: a connection's thread could not be told of a request"
+        (notify-all! (field c arrived)))
+  (must "live.nrepl: the lock of a connection's requests could not be released" (unlock! (field c queue-lock))))
+
+;;; REQUEST with each of its texts a copy of its own.
+(defn request-copy [(request Request)] (-> Request)
+  (Request :id (copy (.id request))
+           :session (copy (.session request))
+           :op (copy (.op request))
+           :code (copy (.code request))
+           :ns (copy (.ns request))
+           :file (copy (.file request))
+           :line (.line request)
+           :column (.column request)
+           :print-length (.print-length request)
+           :interrupt-id (copy (.interrupt-id request))
+           :retry (copy (.retry request))))
+
+(defn request-free! [(request Request)] (-> i64)
+  (let [a (alloc/malloc-allocator)]
+    (alloc/free a (.id request))
+    (alloc/free a (.session request))
+    (alloc/free a (.op request))
+    (alloc/free a (.code request))
+    (alloc/free a (.ns request))
+    (alloc/free a (.file request))
+    (alloc/free a (.interrupt-id request))
+    (alloc/free a (.retry request))
+    0))
+
+;;; Take the request AT out of C's waiting requests; those after it move up.
+;;; Called with C's `queue-lock` held.
+(defn unqueue-at! [(c (ptr Connection)) (at i64)] (-> Request)
+  (let [taken (get (.waiting c) at)]
+    (for [i at (- (len (.waiting c)) 1)]
+      (set! (field c waiting) i (get (.waiting c) (+ i 1))))
+    (pop! (field c waiting))
+    taken))
+
+;;; The thread of a connection that serves what its client asks, in order, as
+;;; its reader queues it (`queue-request!`), until the client has gone and
+;;; nothing it sent waits. While a request is served, the request is the one
+;;; this thread compiles for (`asking!`): an interrupt of it cancels the
+;;; compile.
+(defn serve-requests [(argument (ptr i8))] (-> (ptr i8))
+  (let [c (primitive/cast (ptr Connection) argument)]
+    (loop
+      (must "live.nrepl: the lock of a connection's requests could not be taken" (lock! (field c queue-lock)))
+      (loop (if (or (> (len (.waiting c)) 0) (.gone c))
+                (break)
+                (do (must "live.nrepl: waiting for a client's request failed"
+                          (wait! (field c arrived) (field c queue-lock)))
+                    0)))
+      (if (= (len (.waiting c)) 0)
+          (do
+            (must "live.nrepl: the lock of a connection's requests could not be released" (unlock! (field c queue-lock)))
+            (break))
+          ; the copy as it was made, which is what is freed: serving it may
+          ; point its texts into themselves (`module-prefix!`)
+          (let [owned (unqueue-at! c 0)
+                (mut request) owned]
+            (must "live.nrepl: the lock of a connection's requests could not be released" (unlock! (field c queue-lock)))
+            (asking! c (mut request))
+            (dispatch! c (mut request))
+            (asked!)
+            (request-free! owned)
+            0)))
     (release! c)
     (primitive/cast (ptr i8) 0)))
 
@@ -2923,17 +3376,38 @@
           (Err [_]
                (do (alloc/free [Connection] a (slice::new c 1)) (break)))
           (Ok [_]
-              (let [(mut reader) (primitive/zeroed thread/Thread)]
+              (let [(mut reader) (primitive/zeroed thread/Thread)
+                    (mut serving) (primitive/zeroed thread/Thread)]
                 (must "live.nrepl: a connection's lock could not be made"
                       (sync/Mutex::init (field c lock)))
-                (set! (.users c) 1)
-                (if (= (thread/Thread::spawn-configured (mut reader)
-                                                        (primitive/fnptr-of read-requests)
+                (must "live.nrepl: the lock of a connection's requests could not be made"
+                      (sync/Mutex::init (field c queue-lock)))
+                (must "live.nrepl: the condition of a connection's requests could not be made"
+                      (sync/Condition::init (field c arrived)))
+                (set! (.waiting c) (ArrayList::new [Request] a))
+                ; the reader's and the thread's that serves what it reads
+                (set! (.users c) 2)
+                (if (= (thread/Thread::spawn-configured (mut serving)
+                                                        (primitive/fnptr-of serve-requests)
                                                         (primitive/cast (ptr i8) c)
                                                         (compiling-thread))
                        (: 0 i32))
+                    (do (pthread_detach (.handle serving)) 0)
+                    (do (release! c) 0))
+                (if (= (thread/Thread::spawn (mut reader)
+                                             (primitive/fnptr-of read-requests)
+                                             (primitive/cast (ptr i8) c))
+                       (: 0 i32))
                     (do (pthread_detach (.handle reader)) 0)
-                    (release! c)))))))
+                    ; no reader: the thread that serves is told the client
+                    ; has gone, and ends
+                    (do
+                      (must "live.nrepl: the lock of a connection's requests could not be taken" (lock! (field c queue-lock)))
+                      (set! (.gone c) true)
+                      (must "live.nrepl: a connection's thread could not be told its client has gone"
+                            (notify-all! (field c arrived)))
+                      (must "live.nrepl: the lock of a connection's requests could not be released" (unlock! (field c queue-lock)))
+                      (release! c))))))))
     (primitive/cast (ptr i8) 0)))
 
 ;;; Where a live build serves when its program does not say (`live.api`): on
@@ -3010,6 +3484,10 @@
         a (alloc/malloc-allocator)]
     (set! (.module s) module)
     (set! (.runs s) (ArrayList::new [(ptr Running)] a))
+    (set! (.askers s) (ArrayList::new [Asker] a))
+    (set! (.cancel-batch s) (ArrayList::new [i64] a))
+    (set! (.compiling s) (Compiling :active false :ticket 0 :connection (primitive/cast (ptr Connection) 0)
+                                    :id "" :session ""))
     (must "live.nrepl: the lock of the running expressions could not be made" (sync/Mutex::init (field s runs-lock)))
     ; before any edit can arrive, or any thread of the program can race one
     (rt/ready-gate)
@@ -3017,6 +3495,7 @@
     (rt/set-notice! (primitive/fnptr-of notice))
     (rt/set-stop! (primitive/fnptr-of stop-run))
     (rt/set-end! (primitive/fnptr-of end-run))
+    (rt/set-cancel-poll! (primitive/fnptr-of cancel-poll))
     ; from here an edit can land: the program's threads run it inside regions
     (rt/arm!)
     (let [(mut worker) (primitive/zeroed thread/Thread)]

@@ -215,6 +215,9 @@ about.
 - `live eval EXPR [MODULE]`: evaluate in the running program.
 - `live hold`, `live land`: hold the files while a change spans several
   saves, then land it as one edit. The Stop hook lands a hold the turn left.
+- `live interrupt`: cancel what the program compiles now, a `comptime` or
+  macro that runs on, whoever sent it (a hook's sync, the watcher's); a
+  sync's form cancelled so is not sent again until it changes.
 - `live hook`, `live session-start`, `live stop-hook`: Claude Code hooks.
   After each Edit or Write of a `.coil` file, the program syncs that file, and
   the agent is told what it took, or what it did not and why (Coil's
@@ -648,12 +651,15 @@ refused, as a struct's is (research round 30). A `comptime` that panics fails it
 with Coil's compile error (Coil f9fbd08d): a constant sent again with a
 function whose code panics at compile time is not computed again, the reply
 says `(not-computed-again "…")`, and it stays marked, to be computed when it
-is sent again. A computation that never ends holds the nREPL server for good. This is a
-documented limit of live-coil. An interrupt cannot stop it, because the
-compiler runs it on a thread of its own that nothing distinguishes from a
-program thread. Coil will not add a way to detect code running at compile
-time, nor a way to cancel a compile (Jimmy's decision, 2026-11-30). live's
-attempt to interrupt compiles stays backed out. A constant that sizes a struct's array is
+is sent again. Compile time is never limited: no quota, step count or
+timeout is put on a `comptime` or a macro, and only a cancel its client asks
+for stops one (Jimmy, 2026-11-30: "get rid of anything that limits compile
+time. We will always allow full compile time execution"). A computation
+that never ends is stopped by an `interrupt` (below): Coil polls a cancel
+word at each loop turn and function entry of code it runs at compile time,
+and a submission whose ticket is cancelled (`jit-cancel!`) fails with a
+located diagnostic. One computed again after its edit landed keeps its value
+and is marked, as one that panics is (`(not-computed-again "…")`). A constant that sizes a struct's array is
 not changed under it (refused, `not-implemented`).
 
 A closure is live (Jimmy, 2026-11-29). live writes
@@ -772,12 +778,41 @@ build's loops: one the compiler would vectorize runs at about half its speed,
 others about as they would (research round 26). A loop in a library's
 code, which is not the program's own, and a `live/blocking` call, are not cut
 short: they stop once they make a live call, turn a loop of the program's, or
-return. An edit is not
-interrupted: it lands whole, and its connection reads an interrupt sent after
-it once it has. An interrupt sent while its expression still compiles finds
-nothing yet. An edit that waits behind an expression says which it is (`the
+return. An edit that has compiled is not
+interrupted: it lands whole, and an interrupt of it once it lands (its
+migrations run) is a mismatch.
+
+A request that compiles is interrupted (Jimmy, 2026-11-30). A connection's
+requests are served in order by a thread of the connection's own, while its
+reader reads on and answers an `interrupt` at once, with none of the
+session's locks: what it stops may be what holds them. Each submission the
+session compiles is announced with its ticket (`jit-next-ticket`) and the
+request it serves, under the lock of the running expressions
+(`submitting!`), and an interrupt of that request's id cancels the ticket
+(`jit-cancel!`). What the submission runs at compile time, a `comptime`, a
+macro, stops at its next loop turn or function entry; nothing of it lands,
+and its client is answered `interrupted`, with Coil's diagnostic of where it
+stopped. That holds for an eval's edit and expression, and for a sync: its
+form is then `(cancelled FILE LINE NAME DIAGNOSTIC)`, not `pending`, and is
+not sent again while the file has its text as it is, for it would run on
+again (any change to its text sends it again); the rest of the save is sent
+without it. When the diagnostic is in no one form of the sync, each form sent
+is cancelled, and its record says so (`"with the rest of its sync"` after
+the diagnostic): those are sent again once any file of that sync changes,
+since a form that was fine is not to wait on its own text (research,
+2026-11-30). `live sync --retry` (a sync request with `retry` "1") sends
+every cancelled form again. A connection's requests are served in order, and
+edits from several connections land in the order they take the edits' turn,
+as before; an interrupt that names no id cancels the ticket that compiles
+when it is read, never a later one. A request of the connection that waits behind another is
+taken out when interrupted, and answered `interrupted` with nothing of it
+done. An interrupt that names no id cancels whatever compiles, whoever sent
+it (the program's own watcher's sync too: `live interrupt`), and is answered
+`session-idle` when nothing compiles. Not cancelled: a C call made at
+compile time, until it returns, and Coil's own check and code generation,
+which run no program code. An edit that waits behind an expression says which it is (`the
 expression sent as `N``) and for how long. An interrupt of an id nothing runs
-is answered `interrupt-id-mismatch`.
+or compiles is answered `interrupt-id-mismatch`.
 
 An edit that gives a paused function another signature, while a thread waits
 on it, is refused as `old-code-in-use` (`live.rt/strands?`; research round

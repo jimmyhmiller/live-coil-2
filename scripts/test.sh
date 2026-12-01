@@ -156,6 +156,13 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# An interrupt cancels a compile: a comptime or macro that runs on, by eval
+# or sync; a sync's form cancelled so is not sent again until it changes.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/cancel_compile.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # Code an eval sends that begins with (module NAME) is sent to NAME.
 if [ $# = 0 ]; then
   out=$(COIL="$COIL" python3 tests/running/eval_module.py 2>&1); rc=$?

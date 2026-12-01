@@ -290,7 +290,7 @@
                     (let [out (primitive/code-list-new)
                           cell (primitive/gensym)]
                       (primitive/code-list-push! out (primitive/code-nth f 0))
-                      (primitive/code-list-push! out (loop-point cell))
+                      (primitive/code-list-push! out (loop-point cell (place-at f)))
                       (for [i 1 (primitive/code-count f)]
                         (primitive/code-list-push! out (with-loop-points (primitive/code-nth f i))))
                       `(let* [~cell (rt/stopping-cell)]
@@ -313,11 +313,16 @@
 
 ;;; The check a turn of a loop begins with, CELL being where the count is: a
 ;;; volatile load, which the compiler does not take out of the loop, as nothing
-;;; the loop does writes it.
-(defn loop-point [(cell Code)] (-> Code)
+;;; the loop does writes it. WHERE is where the loop is written, said when a
+;;; compile an interrupt cancelled stops there.
+(defn loop-point [(cell Code) (where (slice u8))] (-> Code)
   `(if (!= (primitive/volatile-load i64 ~cell) 0)
-       (rt/interrupt-point!)
+       (rt/interrupt-point! ~where)
        0))
+
+;;; Where SITE, a form, is written: its file's name, its line and its column.
+(defn place-at [(site Code)] (-> (slice u8))
+  (primitive/code-str (place site) ":" (primitive/code-col site)))
 
 ;;; M, a module of the checked program, with `with-loop-points` in each of its
 ;;; forms, when it is the program's own.

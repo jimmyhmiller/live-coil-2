@@ -151,6 +151,9 @@
         set-end!
         interrupt!
         interrupt-point!
+        cancel-compile!
+        compile-ended!
+        set-cancel-poll!
         stopping-cell
         running!
         last-report
@@ -358,6 +361,12 @@
    (end (ptr i8))
    (stopped (slice u8))
    (stopped-at i64)
+   ; whether the session's compile is cancelled: the program's own code it
+   ; runs at compile time (a `comptime` that calls a live function) is not
+   ; Coil's to poll, and polls at its next loop turn or live call
+   ; (`cancel-compile!`), with what `set-cancel-poll!` gave, or null
+   (cancelling bool)
+   (cancel-poll (ptr i8))
 
 
    ; where the program's own code is loaded: what tells its functions from
@@ -531,6 +540,14 @@
     ; an expression, or a compile, its client asked to be stopped stops at a
     ; live call
     (when (.interrupted (member g)) (stop-here! g (member g)) 0)
+    (when (.cancelling g)
+      (let [(mut at) (StrBuf::new (alloc/malloc-allocator))]
+        (push-str! (mut at) "its call of `")
+        (push-str! (mut at) name)
+        (push-str! (mut at) "`")
+        (compile-poll! (str (load at)))
+        (free! (mut at)))
+      0)
     (lock-gate! g)
     (for [i 0 (len (.strays g))]
       (when (= (get (.strays g) i) name)
@@ -1647,10 +1664,55 @@
   (primitive/volatile-store! (stopping-cell) (+ (primitive/volatile-load i64 (stopping-cell)) n))
   0)
 
-;;; A turn of a loop of the program's own code while some expression is to be
-;;; stopped: one its client asked to be stopped, on this thread, stops here, as
-;;; at a call of a live function (research round 24).
-(defn interrupt-point! [] (-> i64)
+;;; The session's compile is cancelled by an interrupt (Jimmy, 2026-11-30):
+;;; what it runs of the program's own code at compile time, a `comptime` that
+;;; calls a live function, is compiled code Coil does not poll, so it polls at
+;;; live's own points, each loop turn and live call (`compile-poll!`), until
+;;; `compile-ended!`.
+(defn cancel-compile! [] (-> i64)
+  (let [g (ready-gate)]
+    (lock-gate! g)
+    (unless (.cancelling g)
+      (set! (.cancelling g) true)
+      (stopping-by! 1)
+      0)
+    (unlock-gate! g)))
+
+;;; The session's compile has ended: a cancel of it (`cancel-compile!`) is
+;;; over.
+(defn compile-ended! [] (-> i64)
+  (let [g (ready-gate)]
+    (lock-gate! g)
+    (when (.cancelling g)
+      (set! (.cancelling g) false)
+      (stopping-by! -1)
+      0)
+    (unlock-gate! g)))
+
+;;; F fails the compile the calling thread runs code at compile time for, when
+;;; it is cancelled, saying it was running at the place it is given (the text
+;;; and its length); otherwise it returns (`jit-cancel-poll!`).
+(defn set-cancel-poll! [(f (fnptr (cc/C) [(ptr u8) i64] i64))] (-> i64)
+  (set! (.cancel-poll (ready-gate)) (primitive/cast (ptr i8) f))
+  0)
+
+;;; While a compile is cancelled (`cancel-compile!`): the program's code that
+;;; this thread runs at compile time for it, if any, stops here, WHERE, and the
+;;; compile fails as Coil's own poll fails it.
+(defn compile-poll! [(where (slice u8))] (-> i64)
+  (let [g (gate)]
+    (when (and (.cancelling g) (!= (primitive/cast i64 (.cancel-poll g)) 0))
+      (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr u8) i64] i64) (.cancel-poll g))
+                          (data where) (len where))
+      0)
+    0))
+
+;;; A turn of a loop of the program's own code, at WHERE, while some
+;;; expression is to be stopped: one its client asked to be stopped, on this
+;;; thread, stops here, as at a call of a live function (research round 24);
+;;; and so does a compile an interrupt cancelled (`cancel-compile!`).
+(defn interrupt-point! [(where (slice u8))] (-> i64)
+  (compile-poll! where)
   (let [g (gate)
         found (key-get (.key g))]
     (when (!= (primitive/cast i64 found) 0)

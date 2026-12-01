@@ -35,10 +35,12 @@
    (column i64)
    (print-length (Option i64))
    ; `interrupt`: the request whose evaluation is to be stopped
-   (interrupt-id (slice u8))])
+   (interrupt-id (slice u8))
+   ; `sync`: "1" to send again the forms whose compile was cancelled
+   (retry (slice u8))])
 
 (defn request-empty [] (-> Request)
-  (Request :id "" :session "" :op "" :code "" :ns "" :file "" :line 0 :column 0 :print-length (None) :interrupt-id ""))
+  (Request :id "" :session "" :op "" :code "" :ns "" :file "" :line 0 :column 0 :print-length (None) :interrupt-id "" :retry ""))
 
 ; What reading a string left in the cursor when it could not: the input stops
 ; before the string ends, or is not bencode.
@@ -94,6 +96,7 @@
         (= key "ns") (set! (.ns request) value)
         (= key "file") (set! (.file request) value)
         (= key "interrupt-id") (set! (.interrupt-id request) value)
+        (= key "retry") (set! (.retry request) value)
         :else 0)
   0)
 

@@ -1,0 +1,11 @@
+(module main)
+(import "live")
+
+(defn spin [(n i64)] (-> i64)
+  (let [(mut i) 0]
+    (loop (set! i (+ (load i) 1))))
+  n)
+(defn base [] (-> i64) 1)
+
+(defn* main [] (-> i64)
+  (base))
