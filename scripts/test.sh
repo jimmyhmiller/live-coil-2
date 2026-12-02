@@ -8,6 +8,17 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 COIL=${COIL:-$(command -v coil)}
 [ -x "$COIL" ] || { echo "FAIL: no compiler (set COIL)"; exit 2; }
+# each test's whole output, of which what follows prints the end
+LOGS=${LIVE_TEST_LOGS:-$(mktemp -d)}
+mkdir -p "$LOGS"
+echo "each test's whole output: $LOGS"
+python3() {
+  local log rc
+  log="$LOGS/$(basename "$1" .py).log"
+  command python3 "$@" > "$log" 2>&1; rc=$?
+  cat "$log"
+  return $rc
+}
 fail=0
 tests=("$@")
 [ ${#tests[@]} -gt 0 ] || tests=(tests/*_host.coil)
