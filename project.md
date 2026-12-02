@@ -890,9 +890,12 @@ point at it: a string literal the function stored in a global read as whatever
 was there next, or faulted, once the function was defined again. No thread is
 in the code, so the gate cannot tell. Kept, a program grows by about 60 KB an
 edit (measured over 100 edits), which breaks the rule that memory is bounded;
-a wrong value with no error is worse. It is turned on again, after evaluations
-too, with a Coil that keeps a session's constant data and frees only code.
-tests/running/kept_data.py holds it to that.
+a wrong value with no error is worse. Code can outlive its function as data
+does, where live cannot see it: a pointer to an anonymous function or to a
+generic's instance, a trait object's table, a thread started on an anonymous
+function. So a Coil that keeps a session's constant data is not enough to give
+code back again: it has to say which retired code nothing can point at.
+tests/running/kept_data.py holds both to that.
 
 Not done: a library's functions that run outside its callbacks (Veneer's
 event loop itself) run outside every region.

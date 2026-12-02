@@ -847,8 +847,13 @@
 ;;; function's constant data with its code, and the program may still point at
 ;;; it: a string literal the function stored in a global reads as whatever is
 ;;; there next, or faults (research round 48, live-coil-2-bugs c6nixijn9qz).
-;;; No thread is in the code, so nothing at the gate says so. It is kept, and
-;;; the program grows with each edit, until a Coil that frees the code alone.
+;;; No thread is in the code, so nothing at the gate says so. Code outlives its
+;;; function too, where live cannot see it: a pointer to an anonymous function
+;;; or to a generic's instance, a trait object's table, a thread started on an
+;;; anonymous function (live-research's r48 probe; tests/running/kept_data.py).
+;;; So all of it is kept, and the program grows with each edit. A Coil that
+;;; keeps a session's constant data is not enough to turn this on: it has to
+;;; say which retired code nothing can point at.
 (const RECLAIMS false)
 
 ;;; An edit has landed: give back what earlier edits retired (`RECLAIMS`), once
