@@ -189,6 +189,20 @@ def main() -> int:
             said, stop = interrupted(1.5, "sync")
             check("a sync interrupted as it computes constants again says which it did not",
                   stop == ["done"] and "(redefined fsum)" in said and "(not-computed-again " in said, (said, stop))
+            # the command that stops it says only what is so: the function has
+            # landed, and what computes the constants with it is what stops
+            sent = c.send(op="sync", retry="1")
+            time.sleep(1.5)
+            told = subprocess.run([str(work / "live"), "interrupt"], cwd=work, capture_output=True, text=True, timeout=90)
+            check("`live interrupt` of that says what it stopped lands nothing, not that nothing landed",
+                  told.returncode == 0 and "is cancelled, and lands nothing" in told.stdout
+                  and "nothing of it landed" not in told.stdout, (told.returncode, told.stdout, told.stderr))
+            while True:
+                m = c.receive()
+                if m.get("id") == sent and "status" in m:
+                    break
+            check("and the sync it stopped says which constants are behind",
+                  "(not-computed-again " in m.get("value", ""), m)
             for again in ("the next sync", "and the one after"):
                 said = ask("sync")
                 check(f"so does {again}", "(not-computed-again " in said and " S)" in said and " S2)" in said, said)

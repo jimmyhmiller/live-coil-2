@@ -525,8 +525,8 @@
           (for [i 0 (len (.status reply))]
             (when (= (get (.status reply) i) "session-idle") (set! idle true) 0))
           (if (load idle)
-              (do (println "live: the program compiles nothing now: nothing was interrupted") 1)
-              (do (println "live: what the program was compiling is cancelled; nothing of it landed, and whoever sent it is told so") 0)))))))
+              (do (println "live: the program compiles nothing that can be stopped now: nothing was interrupted") 1)
+              (do (println "live: what the program was compiling is cancelled, and lands nothing; whoever sent it is told so, and what had landed before it") 0)))))))
 
 (defn eval-usage [] (-> i64)
   (eprintln "usage: live eval [--print-length N] EXPR [NS]   (N: how many elements of a list to print, 0 or more, or -1 for all)")
@@ -762,8 +762,10 @@
                         While a form an interrupt cancelled is among it, nothing lands and the files stay
                         held; --retry sends that form again with the rest.
   live interrupt        cancel what the program compiles now (a comptime or macro that runs on), whoever
-                        sent it: nothing of it lands. A sync's form cancelled so is not sent again
-                        until it changes.
+                        sent it: what is stopped lands nothing, and what a sync had landed before it stays
+                        (constants are computed again after the function they call lands). A sync's form in
+                        which the program's own code ran on is not sent again until it changes, or with
+                        --retry; otherwise the next sync sends it again.
   live hook             Claude Code PostToolUse hook for Edit and Write of .coil files.
   live session-start    Claude Code SessionStart hook.
   live stop-hook        Claude Code Stop hook.
