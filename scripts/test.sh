@@ -177,6 +177,13 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# After an interrupted sync or land: a land is whole still, and a constant left
+# behind is said to be.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/after_interrupt.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # What an interrupt is answered is true, whenever it comes.
 if [ $# = 0 ]; then
   out=$(COIL="$COIL" python3 tests/running/interrupt_truth.py 2>&1); rc=$?

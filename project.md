@@ -844,9 +844,18 @@ program, under the gate's lock (`live.rt/publish-allowed!`): an interrupt before
 that lands nothing of it, and one after is a mismatch, as it lands. An
 expression interrupted as it compiled, or before its thread began, runs nothing.
 One whose interrupt comes as it ends is answered `interrupted`, saying that it
-ran to its end and what it answered. A sync's forms stopped so are `(cancelled
-…)`, as any a compile's cancel stopped: sent again when they change, or when
-the sync asks (`retry`). Not cancelled: a C call made at
+ran to its end and what it answered.
+
+A sync's form an interrupt stopped is `(cancelled …)`. One in which the program's
+own code ran on at compile time would run on again, so it is kept back until it
+changes or the sync asks to `retry`. When nothing of the program's was running
+(`live.nrepl/ran-on?`: live's lowering and the library's macros are compile-time
+code too), none of the sync lands, and the next sends it all again. A `land`
+lands all of the held change or none: while a form is kept back nothing lands,
+and the files stay held. A constant not computed again with the function that
+landed is `(not-computed-again …)` in every sync, not only the first, until it
+is computed (`retry`, or the function changed), defined again or deleted
+(`live.rt/Owed`; research round 51; tests/running/after_interrupt.py). Not cancelled: a C call made at
 compile time, until it returns, and Coil's own check and code generation,
 which run no program code. An edit that waits behind an expression says which it is (`the
 expression sent as `N``) and for how long. An interrupt of an id nothing runs

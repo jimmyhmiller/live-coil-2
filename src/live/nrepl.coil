@@ -844,6 +844,33 @@
       (when cancelled (set! (.interrupted s) true) 0)
       cancelled)))
 
+;;; Whether the session's last submission, which an interrupt stopped, was
+;;; running the program's own code at compile time, which would run on again: a
+;;; macro or a comptime that loops. Coil says where it was. Live's own lowering
+;;; and the library's macros are compile-time code too, and an interrupt that
+;;; comes as they run stops a compile that would have ended (research round 51).
+(defn ran-on? [(s (ptr Server))] (-> bool)
+  (let [text (jit/jit-diagnostic (field s session))
+        here "compile-time evaluation was running here when it was cancelled"]
+    (if (match (find text "compile-time evaluation was running at ") (Some [_] true) (None [] false))
+        ; compiled code of the program, which says its own place
+        true
+        (match (find text here)
+          (None [] false)
+          (Some [at]
+            (let [rest (subslice text (+ at (len here)) (len text))]
+              (match (find rest "--> ")
+                (None [] false)
+                (Some [arrow]
+                  (let [from (+ arrow 4)
+                        (mut to) from]
+                    (loop (if (or (>= (load to) (len rest)) (= (cast i64 (get rest (load to))) 10)) (break) (set! to (+ (load to) 1))))
+                    ; a turn of a loop of the program's is live.rt's to look at
+                    (let [place (subslice rest from (load to))]
+                      (not (or (starts-with place "<bundled")
+                               (starts-with place "<prelude")
+                               (match (find place "/live.coil:") (Some [_] true) (None [] false))))))))))))))
+
 ;;; What to say of the session's last submission, which an interrupt stopped:
 ;;; Coil's diagnostic, or live's word when it compiled and did not land.
 (defn interrupted-why [(s (ptr Server))] (-> (slice u8))
@@ -1169,7 +1196,8 @@
   (place! s places)
   (submitting! s)
   (let [status (jit/jit-prepare-with-entry! (field s session) source "(live/commit-whole)")]
-    (let [interrupted (submitted! s false)]
+    ; a check that passed has nothing left to stop, as an edit that landed has
+    (let [interrupted (submitted! s (= status 0))]
       (when (jit/jit-prepared? (field s session))
         (jit/jit-abort-prepared! (field s session))
         0)
@@ -1308,8 +1336,11 @@
                 (do (set! (.followed s) (copy (rt/last-report))) 0)
                 (do
                   ; the edit has landed: its reply says what was not computed
-                  (let [why (with-compile-time-why a (jit/jit-diagnostic (field s session)))]
-                    (rt/again-failed! why)
+                  (let [late (and (.interrupted s) (or (rt/interrupted-landing?) (not (ran-on? s))))
+                        why (if (rt/interrupted-landing?)
+                                (copy (rt/compile-time-why))
+                                (with-compile-time-why a (jit/jit-diagnostic (field s session))))]
+                    (rt/again-failed! why late)
                     (alloc/free a why))
                   (set! (.followed s) (copy (rt/last-report)))
                   (break)))
@@ -1878,6 +1909,9 @@
    ; and whether it was cancelled with the rest of its sync (`batch`)
    (cancelled (ArrayList bool))
    (batch (ArrayList bool))
+   ; and whether nothing of the program's ran on as it was interrupted
+   ; (`ran-on?`), so it is sent again with the next sync
+   (late (ArrayList bool))
    ; for each touched form left out as cancelled, whether it goes in an edit
    ; of this sync of its own, once the rest has landed: what it depends on is
    ; sent (`resend-cancelled-dependents!`), and its compile-time code is to run
@@ -1904,6 +1938,7 @@
   (free! (field p with-rest))
   (free! (field p cancelled))
   (free! (field p batch))
+  (free! (field p late))
   (free! (field p after))
   (free! (field p landed))
   (free! (field p landed-deletes))
@@ -2115,7 +2150,7 @@
   (for [i 0 (len (.cancelled f))] (alloc/free a (get (.cancelled f) i)))
   (clear! (field f cancelled))
   (for [i 0 (len (.touched (.plan part)))]
-    (when (and (get (.out part) i) (get (.cancelled part) i))
+    (when (and (get (.out part) i) (get (.cancelled part) i) (not (get (.late part) i)))
       (let [form (get (.forms (.plan part)) (get (.touched (.plan part)) i))
             form-text (subslice text (.lo form) (.hi form))
             diag (get (load whys) i)]
@@ -2243,6 +2278,7 @@
                                                  :with-rest (load with-rest)
                                                  :cancelled (falses a (len (.touched p)))
                                                  :batch (falses a (len (.touched p)))
+                                                 :late (falses a (len (.touched p)))
                                                  :after (falses a (len (.touched p)))
                                                  :landed (falses a (len (.touched p)))
                                                  :landed-deletes (falses a (len (.deletes p)))))
@@ -2514,6 +2550,27 @@
     (free! (mut out))
     0))
 
+;;; What PARTS send lands whole, and a form of them is not to be sent (one an
+;;; interrupt stopped, that would run on again, or one written twice): none of
+;;; it is. Whether there is such a form, and something to keep back for it.
+(defn withhold! [(parts (ptr (ArrayList Part)))] (-> bool)
+  (let [(mut withheld) false]
+    (for [k 0 (len (load parts))]
+      (let [part (elem parts k)]
+        (for [i 0 (len (.out part))]
+          (when (and (get (.out part) i) (not (get (.after part) i))) (set! withheld true) 0))))
+    (when (load withheld)
+      (for [k 0 (len (load parts))]
+        (let [part (elem parts k)]
+          (for [i 0 (len (.out part))]
+            (unless (get (.out part) i)
+              (set! (field part out) i true)
+              (set! (field part with-rest) i true)
+              0))
+          (for [i 0 (len (.out-deletes part))] (set! (field part out-deletes) i true))))
+      0)
+    (load withheld)))
+
 ;;; Send the program the forms of its files it does not have, read from disk
 ;;; now: the files whose paths ONLY names, or every file when ONLY is empty.
 ;;; A form that does not compile is left out and the rest are sent again,
@@ -2546,6 +2603,8 @@
     ; forms cancelled with the rest of their sync go again once a file of it
     ; changed; all cancelled forms go again when the sync asks to retry
     (forget-cancels! s a retry)
+    ; and a constant left behind what computes it is computed again
+    (when (not (.held s)) (rt/owed-again! retry) 0)
     ; while the files are held, every answer says so first; and what they
     ; say is one change, so a sync that names one file checks all of them
     ; together, as they will land
@@ -2634,6 +2693,7 @@
                                                :with-rest (load with-rest)
                                                :cancelled (load cancelled)
                                                :batch (load batch)
+                                               :late (falses a (len (.touched plan)))
                                                :after (falses a (len (.touched plan)))
                                                :landed (falses a (len (.touched plan)))
                                                :landed-deletes (falses a (len (.deletes plan)))))
@@ -2652,13 +2712,14 @@
     ; a cancelled form goes again with what it depends on
     (resend-cancelled-dependents! s a (mut parts) (mut texts) (mut whys))
     ; send what is left, until it lands or nothing is left
-    (let [(mut done) false
+    (let [(mut done) (and whole (withhold! (mut parts)))
           ; whether this sync holds the edits' turn: it is let go after each
           ; edit, as an edit lets it go, and taken again to send what is left
           (mut turn) true
           ; what the last edit that landed said (`rt/last-report`), which the
           ; report of what follows it goes on from
           (mut edit-said) ""]
+      (when (load done) (set! unlanded true) 0)
       (loop
         (when (load done) (break))
         (for [m 0 (len migrations)] (set! (.sent (elem (mut migrations) m)) false))
@@ -2748,7 +2809,10 @@
                     kind (jit/jit-condition-kind (field s session))
                     ; an interrupt cancelled it as it compiled: the form it
                     ; ran on in is not sent again while the file has it so
-                    cancel (and (!= status 0) (.interrupted s))]
+                    cancel (and (!= status 0) (.interrupted s))
+                    ; it would have ended: no form is to blame, none of them
+                    ; lands, and the next sync sends them all again
+                    early (and cancel (or (rt/interrupted-landing?) (not (ran-on? s))))]
                 (cond (and (= status 0) (.held s))
                     ; it checks: what it would send is said, and the program
                     ; and what it has of its files are as they were
@@ -2876,7 +2940,7 @@
                   :else
                     (let [(mut blamed) 0
                           count (jit/jit-diagnostic-count (field s session))]
-                      (when (!= kind 1)
+                      (when (and (!= kind 1) (not early))
                         (for [d 0 count]
                           ; a cancel is blamed on the comptime or macro use
                           ; that began what ran on, not on where it was
@@ -2946,8 +3010,12 @@
                                   ; run on again
                                   (if cancel
                                       (do (set! (field part cancelled) (.form item) true)
-                                          (set! (field part batch) (.form item) true)
-                                          (batch-file! s (.file part) (get texts (.file item))))
+                                          (if early
+                                              (set! (field part late) (.form item) true)
+                                              (do
+                                                (set! (field part batch) (.form item) true)
+                                                (batch-file! s (.file part) (get texts (.file item)))
+                                                0)))
                                       (set! (field part with-rest) (.form item) true))
                                   (set-why! a (mut whys) (.file item) (.form item)
                                             (if cancel (interrupted-why s) (jit/jit-diagnostic (field s session))))
@@ -3012,6 +3080,16 @@
       (when (load turn)
         (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
         0))
+    ; a constant left behind is computed though no edit landed for it to follow
+    (when (not (.held s))
+      (let [before (copy (rt/last-report))]
+        (set! (.followed s) "")
+        (follow-edit! s a)
+        (when (> (len (.followed s)) 0)
+          (push-records! (mut report) (report-after (.followed s) before))
+          0)
+        (alloc/free (alloc/malloc-allocator) before))
+      0)
     ; what an earlier edit of the sync landed was left out of the later ones
     ; only: it landed
     (for [k 0 (len parts)]
@@ -3042,6 +3120,7 @@
                 (push-str! (mut st) " ")
                 (push-quoted! (mut st) (get (get whys k) i))
                 (when (get (.batch part) i) (push-str! (mut st) " \"with the rest of its sync\"") 0)
+                (when (get (.late part) i) (push-str! (mut st) " \"sent again by the next sync\"") 0)
                 (push-str! (mut st) ")"))
               0))
           (for [i 0 (len (.deletes (.plan part)))]
@@ -3091,6 +3170,9 @@
                     (push-quoted! (mut report) (get (get whys k) i))
                     (when (get (.batch part) i)
                       (push-str! (mut report) " \"with the rest of its sync\"")
+                      0)
+                    (when (get (.late part) i)
+                      (push-str! (mut report) " \"sent again by the next sync\"")
                       0)
                     (push-str! (mut report) ")")
                     0)))
@@ -3184,6 +3266,10 @@
           0)
         0))
     (free! (mut took))
+    ; the constants still behind what computes them
+    (let [owed (rt/owed-records)]
+      (push-records! (mut report) owed)
+      (alloc/free a owed))
     ; what runs that no file says, and then all of it in `.live/status`,
     ; while the migrations that wait are still here to say
     (report-drift! s a (mut report))
@@ -3299,7 +3385,7 @@
           (set! (.held s) false)
           ; `converge!` lets go of the turn; it holds the files again when
           ; what they say does not land whole
-          (let [report (converge! s a "" true false)]
+          (let [report (converge! s a "" true (= (.retry request) "1"))]
             (answer! c (.id request) (.session request) (.module s) report)
             (alloc/free a report)
             0)))

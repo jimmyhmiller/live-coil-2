@@ -1787,6 +1787,7 @@
         (set! (.handled l) (primitive/code-str "walk " (primitive/code-source (.module l))) 1)
         0)
       (deleted! l name (if constant "const" "def"))
+      (when constant (settled! l name) 0)
       (records-put! (.roots l) key `())
       (recheck-dependents! l entries target name (no-types))
       (recheck-through-fixed! l entries target name (no-types))
@@ -5531,6 +5532,15 @@
               0)))))
     (load found)))
 
+;;; The edit L lowers defines the constant NAME again, or deletes it: one left
+;;; behind what computes it is so no longer, once it lands
+;;; (`live.rt/const-settled!`).
+(defn settled! [(l (ptr Lowering)) (name Code)] (-> i64)
+  (primitive/code-list-push! (.updates l)
+                                           `(rt/const-settled! ~(primitive/code-nth `(~(primitive/code-source (.module l))) 0)
+                                                               ~(primitive/code-nth `(~(primitive/code-source name)) 0)))
+  0)
+
 ;;; Lower F, a constant. One the program has is defined again as F says, and
 ;;; what reads it is compiled again: a function, or a global, which keeps what
 ;;; its cell holds. A type or another constant that reads it was made from the
@@ -5607,6 +5617,7 @@
                 (recheck-through-fixed! l entries target name (no-types))
                 (reshape-globals! l entries name target (no-types))
                 (primitive/code-list-push! (.report l) `(redefined ~name))
+                (settled! l name)
                 0)
               0))))
 

@@ -196,11 +196,23 @@
                           (push-str! (mut b) "`") (push-str! (mut b) (arg value r 3))
                           (push-str! (mut b) "` (") (push-str! (mut b) (shown-path a (arg value r 1)))
                           (push-str! (mut b) ":") (push-str! (mut b) (arg value r 2))
-                          (push-str! (mut b) (if (> (len (arg value r 5)) 0)
-                                                 ") was interrupted as it compiled, with the rest of its save: something ran on at compile time (a comptime or a macro) where it says, and no one form could be blamed, so none of them landed. They are sent again when a file of that save changes, or with `live sync --retry`:"
-                                                 ") was interrupted as it compiled, running at compile time (a comptime or a macro) where it says, so the program still runs the old one. It is not sent again until you change it (or `live sync --retry`):"))
+                          (push-str! (mut b) (cond (= (arg value r 5) "sent again by the next sync")
+                                                     ") was interrupted before it landed, so the program still runs the old one. The next `live sync` or `live land` sends it again:"
+                                                   (> (len (arg value r 5)) 0)
+                                                     ") was interrupted as it compiled, with the rest of its save: something ran on at compile time (a comptime or a macro) where it says, and no one form could be blamed, so none of them landed. They are sent again when a file of that save changes, or with `--retry` (`live sync --retry`, or `live land --retry` of held files):"
+                                                   :else
+                                                     ") was interrupted as it compiled, running at compile time (a comptime or a macro) where it says, so the program still runs the old one. It is not sent again until you change it, or with `--retry` (`live sync --retry`, or `live land --retry` of held files):"))
                           (problem! (mut v) (str (load b)))
                           (problem-detail! (mut v) (arg value r 4))
+                          (free! (mut b)))
+                      ; what a constant is computed with landed, and the
+                      ; constant was not computed again with it
+                      (= head "not-computed-again")
+                        (let [(mut b) (StrBuf::new a)]
+                          (set! (.pendings v) (+ (.pendings v) 1))
+                          (push-str! (mut b) "what is computed at compile time with what landed was not computed again, and keeps the value it had, until what it calls changes or `live sync --retry`: ")
+                          (push-str! (mut b) (text-of value r))
+                          (problem! (mut v) (str (load b)))
                           (free! (mut b)))
                       (= head "pending-delete")
                         (let [(mut b) (StrBuf::new a)]
@@ -493,7 +505,7 @@
 ;;; A hold says so; a land says what landed, as `live sync` does, and exits
 ;;; as it does.
 (defn held-command [(a (dyn Allocator)) (op (slice u8))] (-> i64)
-  (match (ask-near a (here a) op)
+  (match (ask-near a (here a) op (and (> (args/count) 2) (= (args/nth 2) "--retry")))
     (None [] (do (eprintln "live: no live program serves here") 2))
     (Some [v0]
       (let [(mut v) v0]
@@ -661,17 +673,18 @@
 ;;; Ask the program near DIR for a sync of every file: its verdict, or none
 ;;; when no program serves there.
 (defn sync-near [(a (dyn Allocator)) (dir (slice u8))] (-> (Option Verdict))
-  (ask-near a dir "sync"))
+  (ask-near a dir "sync" false))
 
 ;;; Ask the program near DIR for OP (`sync`, `hold`, `land`), which answers
 ;;; records as a sync does: its verdict, or none when no program serves there.
-(defn ask-near [(a (dyn Allocator)) (dir (slice u8)) (op (slice u8))] (-> (Option Verdict))
+(defn ask-near [(a (dyn Allocator)) (dir (slice u8)) (op (slice u8)) (retry bool)] (-> (Option Verdict))
   (let [port (client/port-near a dir)]
     (if (< port 0)
         (None)
         (let [(mut kv) (ArrayList::new [(slice u8)] a)]
           (push! (mut kv) "id") (push! (mut kv) "1")
           (push! (mut kv) "op") (push! (mut kv) op)
+          (when retry (push! (mut kv) "retry") (push! (mut kv) "1") 0)
           (match (client/ask a port (slice kv) "1")
             (client/Unreachable [_] (None))
             (client/Answered [reply]
@@ -717,7 +730,7 @@
                 (Some [v1]
                   ; a turn that held the files lands what they say as it ends
                   (let [(mut v) (if (.holding v1)
-                                    (match (ask-near a cwd "land") (Some [w] w) (None [] v1))
+                                    (match (ask-near a cwd "land" false) (Some [w] w) (None [] v1))
                                     v1)]
                     (when (> (+ (+ (.count v) (.drifts v)) (.restarts v)) 0)
                       (let [(mut out) (StrBuf::new a)]
@@ -745,7 +758,9 @@
                         by default 100, or what LIVE_PRINT_LENGTH says where the program runs).
   live hold             hold the program's files: each save is checked against the running program
                         and none of it lands, until `live land` sends it all as one edit.
-  live land             let the files go: send everything they say as one edit, as `live sync` does.
+  live land [--retry]   let the files go: send everything they say as one edit, as `live sync` does.
+                        While a form an interrupt cancelled is among it, nothing lands and the files stay
+                        held; --retry sends that form again with the rest.
   live interrupt        cancel what the program compiles now (a comptime or macro that runs on), whoever
                         sent it: nothing of it lands. A sync's form cancelled so is not sent again
                         until it changes.

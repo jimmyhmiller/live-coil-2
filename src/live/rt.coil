@@ -23,6 +23,9 @@
 
 (export publish-begin!
         const-again-later!
+        const-settled!
+        owed-again!
+        owed-records
         again-source
         again-failed!
         strands?
@@ -148,6 +151,7 @@
         members-now
         compile-time-why
         say-interrupted-check!
+        interrupted-landing?
         forget-compile-time-why!
         uncovered!
         arm!
@@ -647,6 +651,11 @@
   (subslice (slice::new (primitive/cast (ptr u8) (compile-time-why-text)) 1024)
             0
             (primitive/load (compile-time-why-length))))
+
+;;; Whether the last submission was stopped as it was about to land
+;;; (`publish-allowed!`): it compiles, and would land sent again.
+(defn interrupted-landing? [] (-> bool)
+  (starts-with (compile-time-why) "live: it was interrupted as it was about to land"))
 
 (defn forget-compile-time-why! [] (-> i64)
   (primitive/store! (compile-time-why-length) 0)
@@ -1567,7 +1576,17 @@
 ;;; computes, which a refusal of it says were not (`again-failed!`).
 (defstruct Agains
   [(ready bool) (modules (ArrayList (slice u8))) (names (ArrayList (slice u8))) (source StrBuf) (carried (slice u8))
-   (sending (ArrayList (slice u8)))])
+   (sending (ArrayList (slice u8)))
+   ; the module SENDING's are of, and the constants left behind what computes
+   ; them, until they are computed, defined again or deleted
+   (sending-module (slice u8))
+   (owed (ArrayList Owed))])
+
+;;; A constant that was to be computed again and was not (`again-failed!`): WHY,
+;;; whether nothing of the program's ran on as an interrupt stopped it, so it
+;;; goes with the next sync (LATE), and whether the sync under way has said so.
+(defstruct Owed
+  [(module (slice u8)) (name (slice u8)) (why (slice u8)) (late bool) (said bool)])
 
 (defn agains-of-program [] (-> (ptr Agains))
   (let [a (primitive/alloc-static Agains)]
@@ -1577,6 +1596,8 @@
       (set! (.source a) (StrBuf::new (alloc/malloc-allocator)))
       (set! (.carried a) "")
       (set! (.sending a) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
+      (set! (.sending-module a) "")
+      (set! (.owed a) (ArrayList::new [Owed] (alloc/malloc-allocator)))
       (set! (.ready a) true)
       0)
     a))
@@ -1584,10 +1605,90 @@
 ;;; The constant NAME of MODULE is computed by calling a function the landing
 ;;; edit defines again: it is computed again once the edit has landed.
 (defn const-again-later! [(module (slice u8)) (name (slice u8))] (-> i64)
-  (let [a (agains-of-program)]
-    (push! (field a modules) (kept-text module))
-    (push! (field a names) (kept-text name))
+  ; an edit that moves values looks at its writes before it lands, and may be
+  ; refused then
+  (if (.surveying (edit)) 0 (again-now! module name)))
+
+(defn again-now! [(module (slice u8)) (name (slice u8))] (-> i64)
+  (let [a (agains-of-program)
+        (mut there) false]
+    (const-settled! module name)
+    (for [i 0 (len (.names a))]
+      (when (and (= (get (.modules a) i) module) (= (get (.names a) i) name)) (set! there true) 0))
+    (unless (load there)
+      (push! (field a modules) (kept-text module))
+      (push! (field a names) (kept-text name))
+      0)
     0))
+
+;;; The constant NAME of MODULE is defined again, deleted, or to be computed:
+;;; it is not behind any longer (`Owed`).
+(defn const-settled! [(module (slice u8)) (name (slice u8))] (-> i64)
+  (let [a (agains-of-program)
+        m (alloc/malloc-allocator)
+        (mut kept) 0]
+    (unless (.surveying (edit))
+      (for [i 0 (len (.owed a))]
+        (let [o (get (.owed a) i)]
+          (if (and (= (.module o) module) (= (.name o) name))
+              (do (alloc/free m (.module o)) (alloc/free m (.name o)) (alloc/free m (.why o)) 0)
+              (do (set! (mut (.owed a)) (load kept) o) (set! kept (+ (load kept) 1)) 0))))
+      (loop (if (<= (len (.owed a)) (load kept)) (break) (do (pop! (mut (.owed a))) 0)))
+      0)
+    0))
+
+;;; The constants left behind are to be computed again: those nothing ran on
+;;; in, or ALL of them, as the client asks.
+(defn owed-again! [(all bool)] (-> i64)
+  (let [a (agains-of-program)
+        (mut i) 0]
+    ; the sync that asks has said nothing of any yet
+    (for [k 0 (len (.owed a))]
+      (let [(mut o) (get (.owed a) k)]
+        (set! (.said o) false)
+        (set! (mut (.owed a)) k (load o))))
+    (loop
+      (when (>= (load i) (len (.owed a))) (break))
+      (let [o (get (.owed a) (load i))]
+        (if (or all (.late o))
+            (let [module (kept-text (.module o)) name (kept-text (.name o))]
+              (again-now! module name)
+              (alloc/free (alloc/malloc-allocator) module)
+              (alloc/free (alloc/malloc-allocator) name))
+            (do (set! i (+ (load i) 1)) 0))))
+    0))
+
+;;; The records of the constants left behind that no reply since the last time
+;;; said, `(not-computed-again "WHY" NAME)` each, as a list. Owned by the caller.
+(defn owed-records [] (-> (slice u8))
+  (let [a (agains-of-program)
+        (mut out) (StrBuf::new (alloc/malloc-allocator))]
+    (push-str! (mut out) "(")
+    (for [i 0 (len (.owed a))]
+      (let [(mut o) (get (.owed a) i)]
+        (unless (.said o)
+          (when (> (len (str (load out))) 1) (push-str! (mut out) " ") 0)
+          (push-not-computed! (mut out) (.why o))
+          (push-str! (mut out) " ")
+          (push-str! (mut out) (.name o))
+          (push-str! (mut out) ")")
+          0)
+        (set! (.said o) false)
+        (set! (mut (.owed a)) i (load o))))
+    (push-str! (mut out) ")")
+    (finish! (mut out))))
+
+;;; `(not-computed-again "WHY"`, with WHY's first line, its names to follow.
+(defn push-not-computed! [(out (ptr StrBuf)) (why (slice u8))] (-> i64)
+  (let [(mut first) (len why)]
+    (for [i 0 (len why)]
+      (when (and (= (load first) (len why)) (= (get why i) 10)) (set! first i) 0))
+    (push-str! out "(not-computed-again \"")
+    (for [i 0 (load first)]
+      (let [c (get why i)]
+        (when (or (= c 34) (= c 92)) (push-str! out "\\") 0)
+        (push-str! out (subslice why i (+ i 1)))))
+    (push-str! out "\"")))
 
 ;;; The submission that follows the last edit and computes again what it left
 ;;; to, of one module, `(live/const-again NAME)` for each: "" when nothing is
@@ -1606,6 +1707,7 @@
             n (get (.names a) i)]
         (when (= (len (load module)) 0)
           (set! module m)
+          (set! (.sending-module a) m)
           (push-str! (field a source) "(module ")
           (push-str! (field a source) m)
           (push-str! (field a source) ")\n")
@@ -1639,13 +1741,12 @@
 ;;; leave several for one function), and what was left to compute again is
 ;;; dropped; each such constant is marked, and computed again when it is sent
 ;;; again (research round 29).
-(defn again-failed! [(why (slice u8))] (-> i64)
+(defn again-failed! [(why (slice u8)) (late bool)] (-> i64)
   (let [a (agains-of-program)
         report (last-report)
-        (mut out) (StrBuf::new (alloc/malloc-allocator))
-        (mut first) (len why)]
-    (for [i 0 (len why)]
-      (when (and (= (load first) (len why)) (= (get why i) 10)) (set! first i) 0))
+        (mut out) (StrBuf::new (alloc/malloc-allocator))]
+    (for [i 0 (len (.sending a))] (owe! a (.sending-module a) (get (.sending a) i) why late))
+    (for [i 0 (len (.names a))] (owe! a (get (.modules a) i) (get (.names a) i) why late))
     (set! (.carried a) "")
     (if (< (len report) 2)
         (push-str! (mut out) "(")
@@ -1653,12 +1754,7 @@
           (push-str! (mut out) (subslice report 0 (- (len report) 1)))
           (when (> (len report) 2) (push-str! (mut out) " ") 0)
           0))
-    (push-str! (mut out) "(not-computed-again \"")
-    (for [i 0 (load first)]
-      (let [c (get why i)]
-        (when (or (= c 34) (= c 92)) (push-str! (mut out) "\\") 0)
-        (push-str! (mut out) (subslice why i (+ i 1)))))
-    (push-str! (mut out) "\"")
+    (push-not-computed! (mut out) why)
     (for [i 0 (len (.sending a))]
       (push-str! (mut out) " ")
       (push-str! (mut out) (get (.sending a) i)))
@@ -1673,7 +1769,13 @@
     0))
 
 (defn again-failed-of-program :cc (cc/C) [(why (ptr u8)) (length i64)] (-> i64)
-  (again-failed! (slice::new why length)))
+  (again-failed! (slice::new why length) false))
+
+(defn owe! [(a (ptr Agains)) (module (slice u8)) (name (slice u8)) (why (slice u8)) (late bool)] (-> i64)
+  (const-settled! module name)
+  (push! (field a owed) (Owed :module (kept-text module) :name (kept-text name) :why (kept-text why)
+                              :late late :said true))
+  0)
 
 ;;; REPORT, a submission's, after the records of the edit it follows, when it
 ;;; follows one (`again-source`).
