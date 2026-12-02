@@ -226,6 +226,18 @@ def main() -> int:
             check("the edit lands whole", reply is not None and "(changed Other)" in reply.get("value", ""),
                   str(reply))
 
+            # an interrupt that comes as the request is answered (research
+            # round 49): nothing of it is left to stop, and nothing is said to
+            # have been
+            wrong = []
+            for i in range(40):
+                sent = a.send(op="eval", code=f"(defn quick [] (-> i64) {i})", ns="app")
+                reply, _ = until_reply(a, sent, 30)
+                r = interrupt(a, sent)
+                if r is None or "interrupt-id-mismatch" not in r.get("status", []):
+                    wrong.append((i, r))
+            check("an interrupt of an edit just answered is a mismatch, each of 40 times", not wrong, str(wrong[:3]))
+
             # a lock left held
             locking = a.send(op="eval", code="(locked-spin)", ns="app")
             time.sleep(0.5)

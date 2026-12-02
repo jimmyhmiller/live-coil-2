@@ -129,7 +129,11 @@
    (connection (ptr Connection))
    (id (slice u8))
    (session (slice u8))
-   (cancelled bool)])
+   (cancelled bool)
+   ; nothing of it can be cancelled any more: its edit has landed and it has no
+   ; more to send, though its migrations may run still, or it is answered
+   ; (research round 49)
+   (over bool)])
 
 ;;; The submission the session compiles, while it does (ACTIVE): its ticket
 ;;; (`jit-next-ticket`), and whom it is for, as an `Asker` says; CONNECTION is
@@ -336,6 +340,21 @@
   (when (> (len session) 0) (reply-string! reply "session" session) 0)
   0)
 
+;;; The request ID of the client C is about to be answered, by this thread or by
+;;; the one that serves it: an interrupt that comes before that thread has taken
+;;; it off the list finds nothing to stop (`interrupt-op!`).
+(defn answering! [(c (ptr Connection)) (id (slice u8))] (-> i64)
+  (let [s (server)]
+    (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
+    (for [i 0 (len (.askers s))]
+      (let [(mut asker) (get (.askers s) i)]
+        (when (and (= (primitive/cast i64 (.connection asker)) (primitive/cast i64 c))
+                   (= (.id asker) id))
+          (set! (.over asker) true)
+          (set! (mut (.askers s)) i (load asker))
+          0)))
+    (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))))
+
 ;;; Reply that the edit or expression was refused: status `eval-error`, EX its
 ;;; category and ERR the reason (SPEC.md A3).
 (defn refuse! [(c (ptr Connection))
@@ -351,6 +370,7 @@
     (reply-session! (mut reply) session)
     (reply-status-2! (mut reply) "eval-error" "done")
     (let [bytes (reply-finish! (mut reply))]
+      (answering! c id)
       (send! c bytes)
       (alloc/free a bytes)
       0)))
@@ -368,6 +388,7 @@
     (reply-status! (mut reply) "done")
     (reply-string! (mut reply) "value" value)
     (let [bytes (reply-finish! (mut reply))]
+      (answering! c id)
       (send! c bytes)
       (alloc/free a bytes)
       0)))
@@ -559,6 +580,7 @@
         (reply-string! (mut reply) "err" "live: the expression was stopped, as its client asked: its defers did not run, so what it locked is locked still, and what it would have given back is not\n")
         (reply-status-2! (mut reply) "interrupted" "done")
         (let [bytes (reply-finish! (mut reply))]
+          (answering! (.connection run) (.id run))
           (send! (.connection run) bytes)
           (alloc/free a bytes)
           0))
@@ -583,7 +605,8 @@
 ;;; - a request served that compiles nothing yet, as the session adopts the
 ;;;   program's state for it or it waits its turn: each submission it makes is
 ;;;   cancelled as it starts, and its client is answered `interrupted`
-;;;   (research round 40).
+;;;   (research round 40). One whose edit has landed is not stopped: its
+;;;   migrations run on, and the interrupt is a mismatch (round 49).
 ;;; Ids are the client's own: an expression or request of this connection, and
 ;;; of its session when the request names one (research round 24). An interrupt
 ;;; that names no id cancels the submission the session compiles, whoever's
@@ -642,6 +665,7 @@
       (for [i 0 (len (.askers s))]
         (let [asker (get (.askers s) i)]
           (when (and (not (load found))
+                     (not (.over asker))
                      (if any
                          (= (.thread asker) (.holder s))
                          (and (= (primitive/cast i64 (.connection asker)) (primitive/cast i64 c))
@@ -691,6 +715,7 @@
     (reply-string! (mut reply) "ex" "interrupted")
     (reply-status-2! (mut reply) "interrupted" "done")
     (let [bytes (reply-finish! (mut reply))]
+      (answering! c id)
       (send! c bytes)
       (alloc/free a bytes)
       0)))
@@ -702,7 +727,7 @@
     (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
     (push! (mut (.askers s)) (Asker :thread (thread/current-id) :connection c
                                     :id (.id request) :session (.session request)
-                                    :cancelled false))
+                                    :cancelled false :over false))
     (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))))
 
 ;;; This thread has served its request.
@@ -746,11 +771,33 @@
     (set! (.compiling s) (load k))
     (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))))
 
+;;; The edit of the request this thread serves has landed, or, when LANDED is
+;;; false, has more to send: an interrupt of it finds nothing to stop, or stops
+;;; what it sends next (`interrupt-op!`). Called with `runs-lock` held.
+(defn landed-locked! [(s (ptr Server)) (landed bool)] (-> i64)
+  (let [self (thread/current-id)]
+    (for [i 0 (len (.askers s))]
+      (let [(mut asker) (get (.askers s) i)]
+        (when (= (.thread asker) self)
+          (set! (.over asker) landed)
+          (set! (mut (.askers s)) i (load asker))
+          0)))
+    0))
+
+;;; The request this thread serves goes on, a sync with more to send: an
+;;; interrupt of it stops what it sends next.
+(defn goes-on! [(s (ptr Server))] (-> i64)
+  (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
+  (landed-locked! s false)
+  (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock))))
+
 ;;; The submission `submitting!` announced has been compiled, landed or not:
 ;;; answers whether an interrupt cancelled it, which `interrupted` then says
-;;; too. Called with the server's lock held.
-(defn submitted! [(s (ptr Server))] (-> bool)
+;;; too. LANDED: it was the request's own edit, and was accepted (`landed!`).
+;;; Called with the server's lock held.
+(defn submitted! [(s (ptr Server)) (landed bool)] (-> bool)
   (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
+  (when landed (landed-locked! s true) 0)
   (set! (.active (field s compiling)) false)
   (set! (.id (field s compiling)) "")
   (set! (.session (field s compiling)) "")
@@ -963,7 +1010,7 @@
                     ; saying what it replaces
                     (let [first (do (submitting! s)
                                     (let [status (edit/compile-fix! (field s session) a source)]
-                                      (submitted! s)
+                                      (submitted! s false)
                                       status))]
                       (if (and (!= first 0) (rt/stood-aside?))
                           ; a thread is inside a region: wait for the program
@@ -975,7 +1022,7 @@
                             (place! s (mut none))
                             (let [again (do (submitting! s)
                                             (let [status (edit/compile-fix! (field s session) a source)]
-                                              (submitted! s)
+                                              (submitted! s false)
                                               status))]
                               (when (!= again 0) (rt/release-reserved!) 0)
                               again))
@@ -1059,7 +1106,7 @@
   (let [status (cond (.fixing s) (edit/compile-fix! (field s session) a source)
                      whole (edit/compile-whole! (field s session) a source)
                      :else (edit/compile! (field s session) a source))]
-    (submitted! s)
+    (submitted! s (= status 0))
     status))
 
 ;;; `compile-edit!` does, with its transaction entry, but as a candidate that
@@ -1075,7 +1122,7 @@
   (place! s places)
   (submitting! s)
   (let [status (jit/jit-prepare-with-entry! (field s session) source "(live/commit-whole)")]
-    (submitted! s)
+    (submitted! s false)
     (when (jit/jit-prepared? (field s session))
       (jit/jit-abort-prepared! (field s session))
       0)
@@ -1204,7 +1251,7 @@
                            (free! (mut none)))
                          (submitting! s)
                          (let [status (edit/compile! (field s session) a text)]
-                           (submitted! s)
+                           (submitted! s false)
                            status))]
             (rt/land! (= status 0))
             (if (= status 0)
@@ -1315,7 +1362,7 @@
                        (place! s (mut places))
                        (submitting! s)
                        (let [status (jit/jit-compile! (field s session) (str (load source)))]
-                         (submitted! s)
+                         (submitted! s false)
                          status))
               (mut in-code) false]
           (when (!= status 0)
@@ -2865,6 +2912,8 @@
                         (set! unlanded true)
                         0)
                       0))
+                ; what is left to send can be interrupted before it compiles
+                (when (and (= status 0) (not (load done))) (goes-on! s) 0)
                 ; as an edit does: the turn goes, migrations run, and what
                 ; earlier edits retired is given back (`reclaim!`)
                 (leave-session! s)
@@ -3528,6 +3577,7 @@
         (reply-status! (mut reply) "done")
         (reply-status-2! (mut reply) status "done"))
     (let [bytes (reply-finish! (mut reply))]
+      (answering! c (.id request))
       (send! c bytes)
       (alloc/free a bytes)
       0)))

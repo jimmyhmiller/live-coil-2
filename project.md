@@ -832,7 +832,10 @@ program's state for the first request or the request waits its turn, marks
 it: each submission it makes is cancelled as it starts, and its client is
 answered `interrupted` (an interrupt that names no id marks the request
 whose thread holds the session, adopting the state for it or readying what
-it submits; research rounds 40 and 44). Not cancelled: a C call made at
+it submits; research rounds 40 and 44). Once its edit has landed and it has
+no more to send, or it is answered, nothing of a request can be stopped: an
+interrupt of it is a mismatch, though its migrations may run still (research
+round 49). Not cancelled: a C call made at
 compile time, until it returns, and Coil's own check and code generation,
 which run no program code. An edit that waits behind an expression says which it is (`the
 expression sent as `N``) and for how long. An interrupt of an id nothing runs
