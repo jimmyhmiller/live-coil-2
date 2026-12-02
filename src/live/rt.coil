@@ -146,6 +146,8 @@
         Hold
         uncovered-here?
         members-now
+        compile-time-why
+        forget-compile-time-why!
         uncovered!
         arm!
         set-notice!
@@ -607,6 +609,40 @@
                 name)
       0)
     0))
+
+;;; What live said of code it ran at compile time that failed the compile, or
+;;; "": the compiler's own diagnostic says only that the code aborted. Written
+;;; by the compiler's thread as it fails (`say-compile-time-why!`), read once
+;;; the compile is over (`compile-time-why`), forgotten before the next one
+;;; (`forget-compile-time-why!`). Static storage: the thread ends as the
+;;; compile fails. One compile runs at a time.
+(defn compile-time-why-text [] (-> (ptr (array u8 1024)))
+  (primitive/alloc-static (array u8 1024)))
+
+(defn compile-time-why-length [] (-> (ptr i64))
+  (primitive/alloc-static i64))
+
+(defn say-compile-time-why! [(a (slice u8)) (b (slice u8)) (c (slice u8)) (d (slice u8)) (e (slice u8))]
+  (-> i64)
+  (let [(mut text) (slice::new (primitive/cast (ptr u8) (compile-time-why-text)) 1024)
+        (mut n) 0]
+    (for part [a b c d e]
+      (for [i 0 (len part)]
+        (when (< (load n) 1024)
+          (set! (mut text) (load n) (get part i))
+          (set! n (+ (load n) 1))
+          0)))
+    (primitive/store! (compile-time-why-length) (load n))
+    0))
+
+(defn compile-time-why [] (-> (slice u8))
+  (subslice (slice::new (primitive/cast (ptr u8) (compile-time-why-text)) 1024)
+            0
+            (primitive/load (compile-time-why-length))))
+
+(defn forget-compile-time-why! [] (-> i64)
+  (primitive/store! (compile-time-why-length) 0)
+  0)
 
 ;;; Whether the calling thread is the compiler's, running a compilation's
 ;;; code at compile time (`set-compile-time!`): such a thread is given no
@@ -1950,6 +1986,7 @@
   ; edit that defines NAME again cannot land before the compile it runs for
   ; ends. The compile fails
   (when (compiling-here? (ready-gate))
+    (say-compile-time-why! "live: `" name "` is paused, and code run at compile time called it: a compile cannot wait for it to be defined again, so it fails. Define `" name "` again first\n")
     (eprintln "live: `{}` is paused, and code run at compile time called it: a compile cannot wait for it to be defined again, so it fails. Define `{}` again first"
               name name)
     (panic "live: code run at compile time called a paused function"))

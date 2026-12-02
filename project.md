@@ -848,7 +848,10 @@ the count of them is atomic. The compiler's thread, which Coil names
 (`jit-compile-time-thread?`), is not said nor counted, enters no region, and
 calling a paused function fails its compile at once, naming the function: the
 function's redefinition cannot land before the compile ends (research round
-45). The running scenarios give each step 300 s, as the in-process ones do: an
+45). What live says of it reaches the client: Coil's diagnostic says only that
+code run at compile time aborted, so live's reason is put ahead of it in the
+eval's error, in a sync's record of the form, and in what a constant not
+computed again says (`live.rt/compile-time-why`; research round 47). The running scenarios give each step 300 s, as the in-process ones do: an
 edit that waits says so meanwhile, and a step that never ends is a failure,
 not a hung suite.
 

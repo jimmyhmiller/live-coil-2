@@ -675,6 +675,13 @@
 (defn compile-time-thread :cc (cc/C) [] (-> i64)
   (if (jit/jit-compile-time-thread?) 1 0))
 
+;;; TEXT, a diagnostic of the session's last compile, with what live said of the
+;;; code it ran at compile time ahead of it, when it said anything
+;;; (`live.rt/compile-time-why`): Coil's own diagnostic says only that the
+;;; code aborted, and live's reason is the client's to see. Owned by A.
+(defn with-compile-time-why [(a (dyn Allocator)) (text (slice u8))] (-> (slice u8))
+  (text3 a (rt/compile-time-why) text ""))
+
 ;;; Answer the request ID `interrupted`, saying WHY.
 (defn interrupted! [(c (ptr Connection)) (id (slice u8)) (session (slice u8)) (why (slice u8))] (-> i64)
   (let [a (alloc/malloc-allocator)
@@ -734,6 +741,8 @@
             (rt/cancel-compile!)
             0)
           0)))
+    ; what live said of the last compile's compile-time code is not this one's
+    (rt/forget-compile-time-why!)
     (set! (.compiling s) (load k))
     (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))))
 
@@ -1106,7 +1115,7 @@
                   refused (copy (rt/refusal))
                   stranded (copy (rt/stranded-why))
                   old-code (copy (.old-code s))
-                  :else (copy (jit/jit-diagnostic (field s session))))]
+                  :else (with-compile-time-why (alloc/malloc-allocator) (jit/jit-diagnostic (field s session))))]
     ; The edit's migrations run with the session free for the next client, and
     ; the next edit's turn come: one that waits on a paused function waits for
     ; an edit only another client can send.
@@ -1189,7 +1198,9 @@
                 (do (set! (.followed s) (copy (rt/last-report))) 0)
                 (do
                   ; the edit has landed: its reply says what was not computed
-                  (rt/again-failed! (jit/jit-diagnostic (field s session)))
+                  (let [why (with-compile-time-why a (jit/jit-diagnostic (field s session)))]
+                    (rt/again-failed! why)
+                    (alloc/free a why))
                   (set! (.followed s) (copy (rt/last-report)))
                   (break)))
             0))))
@@ -2779,8 +2790,9 @@
                                             0)
                                           (set! (field part out) (.form item) true)
                                           (when cancel (set! (field part cancelled) (.form item) true) 0)
-                                          (set-why! a (mut whys) (.file item) (.form item)
-                                                    (jit/jit-diagnostic-text (field s session) d))
+                                          (let [why (with-compile-time-why a (jit/jit-diagnostic-text (field s session) d))]
+                                            (set-why! a (mut whys) (.file item) (.form item) why)
+                                            (alloc/free a why))
                                           0)
                                         (do
                                           (when (not (get (.out-deletes part) (.delete item)))

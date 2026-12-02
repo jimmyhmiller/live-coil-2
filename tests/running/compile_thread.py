@@ -207,6 +207,9 @@ def main() -> int:
             check("saying which function was paused",
                   "is paused, and code run at compile time called it" in errors.read_text(),
                   errors.read_text())
+            check("and saying it to the client, in the eval's error (research round 47)",
+                  "live: `app.g` is paused, and code run at compile time called it" in (r or {}).get("err", ""),
+                  r)
             check("and the program goes on", answers(), value("(+ 1 2)"))
             check("with nothing of it", value("P").startswith("ERR"), value("P"))
             sent = send(c, op="eval", code="(const P2 (comptime (g)))", ns="app")
@@ -217,6 +220,12 @@ def main() -> int:
             check("an interrupt as it calls the paused function, and the compile, are answered",
                   stop is not None and reply is not None, (stop, reply))
             check("and the program goes on after them", answers(), value("(+ 1 2)"))
+            # a save whose constant calls the paused function: its record says why
+            app.write_text(APP + "(const Q (comptime (g)))\n")
+            said = sync()
+            check("a sync whose constant calls a paused function says why, in the form's record",
+                  "is paused, and code run at compile time called it" in said, said)
+            app.write_text(APP)
             said = value("(defn f [] (-> i64) 1)\n(defn g [] (-> i64) (+ (f) 1))")
             check("f and g defined again land", "(retyped f)" in said and "(redefined g)" in said, said)
             check("and g runs", value("(g)") == "2", value("(g)"))
