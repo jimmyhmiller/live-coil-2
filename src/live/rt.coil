@@ -147,6 +147,7 @@
         uncovered-here?
         members-now
         compile-time-why
+        say-interrupted-check!
         forget-compile-time-why!
         uncovered!
         arm!
@@ -373,6 +374,9 @@
    ; (`cancel-compile!`), with what `set-cancel-poll!` gave, or null
    (cancelling bool)
    (cancel-poll (ptr i8))
+   ; whether the submission the session compiles has the program and writes
+   ; it: it lands, and can be cancelled no more (`cancel-compile!`)
+   (published bool)
    ; what says whether the calling thread runs a compilation's code at
    ; compile time (`set-compile-time!`), or null
    (compile-time (ptr i8))
@@ -635,6 +639,10 @@
     (primitive/store! (compile-time-why-length) (load n))
     0))
 
+;;; A check of held files was interrupted, and had compiled all the same.
+(defn say-interrupted-check! [] (-> i64)
+  (say-compile-time-why! "live: the check was interrupted: nothing is said of what it would have found\n" "" "" "" ""))
+
 (defn compile-time-why [] (-> (slice u8))
   (subslice (slice::new (primitive/cast (ptr u8) (compile-time-why-text)) 1024)
             0
@@ -682,18 +690,21 @@
 
 ;;; The calling thread runs RUNNING, an expression a client sent, until it
 ;;; says null: one that calls a paused function answers its client at once
-;;; (`set-stop!`).
-(defn running! [(running (ptr i8)) (label (slice u8))] (-> i64)
+;;; (`set-stop!`). Whether it had been asked to stop (`interrupt!`), and had not
+;;; yet, when it says so.
+(defn running! [(running (ptr i8)) (label (slice u8))] (-> bool)
   (let [g (ready-gate)
         m (member g)]
     (lock-gate! g)
+    (let [asked (.interrupted m)]
     (set! (.running m) running)
     (set! (.expression m) running)
     (set! (.label m) label)
     ; one asked to be stopped that returned first
-    (when (.interrupted m) (stopping-by! -1) 0)
+    (when asked (stopping-by! -1) 0)
     (set! (.interrupted m) false)
-    (unlock-gate! g)))
+    (unlock-gate! g)
+    asked)))
 
 ;;; F answers the client of an expression it asked to be stopped and ends the
 ;;; expression's thread: it is given what the thread runs (`running!`), and
@@ -1403,7 +1414,8 @@
         a (aside)]
     (set! (.stood a) false)
     (lock-gate! g)
-    (let [had
+    (let [reserved (= (.owner g) self)
+          took
             (cond ; the program was reserved for this edit
                   (= (.owner g) self) true
                   (.armed g)
@@ -1419,8 +1431,9 @@
                                    false
                                    reshapes
                                    0
-                                   (primitive/cast (ptr i8) 0)))]
-      (unless had
+                                   (primitive/cast (ptr i8) 0)))
+          had (and took (publish-allowed! g reserved))]
+      (unless took
         (set! (.stood a) true)
         (set! (.reshapes a) reshapes)
         0)
@@ -1452,10 +1465,12 @@
                 (must "live: waiting for the program failed"
                       (wait! (field g changed) (field g lock)))
                 0)))
-    (unless (= (.owner g) self) (own! g self false) 0)
-    (primitive/store! (landing-cell) false)
-    (unlock-gate! g)
-    true))
+    (let [reserved (= (.owner g) self)]
+      (unless reserved (own! g self false) 0)
+      (primitive/store! (landing-cell) false)
+      (let [lands (publish-allowed! g reserved)]
+        (unlock-gate! g)
+        lands))))
 
 ;;; Whether, when the edit that landed last took the program, no thread could
 ;;; be running code an edit retires: none was in a blocking call or waiting on
@@ -1792,26 +1807,47 @@
 ;;; what it runs of the program's own code at compile time, a `comptime` that
 ;;; calls a live function, is compiled code Coil does not poll, so it polls at
 ;;; live's own points, each loop turn and live call (`compile-poll!`), until
-;;; `compile-ended!`.
-(defn cancel-compile! [] (-> i64)
+;;; `compile-ended!`. An edit whose compile ends all the same lands nothing: it
+;;; looks as it takes the program (`publish-allowed!`). False when it has the
+;;; program already: it lands, and nothing is cancelled (research round 50).
+(defn cancel-compile! [] (-> bool)
   (let [g (ready-gate)]
     (lock-gate! g)
-    (unless (.cancelling g)
-      (set! (.cancelling g) true)
-      (stopping-by! 1)
-      0)
-    (unlock-gate! g)))
+    (let [stops (not (.published g))]
+      (when (and stops (not (.cancelling g)))
+        (set! (.cancelling g) true)
+        (stopping-by! 1)
+        0)
+      (unlock-gate! g)
+      stops)))
+
+;;; The calling thread has the program, for the edit it publishes: whether the
+;;; edit lands. Not when an interrupt cancelled it: the program goes, unless it
+;;; was RESERVED for the edit, which whoever did gives back. Called with the
+;;; gate's lock held, so an interrupt comes before this, and nothing lands, or
+;;; after, and finds nothing to stop.
+(defn publish-allowed! [(g (ptr Gate)) (reserved bool)] (-> bool)
+  (if (.cancelling g)
+      (do
+        (say-compile-time-why! "live: it was interrupted as it was about to land: nothing of it landed\n" "" "" "" "")
+        (unless reserved (disown! g) (wake! g) 0)
+        false)
+      (do (set! (.published g) true) true)))
 
 ;;; The session's compile has ended: a cancel of it (`cancel-compile!`) is
-;;; over.
-(defn compile-ended! [] (-> i64)
+;;; over. Whether it was cancelled, which it may be and still have compiled:
+;;; nothing it ran looked.
+(defn compile-ended! [] (-> bool)
   (let [g (ready-gate)]
     (lock-gate! g)
-    (when (.cancelling g)
-      (set! (.cancelling g) false)
-      (stopping-by! -1)
-      0)
-    (unlock-gate! g)))
+    (let [cancelled (.cancelling g)]
+      (when cancelled
+        (set! (.cancelling g) false)
+        (stopping-by! -1)
+        0)
+      (set! (.published g) false)
+      (unlock-gate! g)
+      cancelled)))
 
 ;;; F fails the compile the calling thread runs code at compile time for, when
 ;;; it is cancelled, saying it was running at the place it is given (the text

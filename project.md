@@ -835,7 +835,18 @@ whose thread holds the session, adopting the state for it or readying what
 it submits; research rounds 40 and 44). Once its edit has landed and it has
 no more to send, or it is answered, nothing of a request can be stopped: an
 interrupt of it is a mismatch, though its migrations may run still (research
-round 49). Not cancelled: a C call made at
+round 49).
+
+What an interrupt is answered is true, whenever it comes (research round 50;
+tests/running/interrupt_truth.py). A compile asked to stop may end all the same,
+when nothing it runs at compile time looks. An edit looks as it takes the
+program, under the gate's lock (`live.rt/publish-allowed!`): an interrupt before
+that lands nothing of it, and one after is a mismatch, as it lands. An
+expression interrupted as it compiled, or before its thread began, runs nothing.
+One whose interrupt comes as it ends is answered `interrupted`, saying that it
+ran to its end and what it answered. A sync's forms stopped so are `(cancelled
+…)`, as any a compile's cancel stopped: sent again when they change, or when
+the sync asks (`retry`). Not cancelled: a C call made at
 compile time, until it returns, and Coil's own check and code generation,
 which run no program code. An edit that waits behind an expression says which it is (`the
 expression sent as `N``) and for how long. An interrupt of an id nothing runs

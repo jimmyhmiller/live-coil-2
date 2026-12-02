@@ -543,20 +543,44 @@
    ; whether its client was answered already: it called a paused function
    (answered bool)
    ; what it is called in what is said of it
-   (label (slice u8))])
+   (label (slice u8))
+   ; under `runs-lock`: whether its thread has begun, so `live.rt/interrupt!`
+   ; finds it, and whether an interrupt came before that: it runs nothing
+   (began bool)
+   (cancelled bool)])
 
 (defn run-expression [(argument (ptr i8))] (-> (ptr i8))
-  (let [run (primitive/cast (ptr Running) argument)]
+  (let [run (primitive/cast (ptr Running) argument)
+        s (server)]
     (rt/running! argument (.label run))
-    (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr StrBuf)] i64)
-                                        (.code run))
-                        (field run out))
-    (rt/running! (primitive/cast (ptr i8) 0) "")
-    (unless (.answered run)
-      (answer! (.connection run) (.id run) (.session run) (.ns run) (str (load (field run out))))
-      0)
+    (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
+    (set! (.began run) true)
+    (let [runs (not (.cancelled run))]
+      (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))
+      (when runs
+        (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr StrBuf)] i64)
+                                            (.code run))
+                            (field run out))
+        0)
+      ; an interrupt that came as it ended found it running, and was answered
+      ; `done`: it is answered so too, and what it did is said
+      (let [asked (rt/running! (primitive/cast (ptr i8) 0) "")]
+        (cond (not runs)
+                (interrupted! (.connection run) (.id run) (.session run) NOT-RUN)
+              (.answered run) 0
+              asked
+                (let [why (text3 (alloc/malloc-allocator)
+                                 "live: the expression had run to its end as its interrupt came: all of it was done, and it answered "
+                                 (str (load (field run out))) "\n")]
+                  (interrupted! (.connection run) (.id run) (.session run) why)
+                  (alloc/free (alloc/malloc-allocator) why))
+              :else
+                (answer! (.connection run) (.id run) (.session run) (.ns run) (str (load (field run out)))))))
     (ran! run)
     (primitive/cast (ptr i8) 0)))
+
+;;; What the client of an expression interrupted before it ran is told.
+(const NOT-RUN "live: the expression was interrupted before it ran: nothing of it was done\n")
 
 ;;; The expression RUNNING, a `Running`, called a paused function: its client
 ;;; is answered `paused`, with WHY, the text and its length, and the
@@ -619,6 +643,8 @@
         wanted (.interrupt-id request)
         any (= (len wanted) 0)
         (mut found) false
+        ; it names what lands as this is read
+        (mut late) false
         ; a request of this connection that waits: taken out, to be answered
         (mut queued) false
         (mut taken) (primitive/zeroed Request)]
@@ -642,7 +668,10 @@
                      (= (primitive/cast i64 (.connection run)) (primitive/cast i64 c))
                      (= (.id run) wanted)
                      (or (= (len (.session request)) 0) (= (.session run) (.session request)))
-                     (rt/interrupt! (primitive/cast (ptr i8) run)))
+                     (if (.began run)
+                         (rt/interrupt! (primitive/cast (ptr i8) run))
+                         (not (.cancelled run))))
+            (unless (.began run) (set! (.cancelled run) true) 0)
             (set! found true)
             0)))
       0)
@@ -652,16 +681,20 @@
                      (and (= (primitive/cast i64 (.connection k)) (primitive/cast i64 c))
                           (= (.id k) wanted)
                           (or (= (len (.session request)) 0) (= (.session k) (.session request))))))
-        (jit/jit-cancel! (field s session) (.ticket k))
         ; what it runs of the program's own code, compiled code Coil does not
-        ; poll, stops at live's own interrupt points
-        (rt/cancel-compile!)
-        (set! found true)
+        ; poll, stops at live's own interrupt points, and an edit that compiles
+        ; all the same lands nothing. One that lands already cannot be stopped
+        (if (rt/cancel-compile!)
+            (do
+              (jit/jit-cancel! (field s session) (.ticket k))
+              (set! found true)
+              0)
+            (do (set! late true) 0))
         0))
     ; a request served that compiles nothing yet: the session adopts the
     ; program's state for it, or it waits its turn. What it submits is
     ; cancelled as it starts (`submitting!`)
-    (when (and (not (load found)) (not (load queued)))
+    (when (and (not (load found)) (not (load queued)) (not (load late)))
       (for [i 0 (len (.askers s))]
         (let [asker (get (.askers s) i)]
           (when (and (not (load found))
@@ -803,11 +836,20 @@
   (set! (.session (field s compiling)) "")
   ; under the lock, so an interrupt that found it compiling has done all it
   ; does to it
-  (rt/compile-ended!)
-  (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))
-  (let [cancelled (jit/jit-cancelled? (field s session))]
-    (when cancelled (set! (.interrupted s) true) 0)
-    cancelled))
+  (let [asked (rt/compile-ended!)]
+    (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))
+    ; cancelled as it compiled, or its client was told so and it compiled all
+    ; the same
+    (let [cancelled (or asked (jit/jit-cancelled? (field s session)))]
+      (when cancelled (set! (.interrupted s) true) 0)
+      cancelled)))
+
+;;; What to say of the session's last submission, which an interrupt stopped:
+;;; Coil's diagnostic, or live's word when it compiled and did not land.
+(defn interrupted-why [(s (ptr Server))] (-> (slice u8))
+  (if (> (len (rt/compile-time-why)) 0)
+      (rt/compile-time-why)
+      (jit/jit-diagnostic (field s session))))
 
 ;;; No submission since is cancelled, as yet (`interrupted`).
 (defn forget-interrupted! [(s (ptr Server))] (-> i64)
@@ -1127,11 +1169,14 @@
   (place! s places)
   (submitting! s)
   (let [status (jit/jit-prepare-with-entry! (field s session) source "(live/commit-whole)")]
-    (submitted! s false)
-    (when (jit/jit-prepared? (field s session))
-      (jit/jit-abort-prepared! (field s session))
-      0)
-    status))
+    (let [interrupted (submitted! s false)]
+      (when (jit/jit-prepared? (field s session))
+        (jit/jit-abort-prepared! (field s session))
+        0)
+      ; a check whose client was told it was stopped says nothing checked
+      (if (and interrupted (= status 0))
+          (do (rt/say-interrupted-check!) 1)
+          status))))
 
 ;;; An edit: CODE, a definition, submitted to the module NS. ORIGIN is where
 ;;; CODE is written. Called with the server's lock and the edits' turn held;
@@ -1179,7 +1224,7 @@
         stranded (and (!= status 0) (> (len (rt/stranded-why)) 0))
         old-code (and (!= status 0) (or stranded (> (len (.old-code s)) 0)))
         why (cond (= status 0) (copy "")
-                  cancelled (copy (jit/jit-diagnostic (field s session)))
+                  cancelled (copy (interrupted-why s))
                   refused (copy (rt/refusal))
                   stranded (copy (rt/stranded-why))
                   old-code (copy (.old-code s))
@@ -1305,11 +1350,22 @@
                         :name (copy name)
                         :out (StrBuf::new a)
                         :answered false
-                        :label (text3 a "the expression sent as `" id "`")))
+                        :label (text3 a "the expression sent as `" id "`")
+                        :began false
+                        :cancelled false))
         (mut worker) (primitive/zeroed thread/Thread)]
     (retain! c)
     (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field (server) runs-lock)))
     (push! (mut (.runs (server))) run)
+    ; interrupted once it had compiled, before it was here to be found: it runs
+    ; nothing. From here an interrupt of it finds it here
+    (for [i 0 (len (.askers (server)))]
+      (let [(mut asker) (get (.askers (server)) i)]
+        (when (= (.thread asker) (thread/current-id))
+          (when (or (.cancelled asker) (.interrupted (server))) (set! (.cancelled run) true) 0)
+          (set! (.over asker) true)
+          (set! (mut (.askers (server))) i (load asker))
+          0)))
     (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field (server) runs-lock)))
     (when (!= (thread/Thread::spawn (mut worker)
                                     (primitive/fnptr-of run-expression)
@@ -2894,7 +2950,7 @@
                                           (batch-file! s (.file part) (get texts (.file item))))
                                       (set! (field part with-rest) (.form item) true))
                                   (set-why! a (mut whys) (.file item) (.form item)
-                                            (jit/jit-diagnostic (field s session)))
+                                            (if cancel (interrupted-why s) (jit/jit-diagnostic (field s session))))
                                   0)
                                 (do (set! (field part out-deletes) (.delete item) true) 0))))))
                         (set! rejected-kind (cond cancel ""
