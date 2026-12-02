@@ -18,6 +18,7 @@
 (import "coil.fmt" :use [Display Debug])
 (import "coil.os" :as os)
 (import "coil.time" :as time)
+(import "coil.atomic" :as atomic)
 (import "coil.slice" :use [subslice])
 
 (export publish-begin!
@@ -154,6 +155,7 @@
         cancel-compile!
         compile-ended!
         set-cancel-poll!
+        set-compile-time!
         stopping-cell
         running!
         last-report
@@ -348,8 +350,9 @@
    (armed bool)
    (key i64)
    (members (ArrayList (ptr Member)))
-   ; the functions said to have run outside a region, each once
-   (strays (ArrayList (slice u8)))
+   ; how many functions have been said to have run outside a region, each
+   ; once (`uncovered!`), atomically: no lock is taken to say one
+   (strays i64)
    ; what tells a client that its edit waits, or null
    (notice (ptr i8))
    ; what answers the client of an expression that calls a paused function,
@@ -367,6 +370,9 @@
    ; (`cancel-compile!`), with what `set-cancel-poll!` gave, or null
    (cancelling bool)
    (cancel-poll (ptr i8))
+   ; what says whether the calling thread runs a compilation's code at
+   ; compile time (`set-compile-time!`), or null
+   (compile-time (ptr i8))
 
 
    ; where the program's own code is loaded: what tells its functions from
@@ -442,7 +448,6 @@
       (set! (.key g) (key-make!))
       (set! (.members g)
             (ArrayList::new [(ptr Member)] (alloc/malloc-allocator)))
-      (set! (.strays g) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
       (set! (.ready g) true)
       0)
     g))
@@ -533,33 +538,55 @@
 ;;; NAME, a live function, was called on a thread that is outside every
 ;;; region and does not have the program to itself, so an edit can land while
 ;;; NAME runs (`uncovered-here?`). Said once for each function, on standard
-;;; error.
-(defn uncovered! [(name (slice u8))] (-> i64)
+;;; error: SAID is the function's own flag, static storage of its stub.
+;;;
+;;; Nothing here takes the gate. Code the compiler runs at compile time calls
+;;; live functions on its own thread, outside every region, and a failure of
+;;; that code (a cancel, a panic, its stack spent) ends the thread wherever it
+;;; is: a lock it held would stay held, and every request of the program would
+;;; wait on it (research round 44, live-coil-2-bugs c5auqy8x4ff).
+(defn uncovered! [(name (slice u8)) (said (ptr i64))] (-> i64)
   (let [g (ready-gate)
-        (mut said) false]
-    ; an expression, or a compile, its client asked to be stopped stops at a
-    ; live call
-    (when (.interrupted (member g)) (stop-here! g (member g)) 0)
-    (when (.cancelling g)
-      (let [(mut at) (StrBuf::new (alloc/malloc-allocator))]
-        (push-str! (mut at) "its call of `")
-        (push-str! (mut at) name)
-        (push-str! (mut at) "`")
-        (compile-poll! (str (load at)))
-        (free! (mut at)))
-      0)
-    (lock-gate! g)
-    (for [i 0 (len (.strays g))]
-      (when (= (get (.strays g) i) name)
-        (set! said true)
+        found (key-get (.key g))]
+    ; an expression its client asked to be stopped stops at a live call; a
+    ; thread with no place at the gate runs none
+    (when (!= (primitive/cast i64 found) 0)
+      (let [m (primitive/cast (ptr Member) found)]
+        (when (.interrupted m) (stop-here! g m) 0)
         0))
-    (unless said (push! (field g strays) name) 0)
-    (unlock-gate! g)
-    (unless said
+    ; and so does a compile an interrupt cancelled, at a live call of the
+    ; code it runs at compile time
+    (when (.cancelling g) (poll-at! "its call of `" name "`") 0)
+    ; the compiler's thread is in no region and needs none: no edit lands
+    ; under a compile, which is the edit. It is not said, nor counted
+    (when (and (not (compiling-here? g)) (= (atomic/xchg said 1) 0))
+      (atomic/add (field g strays) 1)
       (eprintln "live: {} ran outside a region, where an edit can land while it runs. A thread calls the program inside (live/steady …); the function that holds a thread's loop, or that a callback enters by, is a defn* that does."
                 name)
       0)
     0))
+
+;;; Whether the calling thread is the compiler's, running a compilation's
+;;; code at compile time (`set-compile-time!`): such a thread is given no
+;;; place at the gate, so one that has a place is not, and is not asked.
+(defn compiling-here? [(g (ptr Gate))] (-> bool)
+  (and (= (primitive/cast i64 (key-get (.key g))) 0)
+       (!= (primitive/cast i64 (.compile-time g)) 0)
+       (!= (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] i64) (.compile-time g))) 0)))
+
+;;; A cancel of the compile stops it here (`compile-poll!`), said to have been
+;;; running at HEAD NAME TAIL, cut to 256 bytes. The text is made on this
+;;; thread's stack: Coil copies it before the compile fails.
+(defn poll-at! [(head (slice u8)) (name (slice u8)) (tail (slice u8))] (-> i64)
+  (let [(mut text) (slice::new (primitive/cast (ptr u8) (primitive/alloc-stack (array u8 256))) 256)
+        (mut n) 0]
+    (for part [head name tail]
+      (for [i 0 (len part)]
+        (when (< (load n) 256)
+          (set! (mut text) (load n) (get part i))
+          (set! n (+ (load n) 1))
+          0)))
+    (compile-poll! (subslice text 0 (load n)))))
 
 ;;; F tells a client that its edit waits: it is given the text and its length,
 ;;; and answers 1 when it told one.
@@ -1323,7 +1350,7 @@
         (primitive/store! (landing-cell)
                           (and (= (.blocked g) 0)
                                (= (.parked g) 0)
-                               (= (len (.strays g)) 0)))
+                               (= (atomic/read (field g strays)) 0)))
         0)
       (unlock-gate! g)
       had)))
@@ -1615,7 +1642,9 @@
 (defn steady-begin! [(where (slice u8))] (-> bool)
   (let [g (ready-gate)
         self (thread/current-id)]
-    (if (= (.owner g) self)
+    ; the compiler's thread enters no region: a compile-time failure ends it
+    ; wherever it is, and a region it was in would never end
+    (if (or (= (.owner g) self) (compiling-here? g))
         false
         (let [m (member g)]
           (if (.inside m)
@@ -1653,7 +1682,8 @@
 (defn alone-begin! [] (-> bool)
   (let [g (ready-gate)
         self (thread/current-id)]
-    (if (= (.owner g) self)
+    ; the compiler's thread takes nothing of the gate (`steady-begin!`)
+    (if (or (= (.owner g) self) (compiling-here? g))
         false
         (let [m (member g)]
           (if (.inside m)
@@ -1712,6 +1742,12 @@
   (set! (.cancel-poll (ready-gate)) (primitive/cast (ptr i8) f))
   0)
 
+;;; F answers 1 when the calling thread runs a compilation's code at compile
+;;; time, and 0 otherwise (`jit-compile-time-thread?`).
+(defn set-compile-time! [(f (fnptr (cc/C) [] i64))] (-> i64)
+  (set! (.compile-time (ready-gate)) (primitive/cast (ptr i8) f))
+  0)
+
 ;;; While a compile is cancelled (`cancel-compile!`): the program's code that
 ;;; this thread runs at compile time for it, if any, stops here, WHERE, and the
 ;;; compile fails as Coil's own poll fails it.
@@ -1759,6 +1795,12 @@
 ;;; thread holds what it held. Answers what it let go of, which
 ;;; `blocking-end!` is given. An edit's own code keeps the program.
 (defn blocking-begin! [(where (slice u8))] (-> Hold)
+  (if (compiling-here? (ready-gate))
+      ; the compiler's thread holds nothing of the gate (`steady-begin!`)
+      (Free)
+      (blocking-held! where)))
+
+(defn blocking-held! [(where (slice u8))] (-> Hold)
   (let [g (ready-gate)
         self (thread/current-id)
         m (member g)
@@ -1804,6 +1846,13 @@
 ;;; back into its region ahead of an edit that waits, since an edit that lays
 ;;; values out anew waits for exactly that.
 (defn blocking-end! [(h Hold)] (-> i64)
+  (match h
+    (Free [] 0)
+    (Edit [] 0)
+    (_ (blocking-took! h))))
+
+;;; `blocking-end!` of a thread that let go of what H says.
+(defn blocking-took! [(h Hold)] (-> i64)
   (let [g (gate)
         self (thread/current-id)
         m (member g)]
@@ -1855,6 +1904,13 @@
                           (pause (ptr i8))
                           (name (slice u8))
                           (record (slice u8))] (-> i64)
+  ; the compiler's thread, running code at compile time, cannot wait: the
+  ; edit that defines NAME again cannot land before the compile it runs for
+  ; ends. The compile fails
+  (when (compiling-here? (ready-gate))
+    (eprintln "live: `{}` is paused, and code run at compile time called it: a compile cannot wait for it to be defined again, so it fails. Define `{}` again first"
+              name name)
+    (panic "live: code run at compile time called a paused function"))
   (let [g (ready-gate)
         self (thread/current-id)
         m (member g)
@@ -1934,16 +1990,21 @@
                     (enter! g m)
                     0))
           (_ (step-in! g m self h)))
-        (set! (.parked g) (- (.parked g) 1))
-        (set! (.blocked g) (- (.blocked g) 1))
-        (set! (.blocked m) false)
-        (set! (.parked m) false)
-        (set! (.awaits m) 0)
-        (set! (.awaited m) "")
-        (drop-frames! m)
+        (unpark! g m)
         (wake! g)
         0))
     (unlock-gate! g))))
+
+;;; M, parked on a paused function, is parked no longer. Called with the
+;;; gate's lock held.
+(defn unpark! [(g (ptr Gate)) (m (ptr Member))] (-> i64)
+  (set! (.parked g) (- (.parked g) 1))
+  (set! (.blocked g) (- (.blocked g) 1))
+  (set! (.blocked m) false)
+  (set! (.parked m) false)
+  (set! (.awaits m) 0)
+  (set! (.awaited m) "")
+  (drop-frames! m))
 
 ;;; Answer the client of the expression the calling thread, M, runs: it called
 ;;; NAME, which is paused, as RECORD says. Once for each expression.

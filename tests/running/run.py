@@ -85,9 +85,14 @@ def module_and_body(source: str) -> tuple[str, str]:
     return text[len("(module "):end].strip(), text[end + 1:].strip()
 
 
+# how long a step may take, as tests/scenarios.coil allows one: an edit that
+# waits says so meanwhile, and is not answered until it lands
+STEP_SECONDS = 300
+
+
 def send_edit(client, source: str) -> dict:
     module, body = module_and_body(source)
-    return client.eval(body, ns=module)
+    return client.eval(body, seconds=STEP_SECONDS, ns=module)
 
 
 def run_scenario(path: Path, name: str, steps) -> list[str]:
@@ -219,14 +224,14 @@ def run_scenario(path: Path, name: str, steps) -> list[str]:
                             fail(line, f"the report is {got!r}", f"wanted {rest!r}")
                     elif kind == "expect":
                         expression, _, wanted = rest.rpartition(" = ")
-                        reply = client.eval(expression, ns="app")
+                        reply = client.eval(expression, seconds=STEP_SECONDS, ns="app")
                         if "eval-error" in reply.get("status", []):
                             fail(line, expression, reply.get("err", ""))
                         elif reply.get("value") != wanted.strip():
                             fail(line, expression, f"got {reply.get('value')!r}, wanted {wanted.strip()!r}")
                     elif kind == "fails":
                         expression, _, wanted = rest.partition(" ~ ")
-                        reply = client.eval(expression, ns="app")
+                        reply = client.eval(expression, seconds=STEP_SECONDS, ns="app")
                         if "eval-error" not in reply.get("status", []):
                             fail(line, f"{expression} compiled", reply.get("value", ""))
                         elif wanted not in reply.get("err", ""):

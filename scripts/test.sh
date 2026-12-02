@@ -170,6 +170,13 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# Code run at compile time that calls live functions never leaves live's gate
+# held: a panic, a paused function and an interrupt each end it cleanly.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/compile_thread.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # A sync follows every file of the program, not only the one it was built
 # from.
 if [ $# = 0 ]; then

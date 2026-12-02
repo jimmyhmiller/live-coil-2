@@ -838,6 +838,20 @@ which run no program code. An edit that waits behind an expression says which it
 expression sent as `N``) and for how long. An interrupt of an id nothing runs
 or compiles is answered `interrupt-id-mismatch`.
 
+Code the compiler runs at compile time for an edit (a `comptime` that calls a
+live function) runs on the compiler's own thread, and a failure there (a
+cancel, a panic, its stack spent) ends that thread wherever it is: a lock it
+held would stay held, and every request of the program would wait on it
+(research round 44, live-coil-2-bugs c5auqy8x4ff). So a live call outside a
+region takes no lock: each function is said once by its stub's own flag, and
+the count of them is atomic. The compiler's thread, which Coil names
+(`jit-compile-time-thread?`), is not said nor counted, enters no region, and
+calling a paused function fails its compile at once, naming the function: the
+function's redefinition cannot land before the compile ends (research round
+45). The running scenarios give each step 300 s, as the in-process ones do: an
+edit that waits says so meanwhile, and a step that never ends is a failure,
+not a hung suite.
+
 An edit that gives a paused function another signature, while a thread waits
 on it, is refused as `old-code-in-use` (`live.rt/strands?`; research round
 22): the thread is in code that calls it with the signature it had, and could

@@ -981,11 +981,13 @@
 ;;; CALL, what a stub named NAME does, after the stub has looked at what covers
 ;;; it: a live function called on a thread that is outside every region, and
 ;;; does not have the program to itself as an edit or an expression, runs where
-;;; an edit can land under it, and is said (`live.rt/uncovered!`).
+;;; an edit can land under it, and is said (`live.rt/uncovered!`), once: the
+;;; stub's static storage says whether it was.
 (defn covered [(name Code) (call Code)] (-> Code)
   `(do
      (if (rt/uncovered-here?)
-         (rt/uncovered! ~(primitive/code-nth `(~(primitive/code-source name)) 0))
+         (rt/uncovered! ~(primitive/code-nth `(~(primitive/code-source name)) 0)
+                        (primitive/alloc-static i64))
          0)
      ~call))
 

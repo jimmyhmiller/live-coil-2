@@ -670,6 +670,11 @@
 (defn cancel-poll :cc (cc/C) [(where (ptr u8)) (length i64)] (-> i64)
   (jit/jit-cancel-poll! (slice::new where length)))
 
+;;; 1 when the calling thread runs a compilation's code at compile time: it is
+;;; in no region of the program, and needs none (`live.rt/compiling-here?`).
+(defn compile-time-thread :cc (cc/C) [] (-> i64)
+  (if (jit/jit-compile-time-thread?) 1 0))
+
 ;;; Answer the request ID `interrupted`, saying WHY.
 (defn interrupted! [(c (ptr Connection)) (id (slice u8)) (session (slice u8)) (why (slice u8))] (-> i64)
   (let [a (alloc/malloc-allocator)
@@ -3774,6 +3779,7 @@
     (rt/set-stop! (primitive/fnptr-of stop-run))
     (rt/set-end! (primitive/fnptr-of end-run))
     (rt/set-cancel-poll! (primitive/fnptr-of cancel-poll))
+    (rt/set-compile-time! (primitive/fnptr-of compile-time-thread))
     ; from here an edit can land: the program's threads run it inside regions
     (rt/arm!)
     (let [(mut worker) (primitive/zeroed thread/Thread)]
