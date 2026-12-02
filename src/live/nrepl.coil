@@ -796,6 +796,22 @@
     (alloc/free [Running] a (slice::new run 1))
     0))
 
+;;; Whether live gives back the code edits retire. Coil frees a retired
+;;; function's constant data with its code, and the program may still point at
+;;; it: a string literal the function stored in a global reads as whatever is
+;;; there next, or faults (research round 48, live-coil-2-bugs c6nixijn9qz).
+;;; No thread is in the code, so nothing at the gate says so. It is kept, and
+;;; the program grows with each edit, until a Coil that frees the code alone.
+(const RECLAIMS false)
+
+;;; An edit has landed: give back what earlier edits retired (`RECLAIMS`), once
+;;; no thread can be running it. Called with the server's lock held.
+(defn reclaim! [(s (ptr Server))] (-> i64)
+  (when (and RECLAIMS (rt/landed-clear?))
+    (jit/jit-reclaim-retired! (field s session))
+    0)
+  0)
+
 ;;; `(retire-defn NAME)` for each expression that has run in the module NS,
 ;;; which a submission carries so they are no longer defined. They stay on the
 ;;; list until a submission that carries them is accepted (`retired!`): one
@@ -1129,10 +1145,7 @@
     (take-session! s)
     (set! (.followed s) "")
     (when (= status 0) (follow-edit! s a) 0)
-    ; what earlier edits retired, once no thread can be running it
-    (when (and (= status 0) (rt/landed-clear?))
-      (jit/jit-reclaim-retired! (field s session))
-      0)
+    (when (= status 0) (reclaim! s) 0)
     (free! (mut places))
     (alloc/free a source)
     (alloc/free a rest)
@@ -2853,7 +2866,7 @@
                         0)
                       0))
                 ; as an edit does: the turn goes, migrations run, and what
-                ; earlier edits retired is given back
+                ; earlier edits retired is given back (`reclaim!`)
                 (leave-session! s)
                 (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
                 (set! turn false)
@@ -2880,9 +2893,7 @@
                     (push-records! (mut report) (report-after (.followed s) (load edit-said)))
                     0)
                   0)
-                (when (and (= status 0) (rt/landed-clear?))
-                  (jit/jit-reclaim-retired! (field s session))
-                  0)
+                (when (= status 0) (reclaim! s) 0)
                 0))
           (free! (mut places))
           (free! (mut items))

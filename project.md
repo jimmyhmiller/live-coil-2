@@ -880,6 +880,17 @@ lets go once the function is defined again. It waits only for an edit or an
 expression that has the program, and what earlier edits retired is not given
 back after it.
 
+What edits retire is not given back at all for now (`RECLAIMS` in
+`live.nrepl`; research round 48, live-coil-2-bugs c6nixijn9qz). Coil frees a
+retired function's constant data with its code, and the program may still
+point at it: a string literal the function stored in a global read as whatever
+was there next, or faulted, once the function was defined again. No thread is
+in the code, so the gate cannot tell. Kept, a program grows by about 60 KB an
+edit (measured over 100 edits), which breaks the rule that memory is bounded;
+a wrong value with no error is worse. It is turned on again, after evaluations
+too, with a Coil that keeps a session's constant data and frees only code.
+tests/running/kept_data.py holds it to that.
+
 Not done: a library's functions that run outside its callbacks (Veneer's
 event loop itself) run outside every region.
 
