@@ -177,6 +177,13 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# A thread's place at the gate goes when the thread ends: a program that
+# serves many expressions keeps only the places of the threads it has.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/members.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # A sync follows every file of the program, not only the one it was built
 # from.
 if [ $# = 0 ]; then

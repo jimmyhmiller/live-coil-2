@@ -852,6 +852,14 @@ function's redefinition cannot land before the compile ends (research round
 edit that waits says so meanwhile, and a step that never ends is a failure,
 not a hung suite.
 
+A thread's place at the gate (its `Member`, made the first time it calls a
+live function, enters a region or runs an expression) goes when the thread
+ends: the key that holds it has a destructor (`live.rt/member-gone`), which
+lets go of what the place still held and takes it out of the gate's list.
+Each expression a client sends runs on a thread of its own, so before this a
+program kept one place for every expression it had ever run (research round
+46; tests/running/members.py).
+
 An edit that gives a paused function another signature, while a thread waits
 on it, is refused as `old-code-in-use` (`live.rt/strands?`; research round
 22): the thread is in code that calls it with the signature it had, and could
