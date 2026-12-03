@@ -364,6 +364,12 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# What a build costs is in step with the program.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/build_size.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # A function value of a generic's instance calls the generic as it is.
 if [ $# = 0 ]; then
   out=$(COIL="$COIL" python3 tests/running/generic_instances.py 2>&1); rc=$?

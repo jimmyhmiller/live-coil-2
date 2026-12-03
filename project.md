@@ -1122,6 +1122,11 @@ are Coil on Veneer (`../veneer`).
   them back. What live defines for an edit only to land it (the types' values
   as they were, a global's old cell accessor, a module's part of the edit, a
   migration) is retired by the next submission;
+- what a build costs as a program grows (`tests/running/build_size.py`): live's
+  transform goes through every form, and what it makes is kept until it returns, so a
+  look at the whole module for each of its forms costs the square of the module. A
+  `for` asks for its end at every turn: an end that goes through the module
+  (`own-module?`) is worked out before the loop (research round 68);
 - Coil's example programs built as live programs, which must behave as their
   plain builds do (`tests/running/examples.py`, when `../coil` is there).
 

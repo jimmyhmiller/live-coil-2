@@ -8017,7 +8017,9 @@
           ; or not ahead, lands without waiting for threads inside their
           ; regions (Jimmy, 2026-11-29)
           (let [(mut fixes) 0
-                (mut others) 0]
+                (mut others) 0
+                ; asked once: it goes through every module
+                fix (fixing? modules)]
             (for [i 0 (primitive/code-count modules)]
               (let [m (primitive/code-nth modules i)]
                 (when (lowers? m)
@@ -8027,7 +8029,7 @@
                                 (and (primitive/code-list? f)
                                      (> (primitive/code-count f) 0)
                                      (or (frees-form? f)
-                                         (and (fixing? modules) (files-say-form? f))
+                                         (and fix (files-say-form? f))
                                          (= (primitive/code-source (primitive/code-nth f 0)) "import")
                                          ; an expression that has run, which the
                                          ; submission retires
@@ -8038,14 +8040,14 @@
                             :else
                               (do
                                 (set! others (+ (load others) 1))
-                                (when (fixing? modules)
+                                (when fix
                                   (primitive/code-session-condition! (not-only-fixes))
                                   (primitive/report f
                                                     "live: an edit sent while another waits for a thread parked on a paused function lands ahead of it only when all it does is define paused functions again; this form does more, so the edit waits for its turn")
                                   0)
                                 0))))
                   0)))
-            (when (fixing? modules) (set! (mut handled) "fixing" 1) 0)
+            (when fix (set! (mut handled) "fixing" 1) 0)
             (when (and (> (load fixes) 0) (= (load others) 0))
               (set! (mut handled) "only fixes" 1)
               0))
@@ -8611,8 +8613,10 @@
           (rebuilt-globals! (primitive/code-nth m i) (mut rebuilt)))))
     (when (> (len rebuilt) 0)
       (for [mi 0 (primitive/code-count modules)]
-        (let [m (primitive/code-nth modules mi)]
-          (for [i 1 (if (own-module? m) (primitive/code-count m) 1)]
+        (let [m (primitive/code-nth modules mi)
+              ; worked out once: `for` asks for its end at each turn
+              end (if (own-module? m) (primitive/code-count m) 1)]
+          (for [i 1 end]
             (let [f (primitive/code-nth m i)]
               (when (reshape-impl? f) (rebuilt-reads! f f (mut rebuilt)) 0)))))
       0)
@@ -8731,8 +8735,10 @@
         (mut any) false
         (mut out) (StrBuf::new (malloc-allocator))]
     (for [mi 0 (primitive/code-count modules)]
-      (let [m (primitive/code-nth modules mi)]
-        (for [i 1 (if (own-module? m) (primitive/code-count m) 1)]
+      (let [m (primitive/code-nth modules mi)
+            ; worked out once: `for` asks for its end at each turn
+            end (if (own-module? m) (primitive/code-count m) 1)]
+        (for [i 1 end]
           (let [f (primitive/code-nth m i)]
             (when (migration-function? f)
               (set! any true)
@@ -10270,6 +10276,8 @@
         (for [mi 0 (primitive/code-count modules)]
           (let [m (primitive/code-nth modules mi)
                 forms (primitive/code-list-new)
+                ; asked once: it goes through the module
+                own (own-module? m)
                 module (primitive/code-nth m 0)]
             (primitive/code-list-push! forms module)
             (for [i 1 (primitive/code-count m)]
@@ -10286,7 +10294,7 @@
                     ; implementation this is
                     e (cond (entry? found)
                               (entry-implemented-by (mut table) module (primitive/code-nth found 1))
-                            (and (own-module? m) (reload/rr-defn? f))
+                            (and own (reload/rr-defn? f))
                               (entry-implemented-by (mut table) module (primitive/code-nth f 1))
                             :else `())
                     r (if (entry? e) found `())]
@@ -10389,8 +10397,10 @@
                   (mut after-way) (callers-of-paused (mut table) (load paused) anchor)
                   (mut building-way) (callers-of-paused (mut table) building anchor)]
               (for [mi 0 (primitive/code-count modules)]
-                (let [m (primitive/code-nth modules mi)]
-                  (for [i 1 (if (own-module? m) (primitive/code-count m) 1)]
+                (let [m (primitive/code-nth modules mi)
+                      ; worked out once: `for` asks for its end at each turn
+                      end (if (own-module? m) (primitive/code-count m) 1)]
+                  (for [i 1 end]
                     (let [f (primitive/code-nth m i)]
                       (cond (migration-function? f)
                               (refuse-paused-calls! (load paused) (mut after-way) f false)
