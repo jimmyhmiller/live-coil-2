@@ -368,6 +368,18 @@ and each of its instances is built again.
   the storage it owns, is bounded as the generic is. An edit to a trait declares
   those bounded by it again, of the same name, for which Coil keeps each instance's
   storage (`rebound!`; research round 66).
+- A trait whose methods name the type in their signatures is of it as it was: what
+  they are passed and answer, and the table of them an object has. Such a trait is
+  sent again with the type, as it is written (`with-traits-again`; research round
+  69), and is declared again with its impls and its objects as a changed one is.
+- What is computed at compile time with a live function would run the function's code
+  as it was on values as they are, until the edit has landed (research round 69). A
+  constant so computed keeps its value until then, and is computed in the submission
+  that follows (`live/const-again`); a function with such a `comptime` in it is left
+  for later, unchecked by the edit; one the edit sends itself is refused, and a sync
+  sends it in an edit of its own once the rest has landed (`after-types`). A constant
+  so computed that has the type in it refuses the edit: it can neither keep its value
+  nor have another yet.
 - A trait object that may be of a changed type is made again, and the object
   it points at built again as its type is now: where the edit has put it,
   when it is a global's cell, and otherwise in memory of its own from

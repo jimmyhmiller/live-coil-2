@@ -63,6 +63,7 @@
         await-deferred!
         undefer!
         compile-first?
+        not-compiled
         wanted-first?
         epoch
         epoch!
@@ -4388,6 +4389,11 @@
         wanted (.first l)]
     (set! (.first l) false)
     wanted))
+
+;;; The body of a function left for later that its edit could not check: never run, as
+;;; `live`'s transform puts a thunk in its place.
+(defn not-compiled [] (-> never)
+  (panic "live: a function left for later was called with no thunk made of it: this is a fault of live"))
 
 ;;; The function KEY of MODULE, NAME as what live says names it, whose thunk THUNK
 ;;; was called, is compiled now, unless CELL holds something else by then. The

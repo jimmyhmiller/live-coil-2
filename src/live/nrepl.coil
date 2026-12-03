@@ -1640,7 +1640,7 @@
           old-code (refuse! c id session "old-code-in-use" why)
           ; the condition live's transform gives an edit of a kind it does not
           ; support yet (`live/not-implemented`)
-          (= kind 1) (refuse! c id session "not-implemented" why)
+          (or (= kind 1) (= kind 4)) (refuse! c id session "not-implemented" why)
           ; live's transform refuses an edit that has to say how values are
           ; built (`needs-migration`)
           (= kind 3) (refuse! c id session "needs-migration" why)
@@ -2950,6 +2950,14 @@
       0)
     (load withheld)))
 
+;;; Whether a form of PARTS is to go in an edit of its own, once the rest has landed.
+(defn any-after? [(parts (ptr (ArrayList Part)))] (-> bool)
+  (let [(mut any) false]
+    (for [k 0 (len (load parts))]
+      (let [part (elem parts k)]
+        (for [i 0 (len (.after part))] (when (get (.after part) i) (set! any true) 0))))
+    (load any)))
+
 ;;; Send the program the forms of its files it does not have, read from disk
 ;;; now: the files whose paths ONLY names, or every file when ONLY is empty.
 ;;; A form that does not compile is left out and the rest are sent again,
@@ -3364,6 +3372,14 @@
                                             0)
                                           (set! (field part out) (.form item) true)
                                           (when cancel (set! (field part cancelled) (.form item) true) 0)
+                                          ; computed with code this edit gives the
+                                          ; program for a type as it is now, or
+                                          ; lacking what is: it goes once this one
+                                          ; has landed (research round 69)
+                                          (when (and (not cancel) (not (.held s)) (not whole)
+                                                     (or (= kind 4) (any-after? (mut parts))))
+                                            (set! (field part after) (.form item) true)
+                                            0)
                                           (let [why (with-compile-time-why a (jit/jit-diagnostic-text (field s session) d))]
                                             (set-why! a (mut whys) (.file item) (.form item) why)
                                             (alloc/free a why))
@@ -3413,7 +3429,7 @@
                         (set! rejected-kind (cond cancel ""
                                                   (> (len (rt/refusal)) 0) "needs-migration"
                                                   (or (> (len (.old-code s)) 0) (> (len (rt/stranded-why)) 0)) "old-code-in-use"
-                                                  (= kind 1) "not-implemented"
+                                                  (or (= kind 1) (= kind 4)) "not-implemented"
                                                   (= kind 3) "needs-migration"
                                                   :else "does-not-compile"))
                         (unless cancel

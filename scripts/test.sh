@@ -370,6 +370,18 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# A type laid out anew in a program with a trait whose methods name it.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/trait_types.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
+# What is computed at compile time as a type is laid out anew.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/computed.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # A function value of a generic's instance calls the generic as it is.
 if [ $# = 0 ]; then
   out=$(COIL="$COIL" python3 tests/running/generic_instances.py 2>&1); rc=$?
