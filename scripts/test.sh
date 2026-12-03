@@ -316,6 +316,30 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# It is the same storage however the function asks for it.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/storage.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
+# A type laid out anew in the edit that defines again what returns it.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/returned.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
+# A map that is empty as the type of its keys is laid out anew.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/empty_maps.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
+# A value right where a list's storage ends is not taken for its end.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/list_end.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # A function value of a generic's instance calls the generic as it is.
 if [ $# = 0 ]; then
   out=$(COIL="$COIL" python3 tests/running/generic_instances.py 2>&1); rc=$?

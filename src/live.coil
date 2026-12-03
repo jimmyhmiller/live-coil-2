@@ -455,6 +455,7 @@
                                      `())))
     (primitive/code-list-push! out paused)
     (primitive/code-list-push! out (state-leftovers state))
+    (primitive/code-list-push! out (state-storage state))
     (primitive/code-list-done out)))
 
 ;;; What the last submission defined only for itself to land, each `(MODULE
@@ -465,6 +466,27 @@
 ;;; unbounded memory growth").
 (defn state-leftovers [(state Code)] (-> Code)
   (if (> (primitive/code-count state) 9) (primitive/code-nth state 9) `()))
+
+;;; The storage the program's functions own (`stored`): `(RECORDS WALKS)`.
+;;; RECORDS are each `(MODULE KEY ITEMS)`, KEY a live function's as the entries
+;;; have it, or a version's of it (`version-key`), and an ITEM is `(NAME BINDER
+;;; PLACE TYPE PARAMETERS SHOWN USED)`, all strings but PLACE and USED (1 or 0):
+;;; the global or the accessor that has the storage, and the site it is the
+;;; storage of (`Site`). WALKS are the modules whose walker (`walker-of`) has yet
+;;; to be written with a global the last submission made of one.
+(defn state-storage [(state Code)] (-> Code)
+  (if (> (primitive/code-count state) 10) (primitive/code-nth state 10) `(() ())))
+
+;;; STATE with its functions' storage STORAGE.
+(defn with-storage [(state Code) (storage Code)] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (for [i 0 10]
+      (primitive/code-list-push! out
+                                 (if (< i (primitive/code-count state))
+                                     (primitive/code-nth state i)
+                                     `())))
+    (primitive/code-list-push! out storage)
+    (primitive/code-list-done out)))
 
 (defn empty-state [] (-> Code)
   `(() () () () () () ()))
@@ -1576,6 +1598,95 @@
          (Some [_] false)
          (None [] true))))
 
+;;; E's stub is of this edit: it was given again, or is of a definition with other
+;;; types (`restub-rest!`).
+(defn stubbed! [(l (ptr Lowering)) (module Code) (key Code)] (-> i64)
+  (set! (.handled l) (primitive/code-str "stub " (key-of module key)) 1)
+  0)
+
+;;; What this edit lays out anew, once every type is, goes through stubs as it is
+;;; now (research round 64). A function or method the edit defines again itself is
+;;; not compiled again as what uses a changed type is (`recheck-entries!`), and
+;;; a method's stub is its impl's, which is declared again with the types its
+;;; header names, not with those its methods answer. So each function that has
+;;; not been given its stub again, and whose signature names a type laid out
+;;; anew, is given it here; and so is each impl of a method that is passed or
+;;; answers a value of one. What calls one is compiled again, for the stub there
+;;; is now.
+(defn restub-rest! [(l (ptr Lowering)) (entries (ptr Table))] (-> i64)
+  (when (> (len (load (.affected l))) 0)
+    (let [all (table-entries entries)
+          impls (records-list (.kept l))
+          anchor (.module l)]
+      (for [i 0 (primitive/code-count all)]
+        (let [e (primitive/code-nth all i)
+              module (entry-module e)
+              key (entry-name e)]
+          (when (and (not (version? e))
+                     (match (get (load (.handled l)) (primitive/code-str "stub " (key-of module key)))
+                       (Some [_] false)
+                       (None [] true))
+                     (restub? l e (.affected l)))
+            (stubbed! l module key)
+            (if (same-text? module (.module l))
+                (do
+                  (primitive/code-list-push! (.out l) `(retire-defn ~key))
+                  (primitive/code-list-push! (.out l) (stub-of (.checked l) (entry-cell e) (entry-source e))))
+                (do
+                  (primitive/code-list-push! (.elsewhere l) `(~module (retire-defn ~key)))
+                  (primitive/code-list-push! (.elsewhere l)
+                                             `(~module ~(stub-of (checked-module? module) (entry-cell e) (entry-source e))))))
+            (recheck-dependents! l entries (qualified module key) key (.affected l))
+            0)))
+      (for [i 0 (primitive/code-count impls)]
+        (let [record (primitive/code-nth impls i)
+              module (primitive/code-nth record 0)
+              form (primitive/code-nth record 1)]
+          (when (and (impl-form? form)
+                     (match (get (load (.handled l)) (primitive/code-str "impl again " (form-key module form)))
+                       (Some [_] false)
+                       (None [] true))
+                     (passes-values? l module form (.affected l)))
+            ; its methods are the program's, compiled again already where they
+            ; use the type: the impl is declared again with their stubs
+            (for [k (impl-methods-at form) (primitive/code-count form)]
+              (handled! l module (method-key form (primitive/code-nth (primitive/code-nth form k) 0))))
+            (if (same-text? module (.module l))
+                (lower-impl! l entries (with-again l module form) true)
+                (let [(mut there) (lowering-there l module)]
+                  (lower-impl! (mut there) entries (with-again l module form) true)
+                  (there-done! l (mut there) (primitive/code-nth form 0))))
+            (for [k (impl-methods-at form) (primitive/code-count form)]
+              (let [name (primitive/code-nth (primitive/code-nth form k) 0)
+                    target (method-target form name)]
+                (when (> (primitive/code-count target) 0)
+                  (recheck-dependents! l entries (primitive/code-nth target 0) (method-key form name) (.affected l))
+                  0)))
+            0))))
+    0)
+  0)
+
+;;; Whether a method of FORM, an impl of MODULE, is passed or answers a value,
+;;; and not a pointer to one, of one of the types NAMES.
+(defn passes-values? [(l (ptr Lowering)) (module Code) (form Code) (names (ptr (ArrayList (slice u8))))] (-> bool)
+  (let [(mut found) false]
+    (for [k (impl-methods-at form) (primitive/code-count form)]
+      (let [m (primitive/code-nth form k)]
+        (when (method-form? m)
+          (let [params (primitive/code-nth m 1)
+                returned (primitive/code-nth m 2)]
+            (for [i 0 (primitive/code-count params)]
+              (let [p (primitive/code-nth params i)]
+                (when (and (primitive/code-list? p)
+                           (= (primitive/code-count p) 2)
+                           (value-of? l (primitive/code-nth p 1) module names))
+                  (set! found true)
+                  0)))
+            (for [i 1 (primitive/code-count returned)]
+              (when (value-of? l (primitive/code-nth returned i) module names) (set! found true) 0)))
+          0)))
+    (load found)))
+
 ;;; Whether the next function L's edit has to compile again is left for later:
 ;;; the edit has compiled as many as it compiles itself (`live/eager`), and the
 ;;; program can compile at run time, which one that serves edits can.
@@ -1707,9 +1818,46 @@
 
 ;;; Whether this edit defines what E is: the same name with the same types.
 (defn redefined-here? [(l (ptr Lowering)) (e Code)] (-> bool)
-  (submits-in? (.submitted l)
-               (entry-module e)
-               (if (version? e) (entry-name e) (version-key (entry-name e) (entry-source e)))))
+  (and (submits-in? (.submitted l)
+                    (entry-module e)
+                    (if (version? e) (entry-name e) (version-key (entry-name e) (entry-source e))))
+       (not (sent-as-it-is? l (entry-module e) (entry-name e)))))
+
+;;; Whether this edit sends the method KEY of MODULE as the program has it, with
+;;; its impl (`say-sent-as-it-is!`): it is not defined again, and is compiled
+;;; again as any other when it uses what the edit changes.
+(defn sent-as-it-is? [(l (ptr Lowering)) (module Code) (key Code)] (-> bool)
+  (match (get (load (.handled l)) (primitive/code-str "as it is " (key-of module key)))
+    (Some [_] true)
+    (None [] false)))
+
+;;; Say in HANDLED each method the submission MODULES writes as the program has
+;;; it, T the program's entries before it: another of its impl changed, or of one
+;;; of its header (`with-impls-merged`). One that is paused is sent to go on.
+(defn say-sent-as-it-is! [(modules Code) (t (ptr Table)) (handled (ptr (HashMap (slice u8) i64)))] (-> i64)
+  (for [i 0 (primitive/code-count modules)]
+    (when (lowers? (primitive/code-nth modules i))
+      (let [m (with-impls-merged (primitive/code-nth modules i))
+            module (primitive/code-nth m 0)]
+        (for [k 1 (primitive/code-count m)]
+          (let [f (primitive/code-nth m k)]
+            (when (impl-form? f)
+              (for [j (impl-methods-at f) (primitive/code-count f)]
+                (let [method (primitive/code-nth f j)]
+                  (when (method-form? method)
+                    (let [key (method-key f (primitive/code-nth method 0))
+                          e (entry-of t module key)]
+                      (when (and (entry? e)
+                                 (same-text? (entry-source e) (method-definition f method))
+                                 (match (get (load handled) (primitive/code-str "paused " (key-of module key)))
+                                   (Some [_] false)
+                                   (None [] true)))
+                        (set! handled (primitive/code-str "as it is " (key-of module key)) 1)
+                        0))
+                    0)))
+              0))))
+      0))
+  0)
 
 ;;; Whether what E returns is or holds a value, and not a pointer to one, of one
 ;;; of the types NAMES, which this edit lays out anew. A value a parameter is
@@ -1834,6 +1982,7 @@
                 ; compiled as a thunk only (`pause`), and its body when called.
                 compiled (implementation-of implementation source)]
             (primitive/store! (.compiled l) (+ (primitive/load (.compiled l)) 1))
+            (when (and (not old) (restub? l e names)) (stubbed! l (entry-module e) key) 0)
             (if home
                 (do
                   (primitive/code-list-push! (.out l)
@@ -1966,6 +2115,7 @@
                 :else
                   (do (primitive/code-list-push! (.out l) (cell-of cell implementation f)) 0))
           (primitive/code-list-push! (.out l) (stub-of (.checked l) cell f))
+          (stubbed! l module name)
           ; defined again after an edit deleted it: what that paused is
           ; checked again (research round 34)
           (unless (entry? known) (readers-again! l entries name) 0)
@@ -2253,6 +2403,7 @@
           (set! bodies-only false)
           0)))
     (unless (load bodies-only)
+      (set! (.handled l) (primitive/code-str "impl again " (form-key module f)) 1)
       (when (> (primitive/code-count known) 0)
         (primitive/code-list-push! (.out l) (impl-retirement f))
         0)
@@ -2302,19 +2453,13 @@
                              :else (method-cell-name l name))
                   ; compiled again already by this edit, as what uses another
                   ; type it changes: the impl declared again takes that
-                  done (or (and (handled! l module key) (and again same))
-                           ; a method the edit sends as the program has it, of
-                           ; an impl that stays (another of its header changed,
-                           ; `with-impls-merged`): nothing of it changes, unless
-                           ; it is paused (research round 38)
-                           (and (load bodies-only)
-                                (not again)
-                                same
-                                (same-text? (entry-source e) definition)
-                                (match (get (load (.handled l))
-                                            (primitive/code-str "paused " (key-of module key)))
-                                  (Some [_] false)
-                                  (None [] true))))]
+                  as-it-is (and same (sent-as-it-is? l module key))
+                  done (or ; a method the edit sends as the program has it, of
+                           ; an impl that stays: nothing of it changes (research
+                           ; round 38), unless the edit changes what it uses,
+                           ; which compiles it again as it does any other
+                           (and (load bodies-only) (not again) as-it-is)
+                           (and (handled! l module key) same (or again as-it-is)))]
               (unless done
                 (primitive/code-list-push! (.out l)
                                            (implementation-of implementation definition))
@@ -4462,71 +4607,134 @@
           0)))
     (load found)))
 
-;;; Whether FORM, a function's body written in MODULE, has storage of its own,
-;;; `(primitive/alloc-static TYPE)`, of a type naming one of NAMES: each `TYPE`.
-(defn statics-naming [(l (ptr Lowering))
-                      (form Code)
-                      (module Code)
-                      (names (ptr (ArrayList (slice u8))))
-                      (out CodeBuilder)] (-> i64)
-  (when (primitive/code-list? form)
-    (when (and (= (primitive/code-count form) 2)
-               (primitive/code-sym? (primitive/code-nth form 0))
-               (denotes? l module (primitive/code-source (primitive/code-nth form 0)) "coil.primitive.alloc-static")
-               (mentions-types? l (primitive/code-nth form 1) module names))
-      (primitive/code-list-push! out (primitive/code-nth form 1))
-      0)
-    (for [i 0 (primitive/code-count form)]
-      (statics-naming l (primitive/code-nth form i) module names out))
-    0)
-  0)
-
 ;;; Refuse L's edit F, which lays out anew the types NAMES, when a generic live
-;;; function the program has instances of has storage of its own of one: each
-;;; instance's is its own, which live does not build again, and it would be
-;;; read with the layout it no longer has (ruling 2), unless the edit says how.
+;;; function the program has instances of has storage of its own of one (the
+;;; state's storage, `stored`): each instance's is its own, which live does not
+;;; build again, and it would be read with the layout it no longer has (ruling
+;;; 2), unless the edit says how. The storage is of one when its type is, which
+;;; the compiler says of its accessor, or when an instance's argument is, where
+;;; the type has that argument in it (research round 64). What an edit that says
+;;; how lays out anew holds afterwards what the function's source says it
+;;; starts with, as a migration finds it.
 (defn refuse-generic-statics! [(l (ptr Lowering))
                                (entries (ptr Table))
                                (f Code)
                                (names (ptr (ArrayList (slice u8))))] (-> i64)
-  (let [all (table-entries entries)]
-    (for [i 0 (primitive/code-count all)]
-      (let [e (primitive/code-nth all i)
-            source (entry-source e)]
-        (when (and (generic? source)
-                   (> (primitive/code-count (instances-of (entry-cell e))) 0))
-          (let [found (primitive/code-list-new)]
-            (statics-naming l source (entry-module e) names found)
-            (let [types (primitive/code-list-done found)]
-              (for [k 0 (primitive/code-count types)]
-                (let [type (primitive/code-nth types k)
-                      at (denoted-in l (entry-module e) type names)]
-                  (when (and (>= at 0) (not (answered? l (get (load names) at))))
-                    (primitive/code-session-condition! (needs-migration))
-                    (primitive/report f
-                                      (primitive/code-str "live: `"
-                                                          (primitive/code-source (qualified (entry-module e) (entry-name e)))
-                                                          "`, a generic function, has storage of its own of `"
-                                                          (primitive/code-source type)
-                                                          "` (primitive/alloc-static) for each of its instances, which live does not build again, and this edit lays `"
-                                                          (get (load names) at)
-                                                          "` out anew: read afterwards it would be read with the layout it no longer has. Say how in a (live/migrate …) of the edit, or say it is not read again with (live/unreached "
-                                                          (get (load names) at)
-                                                          ")"))
-                    0))))))
-          0)))
-    0)
+  (let [records (primitive/code-nth (state-storage (primitive/code-session-state (empty-state))) 0)
+        (mut seen) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))]
+    (for [i 0 (primitive/code-count records)]
+      (let [record (primitive/code-nth records i)
+            module (primitive/code-nth record 0)
+            items (primitive/code-nth record 2)]
+        (for [k 0 (primitive/code-count items)]
+          (let [item (primitive/code-nth items k)
+                name (primitive/code-nth item 0)
+                q (primitive/code-source (qualified module name))]
+            (when (and (> (len (item-parameters item)) 0)
+                       (match (get seen q) (Some [_] false) (None [] true)))
+              (set! (mut seen) q 1)
+              (refuse-generic-static! l entries f names record item)
+              0)))))
+    (free! (mut seen))
+    0))
 
-;;; Which of NAMES the type TYPE, written in MODULE, names somewhere: its place
-;;; among them, or -1.
-(defn denoted-in [(l (ptr Lowering)) (module Code) (type Code) (names (ptr (ArrayList (slice u8))))] (-> i64)
-  (cond (primitive/code-sym? type) (denoted l module (primitive/code-source type) names)
-        (or (primitive/code-list? type) (primitive/code-vector? type))
-          (let [(mut at) -1]
-            (for [i 0 (primitive/code-count type)]
-              (when (< (load at) 0) (set! at (denoted-in l module (primitive/code-nth type i) names)) 0))
-            (load at))
-        :else -1))
+(defn refuse-generic-static! [(l (ptr Lowering))
+                              (entries (ptr Table))
+                              (f Code)
+                              (names (ptr (ArrayList (slice u8))))
+                              (record Code)
+                              (item Code)] (-> i64)
+  (let [module (primitive/code-nth record 0)
+        name (primitive/code-nth item 0)
+        target (qualified module name)
+        instances (instances-of name)
+        (mut own) -1
+        (mut refused) false]
+    ; the storage's type is one, or has one in it, whatever the instance
+    (for [n 0 (len (load names))]
+      (when (and (< (load own) 0) (depends-on? target (get (load names) n))) (set! own n) 0))
+    (when (and (>= (load own) 0)
+               (> (primitive/code-count instances) 0)
+               (not (answered? l (get (load names) (load own)))))
+      (set! refused true)
+      (say-generic-static! l f record item "" (get (load names) (load own)))
+      0)
+    (for [i 0 (primitive/code-count instances)]
+      (let [instance (primitive/code-nth instances i)
+            (mut at) -1]
+        (for [n 0 (len (load names))]
+          (when (and (< (load at) 0) (stores-argument? l item instance (get (load names) n))) (set! at n) 0))
+        (when (and (>= (load at) 0) (not (load refused)))
+          (if (not (answered? l (get (load names) (load at))))
+              (do
+                (set! refused true)
+                (say-generic-static! l f record item (primitive/code-source instance) (get (load names) (load at))))
+              (when (< (load own) 0)
+                ; the instance's storage, at its type as it is now, starts anew
+                (let [arguments (was-argument l instance (no-types) (.module l))
+                      there (primitive/code-source (qualified module name))]
+                  (primitive/code-list-push! (.updates l)
+                                             `(primitive/store! (~(primitive/datum->syntax (.module l) there) ~arguments)
+                                                                (~(primitive/datum->syntax (.module l) (primitive/code-str there "--first"))
+                                                                  ~arguments)))
+                  (set! (.writes l) (+ (.writes l) 1))
+                  0)
+                0))
+          0)))
+    ; an accessor of storage of a type this edit lays out is of the type as it
+    ; was: it goes, and what calls it is given another as it is compiled again
+    (when (and (>= (load own) 0) (not (load refused)))
+      (set! (.handled l) (primitive/code-str "storage gone " (primitive/code-source target)) 1)
+      (primitive/code-list-push! (.elsewhere l) `(~module (retire-defn ~name)))
+      (primitive/code-list-push! (.elsewhere l) `(~module (retire-defn ~(suffixed name "--first"))))
+      (recheck-dependents! l entries target name names)
+      0)
+    0))
+
+;;; Whether the definition TARGET depends on the type Q, a qualified name, as
+;;; the compiler says.
+(defn depends-on? [(target Code) (q (slice u8))] (-> bool)
+  (let [records (match (meta/dependencies target)
+                  (primitive/Answer [records] records)
+                  (primitive/NotInProgram [] `())
+                  (primitive/NoProgram [] `()))
+        (mut found) false]
+    (for [i 0 (primitive/code-count records)]
+      (when (= (primitive/code-source (primitive/code-nth (primitive/code-nth records i) 1)) q) (set! found true) 0))
+    (load found)))
+
+;;; Whether the storage ITEM, a generic's, has in it at INSTANCE, the type
+;;; arguments of an instance, the type Q: an argument its type names does.
+(defn stores-argument? [(l (ptr Lowering)) (item Code) (instance Code) (q (slice u8))] (-> bool)
+  (let [(mut one) (ArrayList::new [(slice u8)] (malloc-allocator))
+        (mut found) false]
+    (push! (mut one) q)
+    (for [i 0 (primitive/code-count instance)]
+      (when (and (match (find (item-type item) (parameter-mark i)) (Some [_] true) (None [] false))
+                 (argument-names? (primitive/code-nth instance i) (mut one)))
+        (set! found true)
+        0))
+    (free! (mut one))
+    (load found)))
+
+(defn say-generic-static! [(l (ptr Lowering)) (f Code) (record Code) (item Code) (instance (slice u8)) (q (slice u8))]
+  (-> i64)
+  (primitive/code-session-condition! (needs-migration))
+  (primitive/report f
+                    (primitive/code-str "live: `"
+                                        (primitive/code-source (primitive/code-nth record 0))
+                                        "."
+                                        (owner-of-key (primitive/code-str (primitive/code-nth record 1)))
+                                        "`, a generic function, has storage of its own of `"
+                                        (item-shown item)
+                                        "` (primitive/alloc-static) for each of its instances"
+                                        (if (= (len instance) 0) "" (primitive/code-str ", one of them " instance))
+                                        ", which live does not build again, and this edit lays `"
+                                        q
+                                        "` out anew: read afterwards it would be read with the layout it no longer has. Say how in a (live/migrate …) of the edit, or say it is not read again with (live/unreached "
+                                        q
+                                        ")"))
+  0)
 
 ;;; Lower F, an edit to the struct or sum KNOWN is the program's record of.
 (defn change-type! [(l (ptr Lowering)) (entries (ptr Table)) (f Code) (known Code)]
@@ -4907,7 +5115,8 @@
 ;;; The impl of `live.rt/Repoint` for NOW, a map `(HashMap K V)` whose keys,
 ;;; Ks, are of a type the landing edit lays out anew, and whose values as they
 ;;; were are BEFORE's: a map that holds any entries refuses the edit, as live
-;;; does not build its entries again (ruling 2, 2026-11-28). One a migration
+;;; does not build its entries again (ruling 2, 2026-11-28). An empty one is made
+;;; one of its keys as they are now (`live.rt/empty-map-again!`). One a migration
 ;;; of the edit was to build again is looked at once the migrations have run:
 ;;; the reply says how many of its entries their own key does not find
 ;;; (`live.rt/keys-later!`; Jimmy, 2026-11-29). L's module gets the function
@@ -4948,11 +5157,22 @@
                                          (primitive/code-str "live--key-count-"
                                                              (primitive/int->str (primitive/code-session-submission))
                                                              "-"
+                                                             (primitive/int->str made)))
+          again (primitive/datum->syntax (.module l)
+                                         (primitive/code-str "live--key-again-"
+                                                             (primitive/int->str (primitive/code-session-submission))
+                                                             "-"
                                                              (primitive/int->str made)))]
       (primitive/code-list-push! (.out l)
                                  `(defn* ~sizer :cc (cc/C) [(~held (ptr u8))] (-> i64)
                                     (len (primitive/load (rt/at-bytes [~now] ~held)))))
       (primitive/code-list-push! (.leftovers l) `(~(.module l) defn ~sizer))
+      ; an empty one is of its keys as they are now (research round 64)
+      (primitive/code-list-push! (.out l)
+                                 `(defn* ~again :cc (cc/C) [(~held (ptr u8))] (-> i64)
+                                    (rt/empty-map-again! [~k ~v ~(primitive/code-nth before 1) ~(primitive/code-nth before 2)]
+                                                         ~held)))
+      (primitive/code-list-push! (.leftovers l) `(~(.module l) defn ~again))
       (let [dropper (primitive/datum->syntax (.module l)
                                              (primitive/code-str "live--key-drop-"
                                                                  (primitive/int->str (primitive/code-session-submission))
@@ -4964,6 +5184,7 @@
         (primitive/code-list-push! (.leftovers l) `(~(.module l) defn ~dropper))
         (primitive/code-list-push! (.notes l)
                                    `(rt/keyed-behind! [~k ~now]
+                                                      (primitive/fnptr-of ~again)
                                                       (primitive/fnptr-of ~sizer)
                                                       (primitive/fnptr-of ~snapshot)
                                                       (primitive/fnptr-of ~counter)
@@ -4972,9 +5193,11 @@
        (repoint! [(~of (rt/Of ~now)) (~at (ptr u8))] (-> i64)
          (rt/keys-later! ~at (rt/tag-of [~now])))
        (repoint-was! [(~of (rt/Of ~now)) (~at (ptr u8))] (-> i64)
-         (rt/counted-behind! [~(primitive/code-nth now 1)]
-                             (rt/bytes-of (primitive/field (rt/at-bytes [~before] ~at) len))
-                             ~text))
+         (do
+           (rt/empty-later! [~now] ~at)
+           (rt/counted-behind! [~(primitive/code-nth now 1)]
+                               (rt/bytes-of (primitive/field (rt/at-bytes [~before] ~at) len))
+                               ~text)))
        (moved-offset [(~of (rt/Of ~now)) (~offset i64) (~whole i64)] (-> i64)
          (if (and (= ~offset 0) (= ~whole (rt/tag-of [~now]))) 0 -2))
        (ends [(~of (rt/Of ~now))] (-> i64) (rt/tag-of [~now]))
@@ -6023,59 +6246,6 @@
                 0)
               0))))
 
-;;; Whether X is `(alloc-static T)` as L's module writes it: storage that the
-;;; function it is in owns.
-(defn static-site? [(l (ptr Lowering)) (x Code)] (-> bool)
-  (and (primitive/code-list? x)
-       (= (primitive/code-count x) 2)
-       (primitive/code-sym? (primitive/code-nth x 0))
-       (denotes? l
-                 (.module l)
-                 (primitive/code-source (primitive/code-nth x 0))
-                 "coil.primitive.alloc-static")))
-
-(defn has-static? [(l (ptr Lowering)) (x Code)] (-> bool)
-  (cond (static-site? l x) true
-        (or (primitive/code-list? x) (primitive/code-vector? x))
-          (let [(mut found) false]
-            (for [i 0 (primitive/code-count x)]
-              (when (and (not (load found)) (has-static? l (primitive/code-nth x i)))
-                (set! found true)
-                0))
-            (load found))
-        :else false))
-
-;;; X, part of a live function named OWNER, with the storage it owns made
-;;; globals of L's module: `(alloc-static T)` is `(.cell OWNER--staticN)`, N
-;;; its place among the function's, counted in COUNT. A function compiled
-;;; again would own new storage, empty; a global keeps what it holds, and is
-;;; built again when an edit changes its type, as any global is.
-(defn hoist-statics! [(l (ptr Lowering))
-                      (entries (ptr Table))
-                      (owner (slice u8))
-                      (count (ptr i64))
-                      (x Code)] (-> Code)
-  (cond (not (has-static? l x)) x
-        (static-site? l x)
-          (let [anchor (primitive/code-nth x 0)
-                name
-                  (primitive/datum->syntax anchor
-                                           (primitive/code-str owner
-                                                               "--static"
-                                                               (primitive/int->str (primitive/load count))))
-                cell (primitive/datum->syntax anchor "coil.var.Var")]
-            (primitive/store! count (+ (primitive/load count) 1))
-            (lower-global! l entries `(def ~name (~cell :cell ~x)))
-            `(.cell ~name))
-        :else
-          (let [out (primitive/code-list-new)]
-            (for [i 0 (primitive/code-count x)]
-              (primitive/code-list-push! out
-                                         (hoist-statics! l entries owner count (primitive/code-nth x i))))
-            (if (primitive/code-vector? x)
-                (primitive/code-nth `([~@(primitive/code-list-done out)]) 0)
-                (primitive/code-list-done out)))))
-
 ;;; TEXT with every byte a name cannot hold made a dash.
 (defn name-text [(text (slice u8))] (-> (slice u8))
   (let [(mut out) (StrBuf::new (malloc-allocator))]
@@ -6087,39 +6257,6 @@
             (push-str! (mut out) (subslice text i (+ i 1)))
             (push-str! (mut out) "-"))))
     (finish! (mut out))))
-
-;;; The live function F with the storage it owns made globals. A generic
-;;; function owns storage for each of its instances, and keeps it.
-(defn hoisted-definition! [(l (ptr Lowering)) (entries (ptr Table)) (f Code)] (-> Code)
-  (if (generic? f)
-      f
-      (let [(mut count) 0]
-        (hoist-statics! l entries (primitive/code-source (primitive/code-nth f 1)) (mut count) f))))
-
-;;; The impl F with the storage its methods own made globals, as
-;;; `hoisted-definition!` does a function's.
-(defn hoisted-impl! [(l (ptr Lowering)) (entries (ptr Table)) (f Code)] (-> Code)
-  (if (or (= (impl-header-at f) 2) (not (has-static? l f)))
-      f
-      (let [out (primitive/code-list-new)
-            first (impl-methods-at f)
-            header (name-text (primitive/code-source `(~@(reload/rr-body f 1 first))))]
-        (for [k 0 (primitive/code-count f)]
-          (let [m (primitive/code-nth f k)]
-            (if (and (>= k first) (method-form? m))
-                (let [(mut count) 0]
-                  (primitive/code-list-push! out
-                                             (hoist-statics! l
-                                                             entries
-                                                             (primitive/code-str (primitive/code-source (primitive/code-nth m
-                                                                                                                         0))
-                                                                                 "--of-"
-                                                                                 header)
-                                                             (mut count)
-                                                             m)))
-                (primitive/code-list-push! out m))))
-        (free [u8] (malloc-allocator) header)
-        (primitive/code-list-done out))))
 
 ;;; The text the transaction entry is lowered with where it reports what the
 ;;; edit did; the transform over the checked program puts the report there.
@@ -6449,9 +6586,9 @@
                                                              true
                                                              false))
                       0))
-                  (lower-definition! (mut l) entries (hoisted-definition! (mut l) entries f)))
+                  (lower-definition! (mut l) entries f))
               (impl-form? f)
-                (let [g (hoisted-impl! (mut l) entries f)]
+                (do
                   ; an impl that defines a paused method again lands whole
                   ; first, for a thread parked on it (`live.rt/fixes!`)
                   (for [k (impl-methods-at f) (primitive/code-count f)]
@@ -6469,11 +6606,11 @@
                                                                true
                                                                false))
                         0)))
-                  (keep-form! (mut l) g)
+                  (keep-form! (mut l) f)
                   (lower-impl! (mut l)
                                entries
-                               (with-again (mut l) (.module l) g)
-                               (names-changed? (mut l) g)))
+                               (with-again (mut l) (.module l) f)
+                               (names-changed? (mut l) f)))
               (struct-form? f) (lower-struct! (mut l) entries f)
               (sum-form? f) (lower-sum! (mut l) entries f)
               (trait-form? f) (lower-trait! (mut l) entries f)
@@ -6582,6 +6719,7 @@
         0)
       0)
     (when (commits? m)
+      (restub-rest! (mut l) entries)
       (refresh-instances! (mut l) entries)
       (paused-again! (mut l) entries)
       0)
@@ -7608,7 +7746,15 @@
                   (set! (mut handled) (primitive/code-str "deleted " (key-of module name)) 1)
                   0)))
             0)
+          (say-sent-as-it-is! modules (mut table) (mut handled))
           (say-given-back! modules (mut table) (state-paused state) (mut handled) notes)
+          ; a global the last submission made of storage a function owns
+          ; (`stored`) is not in its module's walker yet
+          (let [owed (primitive/code-nth (state-storage state) 1)]
+            (for [i 0 (primitive/code-count owed)]
+              (set! (mut handled)
+                    (primitive/code-str "walk " (primitive/code-source (primitive/code-nth owed i)))
+                    1)))
           ; an edit that lands ahead of one that waits defines paused
           ; functions again, or puts back what they lack, and nothing else; one that only does that, sent
           ; or not ahead, lands without waiting for threads inside their
@@ -7774,7 +7920,8 @@
                                              ; it now, `pause` says
                                              ~(unpaused-by (state-paused state)
                                                            (submission-keys modules))
-                                             ~(primitive/code-list-done leftovers)))
+                                             ~(primitive/code-list-done leftovers)
+                                             ~(storage-left (state-storage state) (mut handled))))
           (table-free! (mut table))
           (records-free! (mut roots))
           (records-free! (mut types))
@@ -8316,7 +8463,9 @@
 ;;; is checked. It is what a migration can build again, which the survey asks
 ;;; of a map whose keys the edit changes (ruling 2): one whose migrations do
 ;;; not use the global the map is in leaves the map as it was.
-(defn migration-reach [(t (ptr Table)) (modules Code) (roots Code)] (-> Code)
+;;; STORED are the functions of this submission that own storage, each `(QUALIFIED
+;;; GLOBAL…)`, whose globals the checked program does not name yet.
+(defn migration-reach [(t (ptr Table)) (modules Code) (roots Code) (stored Code)] (-> Code)
   (let [(mut direct) (ArrayList::new [(slice u8)] (malloc-allocator))
         (mut callees) (ArrayList::new [(slice u8)] (malloc-allocator))
         (mut any) false
@@ -8337,6 +8486,12 @@
                       module (module-of-name callee)
                       short (last-part callee)]
                   (set! at (+ (load at) 1))
+                  (for [k 0 (primitive/code-count stored)]
+                    (let [owner (primitive/code-nth stored k)]
+                      (when (= (primitive/code-str (primitive/code-nth owner 0)) callee)
+                        (for [g 1 (primitive/code-count owner)]
+                          (push! (mut direct) (primitive/code-str (primitive/code-nth owner g))))
+                        0)))
                   (for [mi 0 (primitive/code-count modules)]
                     (let [m (primitive/code-nth modules mi)]
                       (when (and (own-module? m)
@@ -9203,6 +9358,589 @@
               (primitive/code-list-push! out (without-relays (primitive/code-nth f i) reset calm)))
             (primitive/code-list-like f (primitive/code-list-done out)))))
 
+; ---- storage a function owns ------------------------------------------------------
+; `(primitive/alloc-static T)`, with or without what it starts with, in a live
+; function's body is the function's own, and stays so however often the function
+; is defined again: each definition is compiled under a name of its own, which
+; would own storage of its own, as it starts. So each is found in the checked
+; program, where every macro is expanded (`coil.var/var-static` is one), and made
+; a definition of the module that no edit to the function defines again (research
+; round 64):
+;
+; - a function's that is not generic, a global (`f--static-c`), which keeps what
+;   it holds when an edit lays its type out anew, as any global does;
+; - a generic's, an accessor (`f--static-c`), a generic function whose static
+;   storage, one for each instance, is the instance's. Live does not build that
+;   again (`refuse-generic-statics!`).
+;
+; Which is which when the function is defined again is told by the name the
+; storage is bound to, `(let [c (primitive/alloc-static i64)] …)`, and its type,
+; not by its place alone (`matched!`).
+
+;;; A place in a live function's checked definition that asks for storage: its
+;;; NODE, the name it is bound to ("" when to none), its place among those of one
+;;; name and one type, its type as it is told from others (`type-mark`), and as
+;;; it is written.
+(defstruct Site
+  [(node Code)
+   (binder (slice u8))
+   (place i64)
+   (type (slice u8))
+   (shown (slice u8))
+   ; the item (`state-storage`) it has, or -1, and why it has none when the
+   ; function had storage it could have been
+   (item i64)
+   (why (slice u8))
+   ; the definition that has the storage
+   (name Code)])
+
+(defn item-binder [(item Code)] (-> (slice u8)) (primitive/code-str (primitive/code-nth item 1)))
+(defn item-type [(item Code)] (-> (slice u8)) (primitive/code-str (primitive/code-nth item 3)))
+(defn item-parameters [(item Code)] (-> (slice u8)) (primitive/code-str (primitive/code-nth item 4)))
+(defn item-shown [(item Code)] (-> (slice u8)) (primitive/code-str (primitive/code-nth item 5)))
+(defn item-place [(item Code)] (-> i64) (primitive/code-int (primitive/code-nth item 2)))
+(defn item-used? [(item Code)] (-> bool) (= (primitive/code-int (primitive/code-nth item 6)) 1))
+
+;;; TEXT as a string literal.
+(defn literal [(text (slice u8))] (-> Code)
+  (primitive/code-nth `(~text) 0))
+
+;;; The storage STATE keeps, for the next submission: without the accessors this
+;;; one retires, and with no walker owed, as it writes them.
+(defn storage-left [(storage Code) (handled (ptr (HashMap (slice u8) i64)))] (-> Code)
+  (let [records (primitive/code-nth storage 0)
+        out (primitive/code-list-new)]
+    (for [i 0 (primitive/code-count records)]
+      (let [record (primitive/code-nth records i)
+            items (primitive/code-nth record 2)
+            kept (primitive/code-list-new)]
+        (for [k 0 (primitive/code-count items)]
+          (let [item (primitive/code-nth items k)]
+            (when (match (get (load handled)
+                              (primitive/code-str "storage gone "
+                                                  (primitive/code-source (qualified (primitive/code-nth record 0)
+                                                                                    (primitive/code-nth item 0)))))
+                    (Some [_] false)
+                    (None [] true))
+              (primitive/code-list-push! kept item)
+              0)))
+        (primitive/code-list-push! out
+                                   `(~(primitive/code-nth record 0) ~(primitive/code-nth record 1)
+                                       ~(primitive/code-list-done kept)))))
+    `(~(primitive/code-list-done out) ())))
+
+;;; The items of KEY, a function's or a version's, of MODULE in RECORDS, or `()`.
+(defn items-of [(records Code) (module Code) (key (slice u8))] (-> Code)
+  (let [(mut found) `()]
+    (for [i 0 (primitive/code-count records)]
+      (let [record (primitive/code-nth records i)]
+        (when (and (same-text? (primitive/code-nth record 0) module)
+                   (= (primitive/code-str (primitive/code-nth record 1)) key))
+          (set! found (primitive/code-nth record 2))
+          0)))
+    (load found)))
+
+(defn has-items? [(records Code) (module Code) (key (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (primitive/code-count records)]
+      (let [record (primitive/code-nth records i)]
+        (when (and (same-text? (primitive/code-nth record 0) module)
+                   (= (primitive/code-str (primitive/code-nth record 1)) key))
+          (set! found true)
+          0)))
+    (load found)))
+
+;;; RECORDS with ITEMS as KEY's of MODULE.
+(defn with-items [(records Code) (module Code) (key (slice u8)) (items Code)] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (for [i 0 (primitive/code-count records)]
+      (let [record (primitive/code-nth records i)]
+        (unless (and (same-text? (primitive/code-nth record 0) module)
+                     (= (primitive/code-str (primitive/code-nth record 1)) key))
+          (primitive/code-list-push! out record)
+          0)))
+    (primitive/code-list-push! out `(~module ~(literal key) ~items))
+    (primitive/code-list-done out)))
+
+;;; The function's own key of KEY, which may be a version's (`version-key`).
+(defn owner-of-key [(key (slice u8))] (-> (slice u8))
+  (match (find key " as ")
+    (Some [at] (subslice key 0 at))
+    (None [] key)))
+
+;;; How the type parameter numbered I is told in a site's type, whatever the
+;;; function calls it.
+(defn parameter-mark [(i i64)] (-> (slice u8))
+  (primitive/code-str "$" (primitive/int->str i) "$"))
+
+;;; TYPE, as a live function whose type parameters are PARAMETERS has it.
+(defn type-mark [(type Code) (parameters Code)] (-> (slice u8))
+  (cond (primitive/code-sym? type)
+          (let [(mut text) (primitive/code-source type)]
+            (for [i 0 (primitive/code-count parameters)]
+              (when (= (primitive/code-source (primitive/code-nth parameters i)) (primitive/code-source type))
+                (set! text (parameter-mark i))
+                0))
+            (load text))
+        (or (primitive/code-list? type) (primitive/code-vector? type))
+          (let [(mut text) (if (primitive/code-vector? type) "[" "(")]
+            (for [i 0 (primitive/code-count type)]
+              (set! text (primitive/code-str (load text)
+                                             (if (= i 0) "" " ")
+                                             (type-mark (primitive/code-nth type i) parameters))))
+            (primitive/code-str (load text) (if (primitive/code-vector? type) "]" ")")))
+        :else (primitive/code-source type)))
+
+;;; Whether X, of a checked program, asks for static storage.
+(defn static-site? [(x Code)] (-> bool)
+  (and (primitive/code-list? x)
+       (not (primitive/code-vector? x))
+       (or (= (primitive/code-count x) 2) (= (primitive/code-count x) 3))
+       (primitive/code-sym? (primitive/code-nth x 0))
+       (= (last-part (primitive/code-source (primitive/code-nth x 0))) "alloc-static")
+       (match (primitive/code-decl x)
+         (primitive/Declared [_ _ name _] (= (primitive/code-source name) "coil.primitive.alloc-static"))
+         (primitive/DeclUnresolved [] true)
+         (primitive/DeclAmbiguous [] false))))
+
+;;; The name the pattern P of a `let` binds, or "": `c` of `c` and of `(mut c)`.
+(defn let-name [(p Code)] (-> (slice u8))
+  (cond (primitive/code-sym? p) (primitive/code-source p)
+        (and (primitive/code-list? p)
+             (= (primitive/code-count p) 2)
+             (primitive/code-sym? (primitive/code-nth p 1))
+             (= (primitive/code-source (primitive/code-nth p 0)) "mut"))
+          (primitive/code-source (primitive/code-nth p 1))
+        :else ""))
+
+;;; Add to SITES the places in X that ask for storage, in order; BINDER is the
+;;; name what X is part of is bound to.
+(defn sites! [(x Code) (binder (slice u8)) (parameters Code) (sites (ptr (ArrayList Site)))] (-> i64)
+  (cond (static-site? x)
+          (let [type (type-mark (primitive/code-nth x 1) parameters)
+                (mut place) 0]
+            (for [i 0 (len (load sites))]
+              (let [s (get (load sites) i)]
+                (when (and (= (.binder s) binder) (= (.type s) type)) (set! place (+ (load place) 1)) 0)))
+            (push! sites
+                   (Site :node x :binder binder :place (load place) :type type
+                         :shown (primitive/code-str (primitive/code-source (primitive/code-nth x 1)))
+                         :item -1 :why "" :name `()))
+            0)
+        (and (primitive/code-list? x)
+             (not (primitive/code-vector? x))
+             (>= (primitive/code-count x) 2)
+             (primitive/code-sym? (primitive/code-nth x 0))
+             (let [head (last-part (primitive/code-source (primitive/code-nth x 0)))] (or (= head "let") (= head "let*")))
+             (primitive/code-vector? (primitive/code-nth x 1)))
+          (let [bindings (primitive/code-nth x 1)]
+            (for [k 0 (primitive/code-count bindings)]
+              (when (= (% k 2) 1)
+                (let [name (let-name (primitive/code-nth bindings (- k 1)))]
+                  (sites! (primitive/code-nth bindings k) (if (= (len name) 0) binder name) parameters sites))
+                0))
+            (for [k 2 (primitive/code-count x)]
+              (sites! (primitive/code-nth x k) binder parameters sites))
+            0)
+        (or (primitive/code-list? x) (primitive/code-vector? x))
+          (do
+            (for [i 0 (primitive/code-count x)]
+              (sites! (primitive/code-nth x i) binder parameters sites))
+            0)
+        :else 0))
+
+;;; X with each place that asks for storage, as `sites!` goes through them from
+;;; the one numbered AT, the storage it has; INSTANCE is the function's own type
+;;; arguments, `()` for one that is not generic.
+(defn with-sites [(x Code) (sites (ptr (ArrayList Site))) (at (ptr i64)) (instance Code)] (-> Code)
+  (cond (static-site? x)
+          (let [s (get (load sites) (primitive/load at))]
+            (primitive/store! at (+ (primitive/load at) 1))
+            (if (= (primitive/code-count instance) 0)
+                `(primitive/load (primitive/field ~(.name s) cell))
+                `(~(.name s) ~@instance)))
+        (or (primitive/code-list? x) (primitive/code-vector? x))
+          (let [out (primitive/code-list-new)
+                from (primitive/load at)]
+            (for [i 0 (primitive/code-count x)]
+              (primitive/code-list-push! out (with-sites (primitive/code-nth x i) sites at instance)))
+            (let [done (primitive/code-list-done out)]
+              (if (= (primitive/load at) from) x (primitive/code-list-like x done))))
+        :else x))
+
+;;; Whether SITE has no item yet and is of TYPE ("" for any), and, when UNBOUND,
+;;; is bound to no name.
+(defn left-over? [(site Site) (type (slice u8)) (unbound bool)] (-> bool)
+  (and (< (.item site) 0)
+       (or (= (len type) 0) (= (.type site) type))
+       (or (not unbound) (= (len (.binder site)) 0))))
+
+;;; How many of SITES are so.
+(defn sites-left [(sites (ptr (ArrayList Site))) (type (slice u8)) (unbound bool)] (-> i64)
+  (let [(mut n) 0]
+    (for [i 0 (len (load sites))]
+      (when (left-over? (get (load sites) i) type unbound) (set! n (+ (load n) 1)) 0))
+    (load n)))
+
+;;; Whether no site has ITEM, TAKEN saying whether one does, and it is of TYPE
+;;; ("" for any), USED as the last definition's storage or not, and, when UNBOUND,
+;;; bound to no name.
+(defn item-free? [(item Code) (taken i64) (type (slice u8)) (used bool) (unbound bool)] (-> bool)
+  (and (= taken 0)
+       (= (item-used? item) used)
+       (or (= (len type) 0) (= (item-type item) type))
+       (or (not unbound) (= (len (item-binder item)) 0))))
+
+;;; How many of ITEMS are so.
+(defn items-left [(items Code) (taken (ptr (ArrayList i64))) (type (slice u8)) (used bool) (unbound bool)] (-> i64)
+  (let [(mut n) 0]
+    (for [i 0 (primitive/code-count items)]
+      (when (item-free? (primitive/code-nth items i) (get (load taken) i) type used unbound)
+        (set! n (+ (load n) 1))
+        0))
+    (load n)))
+
+;;; The first of ITEMS that is so, or -1.
+(defn item-left [(items Code) (taken (ptr (ArrayList i64))) (type (slice u8)) (used bool) (unbound bool)] (-> i64)
+  (let [(mut at) -1]
+    (for [i 0 (primitive/code-count items)]
+      (when (and (< (load at) 0)
+                 (item-free? (primitive/code-nth items i) (get (load taken) i) type used unbound))
+        (set! at i)
+        0))
+    (load at)))
+
+(defn has-item! [(sites (ptr (ArrayList Site))) (taken (ptr (ArrayList i64))) (s i64) (item i64)] (-> i64)
+  (let [(mut site) (get (load sites) s)]
+    (set! (.item site) item)
+    (set! sites s (load site))
+    (set! taken item 1)
+    0))
+
+(defn why-none! [(sites (ptr (ArrayList Site))) (s i64) (why (slice u8))] (-> i64)
+  (let [(mut site) (get (load sites) s)]
+    (set! (.why site) why)
+    (set! sites s (load site))
+    0))
+
+(defn name-site! [(sites (ptr (ArrayList Site))) (s i64) (name Code)] (-> i64)
+  (let [(mut site) (get (load sites) s)]
+    (set! (.name site) name)
+    (set! sites s (load site))
+    0))
+
+;;; Give each of SITES, the places a function's new definition asks for storage,
+;;; the item of ITEMS, the storage the function has had, that it is:
+;;;
+;;; - one the definition before it had bound to the same name, of the same type;
+;;; - of those left of one type bound to no name, and then of all left of it, when
+;;;   there are as many as the definition before it had left, each the one in its
+;;;   place: a name is another, or there is none;
+;;; - one an earlier definition had, put back;
+;;; - and otherwise none: it is new. WHY says what the function had that it could
+;;;   have been, which the edit's reply then says it is not.
+(defn matched! [(sites (ptr (ArrayList Site))) (items Code)] (-> i64)
+  (let [(mut taken) (ArrayList::new [i64] (malloc-allocator))]
+    (for [i 0 (primitive/code-count items)] (push! (mut taken) 0))
+    (for [pass 0 2]
+      ; the definition before it, and then, once what that had is told apart, an
+      ; earlier one
+      (for [s 0 (len (load sites))]
+        (let [site (get (load sites) s)]
+          (when (and (< (.item site) 0) (> (len (.binder site)) 0))
+            (for [i 0 (primitive/code-count items)]
+              (let [item (primitive/code-nth items i)]
+                (when (and (< (.item (get (load sites) s)) 0)
+                           (= (get taken i) 0)
+                           (= (item-used? item) (= pass 0))
+                           (= (item-binder item) (.binder site))
+                           (= (item-place item) (.place site))
+                           (= (item-type item) (.type site)))
+                  (has-item! sites (mut taken) s i)
+                  0)))
+            0)))
+      ; bound to no name, when as many of the type were, each is the one in its
+      ; place; then, of the definition before it, whatever each is bound to
+      (for [turn 0 (if (= pass 0) 2 1)]
+        (for [s 0 (len (load sites))]
+          (let [site (get (load sites) s)
+                unbound (= turn 0)]
+            (when (and (left-over? site (.type site) unbound)
+                       ; an earlier definition's, when the last left none
+                       (or (= pass 0) (= (items-left items (mut taken) (.type site) true false) 0))
+                       (= (sites-left sites (.type site) unbound)
+                          (items-left items (mut taken) (.type site) (= pass 0) unbound)))
+              (for [k s (len (load sites))]
+                (when (left-over? (get (load sites) k) (.type site) unbound)
+                  (has-item! sites (mut taken) k (item-left items (mut taken) (.type site) (= pass 0) unbound))
+                  0))
+              0)))))
+    (let [left (sites-left sites "" false)
+          had (items-left items (mut taken) "" true false)]
+      (for [s 0 (len (load sites))]
+        (let [site (get (load sites) s)]
+          (when (< (.item site) 0)
+            (cond (> (items-left items (mut taken) (.type site) true false) 0)
+                    (why-none! sites s
+                               "live cannot tell which of the storage it had this is. It tells storage bound with let by its name")
+                  (or (and (= left 1) (= had 1)) (binder-left? items (mut taken) (.binder site)))
+                    (why-none! sites s "its type changed")
+                  :else 0)
+            0))))
+    (free! (mut taken))
+    0))
+
+;;; Whether one of ITEMS the last definition used, and no site has, is bound to
+;;; BINDER.
+(defn binder-left? [(items Code) (taken (ptr (ArrayList i64))) (binder (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (when (> (len binder) 0)
+      (for [i 0 (primitive/code-count items)]
+        (let [item (primitive/code-nth items i)]
+          (when (and (= (get (load taken) i) 0) (item-used? item) (= (item-binder item) binder))
+            (set! found true)
+            0)))
+      0)
+    (load found)))
+
+;;; The items the storage of SITES is, once each has its name: those, and after
+;;; them what of ITEMS none of them is. PARAMETERS is the function's type
+;;; parameters as they are told apart, "" for one that is not generic.
+(defn items-now [(sites (ptr (ArrayList Site))) (items Code) (parameters (slice u8))] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (for [s 0 (len (load sites))]
+      (let [site (get (load sites) s)]
+        (primitive/code-list-push! out
+                                   `(~(.name site) ~(literal (.binder site)) ~(.place site) ~(literal (.type site))
+                                       ~(literal parameters) ~(literal (.shown site)) 1))))
+    (for [i 0 (primitive/code-count items)]
+      (let [(mut had) false
+            item (primitive/code-nth items i)]
+        (for [s 0 (len (load sites))]
+          (when (= (.item (get (load sites) s)) i) (set! had true) 0))
+        (unless (load had)
+          (primitive/code-list-push! out `(~@(reload/rr-body item 0 6) 0))
+          0)))
+    (primitive/code-list-done out)))
+
+;;; The type parameters the accessor of SITE, in the function whose source is F,
+;;; declares: the function's, with what each must implement only when the
+;;; storage starts with something, which may need it.
+(defn accessor-parameters [(f Code) (node Code)] (-> Code)
+  (let [declared (primitive/code-nth f (header-end f))
+        out (primitive/code-list-new)]
+    (for [i 0 (primitive/code-count declared)]
+      (let [p (primitive/code-nth declared i)]
+        (primitive/code-list-push! out
+                                   (if (or (= (primitive/code-count node) 3)
+                                           (not (primitive/code-list? p))
+                                           (primitive/code-eq (primitive/code-nth p 0) `const))
+                                       p
+                                       (parameter-name p)))))
+    (primitive/code-nth `([~@(primitive/code-list-done out)]) 0)))
+
+;;; A name of MODULE no definition has, for storage bound to BINDER of the function
+;;; or method OWNER: `OWNER--static-c` of storage bound to `c`. An accessor's
+;;; (GENERIC) is one no definition has had, with the submission's number: Coil
+;;; keeps the storage of a name, and one that goes is of a type as it was laid out
+;;; (`refuse-generic-static!`).
+(defn storage-name [(module Code)
+                    (anchor Code)
+                    (owner (slice u8))
+                    (binder (slice u8))
+                    (generic bool)
+                    (made (ptr (ArrayList (slice u8))))]
+  (-> Code)
+  (let [base (primitive/code-str owner
+                                 "--static"
+                                 (if generic (primitive/int->str (primitive/code-session-submission)) "")
+                                 (if (= (len binder) 0) "" "-")
+                                 binder)
+        (mut n) 1
+        (mut name) base]
+    (loop
+      (let [q (primitive/code-source (qualified module (primitive/syntax->datum (primitive/code-symbol (load name)))))]
+        (if (and (not (named? made q))
+                 (match (primitive/definition-kind (primitive/syntax->datum (primitive/code-symbol q)))
+                   (primitive/KindIs [_] false)
+                   (primitive/KindNotInProgram [] true)
+                   (primitive/KindNoProgram [] true)))
+            (do (push! made q) (break))
+            (do
+              (set! n (+ (load n) 1))
+              (set! name (primitive/code-str base "-" (primitive/int->str (load n))))
+              0))))
+    (primitive/datum->syntax anchor (load name))))
+
+;;; What a submission's check of the functions it defines makes of the storage
+;;; they own.
+(defstruct Stored
+  [; the state's storage, its records (`state-storage`)
+   (records Code)
+   ; what is said of it in the edit's reply, and the modules whose walker is to
+   ; be written with a global made here
+   (report CodeBuilder)
+   (walks (ArrayList (slice u8)))
+   ; the program's globals with those made here, and the names made
+   (roots CodeBuilder)
+   (made (ArrayList (slice u8)))
+   ; each function with storage, `(QUALIFIED GLOBAL…)`
+   (owners CodeBuilder)
+   (changed bool)])
+
+;;; F, the checked definition of the live function or method E of MODULE, with
+;;; the storage it owns the module's: what a definition it had already made of
+;;; it, or one made here, pushed to FORMS.
+(defn stored [(t (ptr Stored)) (module Code) (e Code) (f Code) (forms CodeBuilder)] (-> Code)
+  (let [source (entry-source e)
+        generic (generic? source)
+        parameters (type-arguments source)
+        key (primitive/code-source (entry-name e))
+        version (if (version? e) key (primitive/code-source (version-key (entry-name e) source)))
+        (mut sites) (ArrayList::new [Site] (malloc-allocator))]
+    (for [i (+ (params-at f) 2) (primitive/code-count f)]
+      (sites! (primitive/code-nth f i) "" parameters (mut sites)))
+    (let [items (if (has-items? (.records t) module version)
+                    (items-of (.records t) module version)
+                    (items-of (.records t) module key))
+          ; one that does not check is Coil's to say, as it is written: an error
+          ; in what storage starts with would go with it
+          wrong (and (> (len sites) 0) (> (primitive/code-count (first-error f)) 0))
+          out
+            (if (or (= (len sites) 0) wrong)
+                f
+                (let [marks (if generic (parameters-mark source (mut sites)) "")
+                      known (items-under items marks)
+                      owner (storage-owner key)
+                      uses (primitive/code-list-new)]
+                  (matched! (mut sites) known)
+                  (for [s 0 (len sites)]
+                    (let [site (get sites s)]
+                      (if (>= (.item site) 0)
+                          (name-site! (mut sites) s (primitive/code-nth (primitive/code-nth items (.item site)) 0))
+                          (let [named (storage-name module (primitive/code-nth source 1) owner (.binder site) generic (field t made))]
+                            (name-site! (mut sites) s named)
+                            (when (> (len (.why site)) 0)
+                              (primitive/code-list-push! (.report t)
+                                                         `(reset ~(primitive/code-nth source 1)
+                                                                 ~(literal (primitive/code-str (if (= (len (.binder site)) 0)
+                                                                                                   "storage of its own"
+                                                                                                   (primitive/code-str "its storage `" (.binder site) "`"))
+                                                                                               " starts anew: "
+                                                                                               (.why site)))))
+                              0)
+                            (if generic
+                                (make-accessor! source parameters (.node site) named forms)
+                                (make-global! t module (.node site) named forms))))
+                      (unless generic
+                        (primitive/code-list-push! uses
+                                                   (literal (primitive/code-source (qualified module (.name (get sites s))))))
+                        0)))
+                  (primitive/code-list-push! (.owners t)
+                                             `(~(literal (primitive/code-source (qualified module (primitive/code-nth source 1))))
+                                                 ~@(primitive/code-list-done uses)))
+                  (let [now (items-now (mut sites) items marks)]
+                    (keep-items! t module key now)
+                    (keep-items! t module version now))
+                  (with-sites-of f (mut sites) (if generic (instance-of source) `()))))]
+      ; a definition that has none leaves what the one before it had
+      (when (and (= (len sites) 0) (> (primitive/code-count items) 0))
+        (let [now (items-now (mut sites) items "")]
+          (keep-items! t module key now)
+          (keep-items! t module version now))
+        0)
+      (free! (mut sites))
+      out)))
+
+;;; ITEMS, in their order, each of a function whose type parameters were not
+;;; PARAMETERS (`parameters-mark`) as of a type no site is.
+(defn items-under [(items Code) (parameters (slice u8))] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (for [i 0 (primitive/code-count items)]
+      (let [item (primitive/code-nth items i)]
+        (primitive/code-list-push! out
+                                   (if (= (item-parameters item) parameters)
+                                       item
+                                       `(~@(reload/rr-body item 0 3) "" ~@(reload/rr-body item 4 7))))))
+    (primitive/code-list-done out)))
+
+(defn with-sites-of [(f Code) (sites (ptr (ArrayList Site))) (instance Code)] (-> Code)
+  (let [(mut at) 0
+        out (primitive/code-list-new)
+        from (+ (params-at f) 2)]
+    (for [i 0 (primitive/code-count f)]
+      (primitive/code-list-push! out
+                                 (if (< i from)
+                                     (primitive/code-nth f i)
+                                     (with-sites (primitive/code-nth f i) sites (mut at) instance))))
+    (primitive/code-list-like f (primitive/code-list-done out))))
+
+(defn keep-items! [(t (ptr Stored)) (module Code) (key (slice u8)) (items Code)] (-> i64)
+  (unless (and (has-items? (.records t) module key) (same-text? (items-of (.records t) module key) items))
+    (set! (.records t) (with-items (.records t) module key items))
+    (set! (.changed t) true)
+    0)
+  0)
+
+;;; The type parameters of the generic function F as its storage, SITES, is told
+;;; from another function's of the name: each one, and what it must implement
+;;; when a site starts with something.
+(defn parameters-mark [(f Code) (sites (ptr (ArrayList Site)))] (-> (slice u8))
+  (let [names (type-arguments f)
+        (mut starts) false
+        (mut node) `()]
+    (for [s 0 (len (load sites))]
+      (when (= (primitive/code-count (.node (get (load sites) s))) 3)
+        (set! starts true)
+        (set! node (.node (get (load sites) s)))
+        0))
+    (type-mark (if (load starts) (primitive/code-nth f (header-end f)) (accessor-parameters f (load node))) names)))
+
+;;; The state's storage once T is done: its records, and the modules, by their
+;;; names, whose walker has yet to be written with what it made.
+(defn storage-now [(t (ptr Stored)) (anchor Code)] (-> Code)
+  (let [owed (primitive/code-list-new)]
+    (for [i 0 (len (.walks t))]
+      (primitive/code-list-push! owed (primitive/syntax->datum (primitive/datum->syntax (primitive/code-nth anchor 0) (get (.walks t) i)))))
+    `(~(.records t) ~(primitive/code-list-done owed))))
+
+;;; What the names of the storage of KEY, a function or method as the entries
+;;; have it, or a version, begin with: `f`, or `m--of--Type` of a method.
+(defn storage-owner [(key (slice u8))] (-> (slice u8))
+  (let [own (owner-of-key key)]
+    (match (find own " of ")
+      (Some [at] (primitive/code-str (subslice own 0 at) "--of-" (name-text (subslice own (+ at 4) (len own)))))
+      (None [] own))))
+
+;;; The global NAME of MODULE, whose storage is what NODE asks for. The session
+;;; keeps it without what it starts with: an edit that defines it again, as its
+;;; type is laid out anew, carries over what it holds.
+(defn make-global! [(t (ptr Stored)) (module Code) (node Code) (name Code) (forms CodeBuilder)] (-> i64)
+  (let [cell (primitive/datum->syntax (primitive/code-nth node 0) "coil.var.Var")
+        accessor (numbered name "--root")
+        text (primitive/code-source module)]
+    (primitive/code-list-push! forms `(def ~name (~cell :cell ~node)))
+    (primitive/code-list-push! forms `(defn* ~accessor [] (-> (ptr u8)) (rt/cell-address ~name)))
+    (primitive/code-list-push! (.roots t)
+                               `(~module ~name ~accessor
+                                   (def ~name (~cell :cell (~(primitive/code-nth node 0) ~(primitive/code-nth node 1))))))
+    (unless (named? (field t walks) text) (push! (field t walks) text) 0)
+    0))
+
+;;; The accessor NAME of the storage NODE asks for in the generic function F,
+;;; with its type parameters PARAMETERS: one for each instance. `NAME--first` is
+;;; what it starts with.
+(defn make-accessor! [(f Code) (parameters Code) (node Code) (name Code) (forms CodeBuilder)] (-> i64)
+  (let [declared (accessor-parameters f node)
+        type (primitive/code-nth node 1)]
+    (primitive/code-list-push! forms `(defn* ~name ~declared [] (-> (ptr ~type)) ~node))
+    (primitive/code-list-push! forms
+                               `(defn* ~(suffixed name "--first") ~declared [] (-> ~type)
+                                  ~(if (= (primitive/code-count node) 3)
+                                       (primitive/code-nth node 2)
+                                       `(primitive/zeroed ~type))))
+    0))
+
 (defn pause [(modules Code)] (-> Code)
   (if (not (primitive/code-session-active?))
       ; a program checked or built with live and no session (`coil check
@@ -9221,7 +9959,18 @@
             pending (primitive/code-list-new)
             (mut paused) (state-paused state)
             undeferred (primitive/code-list-new)
-            out (primitive/code-list-new)]
+            out (primitive/code-list-new)
+            roots-made (primitive/code-list-new)
+            stored-by (primitive/code-list-new)
+            (mut roots-now) (state-roots state)
+            (mut store)
+              (Stored :records (primitive/code-nth (state-storage state) 0)
+                      :report report
+                      :walks (ArrayList::new [(slice u8)] (malloc-allocator))
+                      :roots roots-made
+                      :made (ArrayList::new [(slice u8)] (malloc-allocator))
+                      :owners stored-by
+                      :changed false)]
         (for [i 0 (primitive/code-count (state-report state))]
           (primitive/code-list-push! report
                                      (primitive/code-nth (state-report state) i)))
@@ -9242,13 +9991,15 @@
                     found (rechecked recheck module f)
                     ; what the edit leaves of the function: the entry whose
                     ; implementation this is
-                    e (if (entry? found)
-                          (entry-implemented-by (mut table) module (primitive/code-nth found 1))
-                          `())
+                    e (cond (entry? found)
+                              (entry-implemented-by (mut table) module (primitive/code-nth found 1))
+                            (and (own-module? m) (reload/rr-defn? f))
+                              (entry-implemented-by (mut table) module (primitive/code-nth f 1))
+                            :else `())
                     r (if (entry? e) found `())]
                 (primitive/code-list-push! forms
                                            (if (= (primitive/code-count r) 0)
-                                               f
+                                               (if (entry? e) (stored (mut store) module e f forms) f)
                                                (let [error (if (reordered-record? r)
                                                                ; written for an order its
                                                                ; variant's fields no longer have
@@ -9277,7 +10028,7 @@
                                                                (primitive/code-list-push! report
                                                                                           `(recompiled ~name))
                                                                0)
-                                                             f)))
+                                                             (stored (mut store) module e f forms))))
                                                      (let [error (if (version? e) (version-error name caller key error) error)
                                                            ; what was paused before the edit, and for what,
                                                            ; was said then
@@ -9305,6 +10056,11 @@
                                                          0)
                                                        (pause-of f e `(paused ~name ~@error)))))))))
             (primitive/code-list-push! pending (primitive/code-list-done forms))))
+        ; the globals made of the storage its functions own are the program's
+        (let [made (primitive/code-list-done roots-made)]
+          (when (> (primitive/code-count made) 0)
+            (set! roots-now `(~@(state-roots state) ~@made))
+            0))
         ; a part of an edit that lands first, for a thread parked on a function,
         ; lands only when the function is paused no longer
         (let [name (state-frees state)
@@ -9378,18 +10134,20 @@
           ; the previous edit's list goes
           (when (!= (primitive/cast i64 (.data (.handled (resets)))) 0) (free! (field (resets) handled)) 0)
           (set! (.handled (resets)) (load reset))
-          (let [roots (with-root-types (state-roots state) types)]
+          (let [roots (with-root-types (load roots-now) types)]
             ; the state is staged again only when what is paused, or a global's
             ; type, changes: a staged state is the compiler's to keep
             (unless (and (same-text? (load paused) (state-paused state))
-                         (same-text? roots (state-roots state)))
-              (primitive/code-session-stage! (with-paused (with-roots state roots) (load paused)))
+                         (same-text? roots (state-roots state))
+                         (not (.changed store)))
+              (primitive/code-session-stage! (with-storage (with-paused (with-roots state roots) (load paused))
+                                                           (storage-now (mut store) (primitive/code-nth modules 0))))
               0)))
         (let [done (primitive/code-list-done pending)
               words (primitive/code-source (primitive/code-list-done report))
               text (primitive/code-nth `(~words) 0)]
           (let [dropped (primitive/code-list-done undeferred)
-                reach (migration-reach (mut table) modules (state-roots state))]
+                reach (migration-reach (mut table) modules (load roots-now) (primitive/code-list-done stored-by))]
             (for [mi 0 (primitive/code-count done)]
               (primitive/code-list-push! out
                                          (module-loop-points
@@ -9404,6 +10162,8 @@
                                                                               (load paused))
                                                               dropped)))))
           (table-free! (mut table))
+          (free! (mut (.walks store)))
+          (free! (mut (.made store)))
           `(do ~@(primitive/code-list-done out))))))
 
 ; One pass: what it returns it would return unchanged, and a second run to show

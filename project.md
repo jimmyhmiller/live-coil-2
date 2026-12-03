@@ -325,13 +325,37 @@ and each of its instances is built again.
   what its cell held is carried into the new one. Defining any global again is
   an edit like any other: a cell (`var-static`, `alloc-static`) keeps its
   value, and a constant is what its source says now.
-- Storage a function owns, `(primitive/alloc-static T)` written in the body
-  of a function or a method, is a global of the program under a name of
-  live's (`counter--static0`): it holds what it held when the function is
-  defined again, and is built again with its type. A generic function's is
-  each instance's own, and is not: an edit that lays out anew a type it holds
-  is refused, unless it says how (Jimmy, 2026-11-28). Neither is storage a
-  macro's expansion asks for, which live does not see.
+- Storage a function owns, `(primitive/alloc-static T)` with or without what it
+  starts with, written in the body of a function or a method or by a macro it
+  calls (`coil.var/var-static` is one), is a definition of the module's under a
+  name of live's, which no edit to the function defines again: each definition
+  of the function is compiled under a name of its own, and would own storage of
+  its own, as it starts. It is found in the checked program, once macros are
+  expanded (`stored`; research round 64). A function's that is not generic is a
+  global (`counter--static-n`), and is built again with its type as any global
+  is. A generic's is each instance's: an accessor (`slot--static1-n`), whose
+  static storage Coil keeps for each instance. Live does not build that again: an
+  edit that lays out anew what it holds is refused, unless it says how (Jimmy,
+  2026-11-28). What it holds is its type, and an instance's argument where its
+  type names it, so `(slot [P])`, `(slot [(array P 3)])` and a generic that keeps
+  a `(Box T)` at `P` are refused, and one that keeps a count for each `T` is not.
+  An edit that says none is read again starts it anew.
+  When the function is defined again, its storage is told by the name it is bound
+  to with `let` and its type (`matched!`); bound to another name or to none, by
+  its place among as many of its type. Where live cannot tell, or the type is
+  another, it starts anew, and the reply says `(reset f "…")`. What it starts with
+  is read once: another value there is no edit to what it holds. An initializer
+  that no longer is of the type pauses the function, and what the storage held is
+  carried all the same. Storage a definition no longer asks for is kept, for when
+  it is put back.
+- A call passes and is answered values through a stub, which is of their layout.
+  Once every type is laid out (`restub-rest!`; research round 64), each function
+  whose signature names one of them is given its stub again, the ones the edit
+  defines again itself with the others, and so is each impl of a method that is
+  passed or answers a value of one, whatever type the impl is of; what calls one
+  is compiled again. A method an edit sends as the program has it, with an impl of
+  which another changed, is compiled again by what the edit changes besides
+  (`sent-as-it-is?`).
 - A trait object that may be of a changed type is made again, and the object
   it points at built again as its type is now: where the edit has put it,
   when it is a global's cell, and otherwise in memory of its own from
@@ -354,7 +378,10 @@ the same elements, and one past the end of a value (the end of an array, as C
 writes it) past its end (Jimmy, 2026-11-28, rulings 1 and 8). Where a pointer
 points is told by its type as well as its address: one past the end of a
 value is where the next begins, and is placed as the value of its type that
-is there.
+is there. One past a list's storage is not placed past its end: an allocator may
+have put another value of the type there, the program's own, and nothing tells
+the two apart, so it is judged as a pointer to such a value (ruling 2; research
+round 64).
 Each struct and sum of the program has an impl of `live.rt/Repoint` that
 visits its pointers, and each module that has globals a function that visits
 theirs (`live--walk`); an edit that moves values walks them twice: before
@@ -422,6 +449,13 @@ how. After the migrations, every such map the pointers then point at, and
 every one the walk reaches, is looked at once, against the keys of every map
 of its type the rewrite found: a migration may move one map's entries into
 another's place.
+
+An empty map whose keys the edit lays out anew is made one of its keys as they
+are (`live.rt/empty-map-again!`; research round 64), before anything is built
+again or a migration puts into it. The room it kept for entries is given back, as
+an entry takes other room now. Its key operations are told how large a key is,
+where they said how large one was: `coil.hashmap`'s own hash and compare that many
+of a key's bytes, and with the size it had would take different keys for one.
 
 What live cannot see by type it does not find, and the edit lands (Jimmy,
 2026-11-28): a pointer in bytes (a `(ptr u8)` buffer, an integer, a cast), of

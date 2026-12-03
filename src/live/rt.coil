@@ -31,6 +31,8 @@
         strands?
         stranded-why
         keyed-behind!
+        empty-later!
+        empty-map-again!
         closure-made!
         closure-freed!
         closure-marked!
@@ -3008,11 +3010,17 @@
 (defstruct KeyedMap
   [(key i64)
    (key-name (slice u8))
+   ; makes one that is empty one of its keys as they are now
+   (again (fnptr (cc/C) [(ptr u8)] i64))
    (count (fnptr (cc/C) [(ptr u8)] i64))
    (snapshot (fnptr (cc/C) [(ptr u8) (ptr u8)] (ptr u8)))
    (stale (fnptr (cc/C) [(ptr u8) (ptr u8)] i64))
    (drop (fnptr (cc/C) [(ptr u8)] i64))
    (union (ptr u8))])
+
+;;; A map the survey found empty, of the edit's map type numbered MAP, whose keys
+;;; the edit lays out anew (`empty-later!`).
+(defstruct EmptyMap [(map i64) (at (ptr u8))])
 
 (defstruct Found
   [(at i64) (tag i64) (changes bool) (name (slice u8)) (root (slice u8)) (key bool)])
@@ -3045,6 +3053,7 @@
    ; the maps whose keys the edit lays out anew (`keyed-behind!`)
    (keyed (ArrayList Keyed))
    (keyed-maps (ArrayList KeyedMap))
+   (empties (ArrayList EmptyMap))
    (unreached (ArrayList i64))
    (refusal (slice u8))
    ; the globals the rewrite made a pointer of point elsewhere, each once
@@ -3068,6 +3077,7 @@
       (set! (.agains w) (ArrayList::new [(fnptr (cc/C) [] i64)] (alloc/malloc-allocator)))
       (set! (.keyed w) (ArrayList::new [Keyed] (alloc/malloc-allocator)))
       (set! (.keyed-maps w) (ArrayList::new [KeyedMap] (alloc/malloc-allocator)))
+      (set! (.empties w) (ArrayList::new [EmptyMap] (alloc/malloc-allocator)))
       (set! (.repointed w) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
       (set! (.later w) (ArrayList::new [Later-free] (alloc/malloc-allocator)))
       (set! (.told w) "")
@@ -3088,6 +3098,7 @@
     (clear! (field w keyed))
     (drop-key-sets! w)
     (clear! (field w keyed-maps))
+    (clear! (field w empties))
     (clear! (field (key-checks) each))
     (free! (field (key-checks) told))
     (set! (.told (key-checks)) (StrBuf::new (alloc/malloc-allocator)))
@@ -3132,11 +3143,13 @@
 ;;; M, a map whose keys are Ks, of a type the landing edit lays out anew, is not
 ;;; built again, and a pointer to one in memory live does not build again, or
 ;;; to a pointer to one, two deep, is judged as a map the walk reaches is
-;;; (`counted-behind!`; research rounds 22 and 23). The functions say how many
-;;; entries one at an address holds, add its keys' bytes to a set, count its
+;;; (`counted-behind!`; research rounds 22 and 23). The functions make an empty
+;;; one at an address one of its keys as they are now, say how many entries one
+;;; holds, add its keys' bytes to a set, count its
 ;;; entries keyed by bytes in a set the edit lays out as others, and give a set
 ;;; back.
-(defn keyed-behind! [(K Repoint) M] [(count (fnptr (cc/C) [(ptr u8)] i64))
+(defn keyed-behind! [(K Repoint) M] [(again (fnptr (cc/C) [(ptr u8)] i64))
+                                     (count (fnptr (cc/C) [(ptr u8)] i64))
                                      (snapshot (fnptr (cc/C) [(ptr u8) (ptr u8)] (ptr u8)))
                                      (stale (fnptr (cc/C) [(ptr u8) (ptr u8)] i64))
                                      (drop (fnptr (cc/C) [(ptr u8)] i64))] (-> i64)
@@ -3145,6 +3158,7 @@
     (push! (field w keyed-maps)
            (KeyedMap :key (tag-of [K])
                      :key-name (named (Of [K]))
+                     :again again
                      :count count
                      :snapshot snapshot
                      :stale stale
@@ -3172,6 +3186,7 @@
         (primitive/call-ptr (.drop km) (.union km))
         (set! (mut (.keyed-maps w)) i (KeyedMap :key (.key km)
                                                 :key-name (.key-name km)
+                                                :again (.again km)
                                                 :count (.count km)
                                                 :snapshot (.snapshot km)
                                                 :stale (.stale km)
@@ -3189,6 +3204,7 @@
     (let [m (get (.keyed-maps w) km)]
       (set! (mut (.keyed-maps w)) km (KeyedMap :key (.key m)
                                                :key-name (.key-name m)
+                                               :again (.again m)
                                                :count (.count m)
                                                :snapshot (.snapshot m)
                                                :stale (.stale m)
@@ -3227,6 +3243,7 @@
           ; environments first
           (set! (.mode w) 0)
           (set! (.refusal w) "")
+          (empties-again! w)
           (agains! w)
           false))))
 
@@ -3357,7 +3374,10 @@
   0)
 
 ;;; A list's storage, at FROM, CAPACITY elements of T as they were, is to be
-;;; built again.
+;;; built again. A pointer to a T right where it ends is not placed past its end,
+;;; as one past a global's is: the storage is an allocator's, which may have put
+;;; another T there, the program's own, and nothing tells the two apart. It is
+;;; judged as a pointer to such a T (research round 64).
 (defn spans-elements! [(T Repoint)] [(from (ptr u8)) (capacity i64)] (-> i64)
   (let [slot (primitive/alloc-stack T)]
     (when (and (!= (primitive/cast i64 from) 0) (> capacity 0))
@@ -3368,7 +3388,7 @@
                    :shift (primitive/fnptr-of element-shift [T])
                    :tag (tag-of [T])
                    :now-size (* capacity (primitive/cast i64 (primitive/sizeof T)))
-                   :ends (tag-of [T])))
+                   :ends 0))
       0)
     0))
 
@@ -3435,7 +3455,7 @@
 ;;; `(Placed AT)`, its address afterwards; `(Removed)` for one into a part the
 ;;; edit takes away; `(Misplaced)` for one into a value the edit builds again
 ;;; where no value of its type is; `(Outside)` for one into nothing the edit
-;;; builds again. A pointer one past the end of a value the edit builds again
+;;; builds again. A pointer one past the end of a global the edit builds again
 ;;; (the C idiom of an end) is placed past its end, unless a value of its type
 ;;; is where it points: what is there comes first.
 (defsum Placement (Placed [(at i64)]) (Removed) (Misplaced) (Outside))
@@ -3738,6 +3758,7 @@
                  (let [kd (get (.keyed w) k)
                        km (get (.keyed-maps w) (.map kd))
                        map (through (primitive/cast (ptr u8) (.at f)) (.depth kd))]
+                   (when (= (.tag kd) (.tag f)) (empty-found! w (.map kd) map) 0)
                    (when (and (= (.tag kd) (.tag f))
                               (!= (primitive/cast i64 map) 0)
                               (> (primitive/call-ptr (.count km) map) 0)
@@ -4029,6 +4050,60 @@
         (push-str! (mut b) ")")
         (stale! (str (load b)))
         (free! (mut b)))
+      0)
+    0))
+
+;;; The map at AT, of type M, whose keys are of a type the landing edit lays out
+;;; anew, as the survey finds it: one that is empty is made one of its keys as
+;;; they are now, once the edit is to land (`empties-again!`; research round 64).
+(defn empty-later! [M] [(at (ptr u8))] (-> i64)
+  (let [w (walk)]
+    (when (= (.mode w) 1)
+      (for [k 0 (len (.keyed w))]
+        (let [kd (get (.keyed w) k)]
+          (when (and (= (.tag kd) (tag-of [M])) (= (.depth kd) 0)) (empty-found! w (.map kd) at) 0)))
+      0)
+    0))
+
+;;; `empty-later!`, of the map at AT, of the edit's map type numbered MAP.
+(defn empty-found! [(w (ptr Walk)) (map i64) (at (ptr u8))] (-> i64)
+  (when (and (!= (primitive/cast i64 at) 0)
+             (= (primitive/call-ptr (.count (get (.keyed-maps w) map)) at) 0))
+    (push! (field w empties) (EmptyMap :map map :at at))
+    0)
+  0)
+
+;;; The edit is to land: each empty map the survey found is one of its keys as
+;;; they are now, before anything is built again, or put into one by a migration.
+(defn empties-again! [(w (ptr Walk))] (-> i64)
+  (for [i 0 (len (.empties w))]
+    (let [e (get (.empties w) i)]
+      (primitive/call-ptr (.again (get (.keyed-maps w) (.map e))) (.at e))))
+  (clear! (field w empties))
+  0)
+
+;;; The map at AT, an empty `(HashMap K0 V0)`, is to be a `(HashMap K V)`, of the
+;;; same keys and values as they are now: the storage it keeps for its entries is
+;;; of theirs as they were, and is given back, and its key operations are told how
+;;; large a key is, which `coil.hashmap`'s own hash and compare. The operations
+;;; stay where they are: whatever else is made with them, and is empty, is of the
+;;; keys as they are with it.
+(defn empty-map-again! [K V K0 V0] [(at (ptr u8))] (-> i64)
+  (let [m (primitive/cast (ptr (HashMap K0 V0)) at)
+        ops (primitive/load (primitive/field m ops))
+        cap (primitive/load (primitive/field m cap))]
+    (when (> cap 0)
+      (alloc/free-bytes (primitive/load (primitive/field m alc))
+                        (slice::new (primitive/cast (ptr u8) (primitive/load (primitive/field m slots)))
+                                    (* cap (primitive/cast i64 (primitive/sizeof (Entry K0 V0)))))
+                        (primitive/cast i64 (primitive/alignof (Entry K0 V0))))
+      (primitive/store! (primitive/field m slots) (primitive/cast (ptr (Entry K0 V0)) 0))
+      (primitive/store! (primitive/field m cap) 0)
+      (primitive/store! (primitive/field m tombs) 0)
+      0)
+    (when (and (!= (primitive/cast i64 ops) 0)
+               (= (primitive/load (primitive/field ops size)) (primitive/cast i64 (primitive/sizeof K0))))
+      (primitive/store! (primitive/field ops size) (primitive/cast i64 (primitive/sizeof K)))
       0)
     0))
 
