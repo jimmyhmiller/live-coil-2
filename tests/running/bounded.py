@@ -2,7 +2,9 @@
 """A trait is edited in a program with generics bounded by it (research round 66,
 live-coil-2-bugs c7rw0vwjzrn): it gains a method, or its methods change places, and the
 generics, unedited, go on; so they do as they, and the types they take, are edited
-later, with each instance's own storage as it was, and for types that are new.
+later, with each instance's own storage as it was, and for types that are new. And a
+struct is edited with an impl, the trait's or its own, of another that holds it
+(c7s3y9ufs8t).
 
     tests/running/bounded.py [NAME…]         (compiler from $COIL, else `coil`)
 
@@ -38,6 +40,15 @@ APP = """(module app)
 (defstruct Dog [(age i64)])
 (impl Speak Dog (speak [(self (ptr Dog)) (n i64)] (-> i64) (+ n (.age self))))
 (defstruct Box [T] [(v T)])
+; holds a P, and what holds it
+(defstruct Cow [(w i64) (p P)])
+(defstruct Herd [(n i64) (cows (array Cow 2))])
+(deftrait Weigh [Self] (weigh [(self (ptr Self)) (n i64)] (-> i64)))
+(impl Weigh Cow (weigh [(self (ptr Cow)) (n i64)] (-> i64) (+ n (+ (.w self) (.b (.p self))))))
+(impl Weigh Herd (weigh [(self (ptr Herd)) (n i64)] (-> i64) (+ n (.n self))))
+(impl Herd (count [(self (ptr Herd))] (-> i64) (.n self)))
+(def herd (var-static Herd (Herd :n 4 :cows (zeroed (array Cow 2)))))
+(def cow (var-static Cow (Cow :w 1 :p (P :a 2 :b 3))))
 (defn talk [(T Speak)] [(x (ptr T)) (n i64)] (-> i64) (speak x n))
 (defn through [(T Speak)] [(x (ptr T))] (-> i64) (talk x 1))
 (defn point [(T Speak)] [(x (ptr T))] (-> P) (P :a (speak x 0) :b 7))
@@ -57,6 +68,8 @@ APP = """(module app)
 (defn ask-through [] (-> i64) (through (.cell dog)))
 (defn ask-point [] (-> i64) (let [p (point (.cell dog))] (+ (* 100 (.a p)) (.b p))))
 (defn ask-tally [] (-> i64) (tally (.cell dog)))
+(defn ask-cow [] (-> i64) (weigh (.cell cow) 5))
+(defn ask-herd [] (-> i64) (+ (* 100 (weigh (.cell herd) 5)) (count (.cell herd))))
 (defn ask-say [] (-> i64) (say (.cell box) 2))
 
 (defn* main [] (-> i64)
@@ -163,6 +176,15 @@ def main() -> int:
             (MORE, ["(changed Speak)"]), ("(defstruct Cat [(age i64)])\n" + impl("Cat", SPEAK, LOUD), ["(defined speak)"]),
             ("(def cat (var-static Cat (Cat :age 8)))", "()"), ("(defn ask-cat [] (-> i64) (talk (.cell cat) 2))", ["(defined ask-cat)"]), ("(ask-cat)", "10"),
             ("(talk (.cell cat) 1)", "9"), ("(tally (.cell cat))", "18"), *asks])
+
+        # an impl of a type that only holds the one the edit changes
+        cow = "(impl Weigh Cow (weigh [(self (ptr Cow)) (n i64)] (-> i64) (+ n (+ (.w self) (* 10 (.b (.p self)))))))"
+        herd = "(impl Weigh Herd (weigh [(self (ptr Herd)) (n i64)] (-> i64) (+ n (+ 1 (.n self)))))\n(impl Herd (count [(self (ptr Herd))] (-> i64) (+ 2 (.n self))))"
+        for order in ("first", "last"):
+            both = [P_MORE, cow, herd][::1 if order == "first" else -1]
+            run(f"a struct, {order}, with impls of what holds it", [
+                ("(ask-cow)", "9"), ("(ask-herd)", "904"), ("\n".join(both), ["(changed P)"]), ("(ask-cow)", "36"), ("(ask-herd)", "1006"), *asks,
+                ("(.w (.cell cow))", "1"), ("(.z (.p (.cell cow)))", "5")])
 
     print(f"bounded: {len(failures)} failed")
     return 1 if failures else 0

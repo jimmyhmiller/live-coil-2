@@ -2787,17 +2787,46 @@
             (load found))
         :else false))
 
-;;; Whether F, an impl or a derive, names a struct or sum this submission
-;;; changes, or is an impl of a trait it changes.
+;;; The types this submission lays out anew, as qualified names, whichever of its
+;;; forms is looked at: those it changes, traits too, and each struct or sum that
+;;; names one of them (as `affected-types` has it, once the types are lowered).
+(defn changed-through [(l (ptr Lowering))] (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] (malloc-allocator))
+        all (records-list (.types l))]
+    (for [i 0 (len (load (.changed l)))] (push! (mut out) (get (load (.changed l)) i)))
+    (when (> (len out) 0)
+      (loop
+        (let [(mut grew) false]
+          (for [i 0 (primitive/code-count all)]
+            (let [record (primitive/code-nth all i)
+                  q (primitive/code-source (qualified (primitive/code-nth record 0) (primitive/code-nth record 1)))]
+              (when (and (not (named? (mut out) q))
+                         (not (trait-form? (primitive/code-nth record 2)))
+                         (mentions-types? l
+                                          (type-body (primitive/code-nth record 2))
+                                          (primitive/code-nth record 0)
+                                          (mut out)))
+                (push! (mut out) q)
+                (set! grew true)
+                0)))
+          (unless (load grew) (break))))
+      0)
+    (load out)))
+
+;;; Whether F, an impl or a derive, names a struct or sum this submission changes,
+;;; or one that holds such a one (research round 66), or is an impl of a trait it
+;;; changes.
 (defn names-changed? [(l (ptr Lowering)) (f Code)] (-> bool)
   (let [(mut found) false
+        (mut types) (changed-through l)
         header (form-header f)]
-    (for [i 0 (len (load (.changed l)))]
+    (for [i 0 (len types)]
       (when (or (names-type? `(~@(reload/rr-body header 1 (primitive/code-count header)))
-                             (get (load (.changed l)) i))
-                (impl-of-trait? l (.module l) f (get (load (.changed l)) i)))
+                             (get types i))
+                (impl-of-trait? l (.module l) f (get types i)))
         (set! found true)
         0))
+    (free! (mut types))
     (load found)))
 
 ;;; The fields of the struct F, as written.
