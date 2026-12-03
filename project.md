@@ -515,6 +515,18 @@ together. One that no longer typechecks is paused by the edit, and the edit's
 reply says so, as for any other (A1; Jimmy, 2026-11-28). A program that does
 not serve edits compiles everything in the edit.
 
+What is left is kept by its key, as the entries have it (`f`, `m of Type`), not by
+its source, and what is compiled is what the program has by that key then
+(`(live/deferred KEY)`; research round 66): an edit that defines it again or deletes
+it meanwhile is not undone, and a method is compiled as a method. The queue is taken
+from with the session held only, so whoever has the session has in it all that is
+left. Two callers cannot wait for the compiler: an edit that runs the program's code
+as it lands (`live/init`, `live/becomes`, an impl of `live.rt/Reshape` of the
+program's own), and code run at compile time. Each has the queue compiled first
+(`compile-first?`, `compile-all-left!`), and is sent again. What makes trait objects
+again is never left. One that cannot be compiled when it is called is waited for, as
+a paused function is.
+
 ### Changing a trait
 
 Send the trait again as it is to be. It is declared again, and with it every

@@ -1397,33 +1397,7 @@
                               (text3 a code "\n" ""))
                 ; written by live, not where the edit is: its diagnostic names
                 ; the submission
-                (mut none) (ArrayList::new [Place] a)
-                status
-                  (do
-                    (place! s (mut none))
-                    ; it lands ahead of the edit that waits, which goes on
-                    ; saying what it replaces
-                    (let [first (do (submitting! s)
-                                    (let [status (if ordinary (edit/compile! (field s session) a source) (edit/compile-fix! (field s session) a source))]
-                                      (submitted! s false)
-                                      status))]
-                      (if (and (!= first 0) (rt/stood-aside?))
-                          ; a thread is inside a region: wait for the program
-                          ; with the session free, and send it again
-                          (do
-                            (let [waited (wait-for-program! s)
-                                  _ (place! s (mut none))
-                                  again (if (match waited (rt/GaveUp [] true) (_ false))
-                                            (do (given-up! s) first)
-                                            (do (submitting! s)
-                                            (let [status (if ordinary (edit/compile! (field s session) a source) (edit/compile-fix! (field s session) a source))]
-                                              (submitted! s false)
-                                              status)))]
-                              (when (!= again 0) (rt/release-reserved!) 0)
-                              again))
-                          first)))]
-            (free! (mut none))
-            (rt/land! (= status 0))
+                status (compile-ahead! s a source ordinary)]
             (let [landed (= status 0)]
               (unless landed
                 (let [(mut why) (StrBuf::new a)]
@@ -1442,6 +1416,41 @@
               (alloc/free a code)
               (alloc/free a holder)
               landed)))))
+
+;;; Compile SOURCE, which live wrote, ahead of the edit this thread serves, which is
+;;; sent again after it: ORDINARY as any edit, or else as one that lands without the
+;;; program to itself. What it leaves to run once it has landed has run. Called with
+;;; the session's lock held.
+(defn compile-ahead! [(s (ptr Server)) (a (dyn Allocator)) (source (slice u8)) (ordinary bool)] (-> i64)
+  (let [; written by live, not where the edit is: its diagnostic names the
+        ; submission
+        (mut none) (ArrayList::new [Place] a)
+        status
+          (do
+            (place! s (mut none))
+            ; it lands ahead of the edit that waits, which goes on saying what
+            ; it replaces
+            (let [first (send-ahead! s a source ordinary)]
+              (if (and (!= first 0) (rt/stood-aside?))
+                  ; a thread is inside a region: wait for the program with the
+                  ; session free, and send it again
+                  (let [waited (wait-for-program! s)
+                        _ (place! s (mut none))
+                        again (if (match waited (rt/GaveUp [] true) (_ false))
+                                  (do (given-up! s) first)
+                                  (send-ahead! s a source ordinary))]
+                    (when (!= again 0) (rt/release-reserved!) 0)
+                    again)
+                  first)))]
+    (free! (mut none))
+    (rt/land! (= status 0))
+    status))
+
+(defn send-ahead! [(s (ptr Server)) (a (dyn Allocator)) (source (slice u8)) (ordinary bool)] (-> i64)
+  (submitting! s)
+  (let [status (if ordinary (edit/compile! (field s session) a source) (edit/compile-fix! (field s session) a source))]
+    (submitted! s false)
+    status))
 
 (defn compile-edit! [(s (ptr Server))
                      (a (dyn Allocator))
@@ -1499,13 +1508,27 @@
                     (source (slice u8))
                     (places (ptr (ArrayList Place)))
                     (whole bool)] (-> i64)
-  (place! s places)
-  (submitting! s)
-  (let [status (cond (.fixing s) (edit/compile-fix! (field s session) a source)
-                     whole (edit/compile-whole! (field s session) a source)
-                     :else (edit/compile! (field s session) a source))]
-    (submitted! s (= status 0))
-    status))
+  (let [(mut status) 1
+        (mut tries) 0]
+    (loop
+      (place! s places)
+      (rt/wanted-first?)
+      (submitting! s)
+      (set! status (cond (.fixing s) (edit/compile-fix! (field s session) a source)
+                         whole (edit/compile-whole! (field s session) a source)
+                         :else (edit/compile! (field s session) a source)))
+      (submitted! s (= (load status) 0))
+      ; what it would call is left to be compiled: that is compiled, and it is sent
+      ; again
+      (set! tries (+ (load tries) 1))
+      (if (and (!= (load status) 0)
+               (rt/wanted-first?)
+               (not (.interrupted s))
+               (< (load tries) 4)
+               (compile-all-left! s a))
+          0
+          (break)))
+    (load status)))
 
 ;;; `compile-edit!` does, with its transaction entry, but as a candidate that
 ;;; is prepared and then thrown away (`jit-prepare-with-entry!`, whose entry
@@ -3883,51 +3906,117 @@
 
 ; ---- functions compiled when they are called -------------------------------------------
 
-;;; Compile SOURCE as an edit of MODULE: a function an edit left for later
-;;; (`live.rt/realize!`, and `compile-later` below). What it came to is said on
-;;; standard error when it is not simply compiled: there is no request to
+;;; Compile, as an edit of MODULE, the functions an edit left for later whose KEYS
+;;; are given, one to a line (`live.rt/realize!`, and `compile-later` below), as the
+;;; program has them now. With a CELL and a THUNK, for the thunk's caller: not when
+;;; the cell holds something else by the time the session is this thread's, as
+;;; another has compiled it, or an edit has defined it again. What it came to is said
+;;; on standard error when it is not simply compiled: there is no request to
 ;;; answer.
 (defn realize :cc (cc/C) [(module (ptr u8))
                           (module-length i64)
-                          (source (ptr u8))
-                          (source-length i64)] (-> i64)
+                          (keys (ptr u8))
+                          (keys-length i64)
+                          (cell (ptr (ptr i8)))
+                          (thunk (ptr i8))] (-> i64)
   (let [s (server)
-        a (alloc/malloc-allocator)
-        ns (slice::new module module-length)
-        code (slice::new source source-length)]
+        a (alloc/malloc-allocator)]
+    ; the thread that holds the session would wait for itself for ever
+    (when (holds-session? s)
+      (panic "live: an edit called, as it lands, a function that is left to be compiled when it is called, and the compiler is the edit's: this is a fault of live"))
     ; Not the edits' turn: what a function left for later compiles to is the
     ; program's own, which no client's edit is ordered with, and a client's
     ; edit that waits for the program keeps the turn while it waits, maybe for
     ; the very thread that called the function.
     (take-session! s)
-    (let [status
-            (if (not (ready? s))
-                1
-                (let [retired (retirements s a ns)
-                      text
-                        (text3 a
-                               "(module "
-                               ns
-                               (text3 a ")\n(import \"live\")\n" retired (text3 a code "\n" "")))
-                      ; accepted source, of no one request: it says no place
-                      (mut places) (ArrayList::new [Place] a)
-                      status (compile-edit! s a text (mut places) false)]
-                  (when (= status 0) (retired! s ns) 0)
-                  (free! (mut places))
-                  (alloc/free a text)
-                  (alloc/free a retired)
-                  (if (= status 0)
-                      (match (find (rt/last-report) "(paused ")
-                        (Some [_] (do (eprintln "live: compiled when called: {}" (rt/last-report)) 0))
-                        (None [] 0))
-                      (do
-                        (eprintln "live: a function left for later does not compile:\n{}"
-                                  (jit/jit-diagnostic (field s session)))
-                        0))
-                  status))]
+    (let [needed (or (= (primitive/cast i64 cell) 0)
+                     (= (primitive/cast i64 (primitive/load cell)) (primitive/cast i64 thunk)))
+          status
+            (if (not needed)
+                0
+                (let [(mut list) (ArrayList::new [(slice u8)] a)]
+                  (push! (mut list) (slice::new keys keys-length))
+                  (rt/undefer! (slice::new module module-length) (slice::new keys keys-length))
+                  (let [status (compile-left! s a (slice::new module module-length) (mut list))]
+                    (free! (mut list))
+                    status)))]
       (leave-session! s)
-      (rt/land! (= status 0))
+      (when needed (rt/land! (= status 0)) 0)
       status)))
+
+;;; Whether this thread holds the session.
+(defn holds-session? [(s (ptr Server))] (-> bool)
+  (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
+  (let [held (= (.holder s) (thread/current-id))]
+    (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))
+    held))
+
+;;; The submission that compiles the functions of NS left for later whose KEYS are
+;;; given. Called with the session's lock held.
+(defn left-source [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8)) (keys (ptr (ArrayList (slice u8))))] (-> (slice u8))
+  (let [(mut text) (StrBuf::new a)
+        retired (retirements s a ns)]
+    (push-str! (mut text) "(module ")
+    (push-str! (mut text) ns)
+    (push-str! (mut text) ")\n(import \"live\")\n")
+    (push-str! (mut text) retired)
+    (for [i 0 (len (load keys))]
+      (let [quoted (quoted-text a (get (load keys) i))]
+        (push-str! (mut text) "(live/deferred ")
+        (push-str! (mut text) quoted)
+        (push-str! (mut text) ")\n")
+        (alloc/free a quoted)))
+    (alloc/free a retired)
+    (finish! (mut text))))
+
+;;; Compile the functions of NS left for later whose KEYS are given. Called with the
+;;; session's lock held, which it lets go of to wait for the program.
+(defn compile-left! [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8)) (keys (ptr (ArrayList (slice u8))))] (-> i64)
+  (if (not (ready? s))
+      1
+      (let [text (left-source s a ns keys)
+            ; accepted source, of no one request: it says no place
+            (mut places) (ArrayList::new [Place] a)
+            status (compile-edit! s a text (mut places) false)]
+        (say-left! s a ns status)
+        (free! (mut places))
+        (alloc/free a text)
+        status)))
+
+(defn say-left! [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8)) (status i64)] (-> i64)
+  (if (= status 0)
+      (do
+        (retired! s ns)
+        (match (find (rt/last-report) "(paused ")
+          (Some [_] (do (eprintln "live: compiled when called: {}" (rt/last-report)) 0))
+          (None [] 0)))
+      (do
+        (eprintln "live: a function left for later does not compile:\n{}"
+                  (jit/jit-diagnostic (field s session)))
+        0)))
+
+;;; Compile all that is left for later, for an edit that cannot call it before it is
+;;; (`live.rt/compile-first?`), which is then sent again. Called with the session's
+;;; lock held. False when some of it could not be compiled.
+(defn compile-all-left! [(s (ptr Server)) (a (dyn Allocator))] (-> bool)
+  (let [(mut keys) (ArrayList::new [(slice u8)] a)
+        (mut ns) ""
+        (mut ok) true]
+    (loop
+      (if (or (not (load ok)) (= (rt/take-deferred! (mut ns) (mut keys) (later-batch)) 0))
+          (break)
+          (let [text (left-source s a (load ns) (mut keys))
+                status (compile-ahead! s a text true)]
+            (say-left! s a (load ns) status)
+            (alloc/free a text)
+            (when (!= status 0)
+              ; left as it was, for its callers
+              (for [i 0 (len keys)] (rt/defer! (load ns) (get keys i)))
+              (set! ok false)
+              0)
+            0)))
+    (free! (mut keys))
+    (load ok)))
 
 ;;; How many functions left for later are compiled in one submission: the
 ;;; session is held that long, and an edit sent meanwhile waits for it.
@@ -3937,25 +4026,20 @@
 ;;; The thread that compiles what edits leave for later, a module's functions
 ;;; together.
 (defn compile-later [(argument (ptr i8))] (-> (ptr i8))
-  (let [a (alloc/malloc-allocator)]
+  (let [a (alloc/malloc-allocator)
+        s (server)
+        (mut keys) (ArrayList::new [(slice u8)] a)
+        (mut ns) ""]
     (loop
-      (let [(mut next) (primitive/zeroed rt/Deferred)
-            (mut code) (StrBuf::new a)
-            (mut count) 1]
-        (rt/take-deferred! (mut next))
-        (push-str! (mut code) (.source next))
-        (push-str! (mut code) "\n")
-        (let [module (.module next)]
-          (loop
-            (when (>= count (later-batch)) (break))
-            (if (rt/take-deferred-of! module (mut next))
-                (do
-                  (push-str! (mut code) (.source next))
-                  (push-str! (mut code) "\n")
-                  (set! count (+ count 1)))
-                (break)))
-          (realize (data module) (len module) (data (str (load code))) (len (str (load code)))))
-        (free! (mut code))))
+      (rt/await-deferred!)
+      ; what is left is taken only with the session, so that whoever has it has
+      ; in the queue all that is left
+      (take-session! s)
+      (let [status (if (> (rt/take-deferred! (mut ns) (mut keys) (later-batch)) 0)
+                       (compile-left! s a (load ns) (mut keys))
+                       1)]
+        (leave-session! s)
+        (rt/land! (= status 0))))
     argument))
 
 

@@ -60,8 +60,10 @@
         realize!
         set-realizer!
         take-deferred!
-        take-deferred-of!
-        Deferred
+        await-deferred!
+        undefer!
+        compile-first?
+        wanted-first?
         epoch
         epoch!
         same!
@@ -4238,19 +4240,34 @@
 ; program's compiler to work through meanwhile. The compiler is the nREPL
 ; server's (`live.nrepl`), which gives this module its `realizer`.
 
-;;; A function left to be compiled: the module it is of and its source.
-(defstruct Deferred [(module (slice u8)) (source (slice u8))])
+;;; A function left to be compiled: the module it is of and its key there, as
+;;; live's entries have it (`f`, `m of Type`). What is compiled is what the program
+;;; has by that key then, not what it had (research round 66).
+(defstruct Deferred [(module (slice u8)) (key (slice u8))])
 
 (defstruct Later
   [(lock sync/Mutex)
    (some sync/Condition)
+   ; an element goes only with the session's lock held, as it is compiled: a
+   ; thread that holds the session has in it all that is left to be
    (queue (ArrayList Deferred))
-   ; compiles SOURCE as an edit of MODULE: each is where its bytes are and how many
-   (realizer (fnptr (cc/C) [(ptr u8) i64 (ptr u8) i64] i64))
-   (set bool)])
+   ; compiles the functions of a module whose keys are given, one to a line: each
+   ; is where its bytes are and how many. With a cell and a thunk, only when the
+   ; cell still holds the thunk
+   (realizer (fnptr (cc/C) [(ptr u8) i64 (ptr u8) i64 (ptr (ptr i8)) (ptr i8)] i64))
+   (set bool)
+   ; what cannot wait for the compiler, the compiler's own thread or a landing
+   ; edit, has one to call: the queue is to be compiled first (`compile-first?`)
+   (first bool)])
 
 (defn later [] (-> (ptr Later))
   (primitive/alloc-static Later))
+
+(defn lock-later! [(l (ptr Later))] (-> i64)
+  (must "live: the lock of what is compiled later could not be taken" (lock! (field l lock))))
+
+(defn unlock-later! [(l (ptr Later))] (-> i64)
+  (must "live: the lock of what is compiled later could not be released" (unlock! (field l lock))))
 
 ;;; Take the entry AT out of QUEUE; the ones after it move up.
 (defn drop-at! [(queue (ptr (ArrayList Deferred))) (at i64)] (-> i64)
@@ -4261,7 +4278,7 @@
 
 ;;; F compiles what is left for later. Called once, as the program begins to
 ;;; serve edits, before any can arrive.
-(defn set-realizer! [(f (fnptr (cc/C) [(ptr u8) i64 (ptr u8) i64] i64))]
+(defn set-realizer! [(f (fnptr (cc/C) [(ptr u8) i64 (ptr u8) i64 (ptr (ptr i8)) (ptr i8)] i64))]
   (-> i64)
   (let [l (later)]
     (unless (.set l)
@@ -4279,71 +4296,112 @@
       0)
     0))
 
-;;; SOURCE, a function of MODULE, is to be compiled when the compiler is free.
-(defn defer! [(module (slice u8)) (source (slice u8))] (-> i64)
+;;; The function KEY of MODULE is to be compiled when the compiler is free.
+(defn defer! [(module (slice u8)) (key (slice u8))] (-> i64)
   (let [l (later)]
     (unless (.set l)
       (panic "live: a function was left to be compiled later, and this program has no compiler: it does not serve edits"))
-    (must "live: the lock of what is compiled later could not be taken"
-          (lock! (field l lock)))
-    (push! (field l queue) (Deferred :module module :source source))
+    (lock-later! l)
+    (let [(mut had) false]
+      (for [i 0 (len (.queue l))]
+        (let [d (get (.queue l) i)]
+          (when (and (= (.module d) module) (= (.key d) key)) (set! had true) 0)))
+      (unless (load had)
+        (push! (field l queue) (Deferred :module module :key key))
+        0))
     (must "live: the compiler could not be told there is work"
           (notify-all! (field l some)))
-    (must "live: the lock of what is compiled later could not be released"
-          (unlock! (field l lock)))))
+    (unlock-later! l)))
 
-;;; Wait for a function left for later and take it.
-(defn take-deferred! [(out (ptr Deferred))] (-> i64)
+;;; Wait until a function is left for later.
+(defn await-deferred! [] (-> i64)
   (let [l (later)]
-    (must "live: the lock of what is compiled later could not be taken"
-          (lock! (field l lock)))
+    (lock-later! l)
     (loop (if (> (len (.queue l)) 0)
               (break)
               (do
                 (must "live: waiting for work failed"
                       (wait! (field l some) (field l lock)))
                 0)))
-    (primitive/store! out (get (.queue l) 0))
-    (drop-at! (field l queue) 0)
-    (must "live: the lock of what is compiled later could not be released"
-          (unlock! (field l lock)))))
+    (unlock-later! l)))
 
-;;; Take another function of MODULE left for later, when there is one.
-(defn take-deferred-of! [(module (slice u8)) (out (ptr Deferred))] (-> bool)
+;;; Take up to MOST functions left for later, of one module, OUT their module and
+;;; KEYS their keys: how many. Called with the session's lock held.
+(defn take-deferred! [(out (ptr (slice u8))) (keys (ptr (ArrayList (slice u8)))) (most i64)] (-> i64)
   (let [l (later)
-        (mut found) false]
-    (must "live: the lock of what is compiled later could not be taken"
-          (lock! (field l lock)))
-    (for [i 0 (len (.queue l))]
-      (when (and (not found) (= (.module (get (.queue l) i)) module))
-        (primitive/store! out (get (.queue l) i))
-        (drop-at! (field l queue) i)
-        (set! found true)))
-    (must "live: the lock of what is compiled later could not be released"
-          (unlock! (field l lock)))
-    found))
+        (mut at) 0]
+    (clear! keys)
+    (lock-later! l)
+    (when (> (len (.queue l)) 0)
+      (let [module (.module (get (.queue l) 0))]
+        (primitive/store! out module)
+        (loop
+          (if (or (>= (load at) (len (.queue l))) (>= (len (load keys)) most))
+              (break)
+              (let [d (get (.queue l) (load at))]
+                (if (= (.module d) module)
+                    (do (push! keys (.key d)) (drop-at! (field l queue) (load at)))
+                    (set! at (+ (load at) 1)))
+                0))))
+      0)
+    (unlock-later! l)
+    (len (load keys))))
 
-;;; Compile SOURCE, a function of MODULE whose thunk was called, now. The
+;;; The function KEY of MODULE is being compiled: it is not again. Called with the
+;;; session's lock held.
+(defn undefer! [(module (slice u8)) (key (slice u8))] (-> i64)
+  (let [l (later)
+        (mut i) 0]
+    (lock-later! l)
+    (loop (if (>= (load i) (len (.queue l)))
+              (break)
+              (let [d (get (.queue l) (load i))]
+                (if (and (= (.module d) module) (= (.key d) key))
+                    (do (drop-at! (field l queue) (load i)) 0)
+                    (do (set! i (+ (load i) 1)) 0)))))
+    (unlock-later! l)))
+
+;;; Whether the landing edit, which runs the program's code as it lands, is to wait
+;;; until what is left for later is compiled: that code may call one, and the thread
+;;; that lands the edit holds the compiler. The edit then writes nothing, and is
+;;; sent again once they are (`wanted-first?`; research round 66).
+(defn compile-first? [] (-> bool)
+  (let [l (later)]
+    (if (not (.set l))
+        false
+        (do
+          (lock-later! l)
+          (let [some (> (len (.queue l)) 0)]
+            (when some (set! (.first l) true) 0)
+            (unlock-later! l)
+            some)))))
+
+;;; Whether the last submission failed as what is left for later is to be compiled
+;;; first: asked once.
+(defn wanted-first? [] (-> bool)
+  (let [l (later)
+        wanted (.first l)]
+    (set! (.first l) false)
+    wanted))
+
+;;; The function KEY of MODULE, NAME as what live says names it, whose thunk THUNK
+;;; was called, is compiled now, unless CELL holds something else by then. The
 ;;; calling thread waits for the compiler as it would in a blocking call
 ;;; (`blocking-begin!`): it lets go of its region, or of the program, and an
 ;;; edit that lays values out anew waits for it while it is inside a function
-;;; the edit replaces.
-(defn realize! [(module (slice u8)) (source (slice u8))] (-> i64)
+;;; the edit replaces. One that cannot be compiled waits for its redefinition, as
+;;; a paused one does.
+(defn realize! [(module (slice u8)) (key (slice u8)) (cell (ptr (ptr i8))) (thunk (ptr i8)) (name (slice u8))]
+  (-> i64)
   (let [l (later)]
     (unless (.set l)
       (panic "live: a function was left to be compiled when it is called, and this program has no compiler: it does not serve edits"))
-    ; it is being compiled now: not again later
-    (must "live: the lock of what is compiled later could not be taken"
-          (lock! (field l lock)))
-    (let [(mut i) 0]
-      (loop (if (>= i (len (.queue l)))
-                (break)
-                (if (= (primitive/cast i64 (data (.source (get (.queue l) i))))
-                       (primitive/cast i64 (data source)))
-                    (do (drop-at! (field l queue) i) 0)
-                    (set! i (+ i 1))))))
-    (must "live: the lock of what is compiled later could not be released"
-          (unlock! (field l lock)))
+    ; the compiler's thread, running code at compile time, cannot wait for the
+    ; compiler: the compile fails, and is made again once it is compiled
+    (when (compiling-here? (ready-gate))
+      (set! (.first l) true)
+      (say-compile-time-why! "live: `" name "` is left to be compiled when it is called, and code run at compile time called it: a compile cannot wait for the compiler, so `" name "` is compiled first\n")
+      (panic "live: code run at compile time called a function that is left to be compiled"))
     ; The thread leaves its region as a blocking call does, and says what it
     ; is inside: it is in the middle of a region, holding in its locals what
     ; the program held, so an edit that lays values out anew and replaces
@@ -4352,7 +4410,14 @@
       (primitive/call-ptr (.realizer l)
                           (data module)
                           (len module)
-                          (data source)
-                          (len source))
+                          (data key)
+                          (len key)
+                          cell
+                          thunk)
       (blocking-end! held))
+    (when (= (primitive/cast i64 (primitive/load cell)) (primitive/cast i64 thunk))
+      (eprintln "live: `{}`, left to be compiled when it is called, could not be: what calls it waits until it is defined again" name)
+      (await-redefinition cell thunk name "(paused \"it could not be compiled when it was called\")")
+      0)
     0))
+

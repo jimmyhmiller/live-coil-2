@@ -352,6 +352,12 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# What an edit leaves to be compiled later is the program's as any function is.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/left_later.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # A function value of a generic's instance calls the generic as it is.
 if [ $# = 0 ]; then
   out=$(COIL="$COIL" python3 tests/running/generic_instances.py 2>&1); rc=$?
