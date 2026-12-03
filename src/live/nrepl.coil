@@ -52,8 +52,10 @@
    (session jit/JitSession)
    ; whether the session exists and has the program's state
    (adopted bool)
-   ; why it does not, when making it failed
+   ; why it does not, when the last request that looked was refused
    (unavailable (slice u8))
+   ; where the program's state is (`state-path`), once it has been looked for
+   (state-at (slice u8))
    ; the module a form is submitted to when its request names none
    (module (slice u8))
    ; how many expressions have been compiled: each has a name of its own
@@ -305,43 +307,54 @@
   (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))
   (must "live.nrepl: the session's lock could not be released" (unlock! (field s lock))))
 
-;;; Make the session and give it the program's state, once. Called with the
-;;; server's lock held. False, with `unavailable` saying why, when it cannot.
+;;; Where S's program's state is. Called with the server's lock held.
+(defn state-at! [(s (ptr Server))] (-> (slice u8))
+  (when (= (len (.state-at s)) 0)
+    (set! (.state-at s) (state-path (alloc/malloc-allocator)))
+    0)
+  (.state-at s))
+
+;;; S is refused its program's state: WHY, which is S's from now on.
+(defn refused-state! [(s (ptr Server)) (why (slice u8))] (-> bool)
+  (when (> (len (.unavailable s)) 0) (alloc/free (alloc/malloc-allocator) (.unavailable s)) 0)
+  (set! (.unavailable s) why)
+  false)
+
+;;; Give the session the program's state, once. Called with the server's lock
+;;; held. False, with `unavailable` saying why, when it cannot: the file may be
+;;; put there, or a build may still be writing it, so the next request looks
+;;; again (research round 55).
 (defn ready? [(s (ptr Server))] (-> bool)
-  (cond (.adopted s) true
-        (> (len (.unavailable s)) 0) false
-        :else
-          (let [a (alloc/malloc-allocator)
-                path (state-path a)]
-            (match (map-state a path)
-              (None []
-                   (do
-                     (set! (.unavailable s)
-                           (text3 a
-                                     "live: the program's compiler state is not at "
-                                     path
-                                     "; build the program with `coil build --emit-state` (or set LIVE_STATE)"))
-                     false))
-              (Some [bytes]
-                  (do
-                    (set! (.session s) (jit/jit-session-new a))
-                    (jit/jit-session-set-quiet! (field s session) true)
-                    (if (= (jit/jit-session-adopt! (field s session) bytes) 0)
-                        ; the session has what it keeps of the state in memory
-                        ; of its own
-                        (do (unmap-state! bytes) (set! (.adopted s) true) (know-files! s) true)
-                        (do
-                          (set! (.unavailable s)
-                                (text3 a
-                                          "live: the compiler state at "
-                                          path
-                                          (text3 a
-                                                 " is not this program's: "
-                                                 (jit/jit-diagnostic (field s
-                                                                            session))
-                                                 "")))
-                          (unmap-state! bytes)
-                          false))))))))
+  (if (.adopted s)
+      true
+      (let [a (alloc/malloc-allocator)
+            path (state-at! s)]
+        (match (map-state a path)
+          (None []
+            (refused-state! s
+                            (text3 a
+                                   "live: the program's compiler state is not at "
+                                   path
+                                   "; build the program with `coil build --emit-state` (or set LIVE_STATE)")))
+          (Some [bytes]
+            (let [(mut session) (jit/jit-session-new a)]
+              (jit/jit-session-set-quiet! (mut session) true)
+              (if (= (jit/jit-session-adopt! (mut session) bytes) 0)
+                  ; the session has what it keeps of the state in memory of its
+                  ; own
+                  (do (unmap-state! bytes)
+                      (set! (.session s) (load session))
+                      (set! (.adopted s) true)
+                      (know-files! s)
+                      true)
+                  (let [(mut why) (StrBuf::new a)]
+                    (push-str! (mut why) "live: the compiler state at ")
+                    (push-str! (mut why) path)
+                    (push-str! (mut why) " is not this program's: ")
+                    (push-str! (mut why) (jit/jit-diagnostic (mut session)))
+                    (jit/jit-session-free! (mut session))
+                    (unmap-state! bytes)
+                    (refused-state! s (finish! (mut why)))))))))))
 
 ; ---- replies -----------------------------------------------------------------------
 
@@ -3659,8 +3672,51 @@
         (do (pthread_detach (.handle worker)) 0)
         (panic "live.nrepl: the thread that follows the program's files could not be started"))))
 
+;;; How long the file at PATH is; -1 when it cannot be opened.
+(defn file-size [(a (dyn Allocator)) (path (slice u8))] (-> i64)
+  (match (fs/open-file a path fs/O_RDONLY 0)
+    (Err [_] -1)
+    (Ok [opened]
+      (let [(mut file) opened
+            ; SEEK_END
+            size (lseek (primitive/cast i32 (fs/File::fd (mut file))) 0 (: 2 i32))]
+        (match (fs/File::close (mut file)) (Ok [_] 0) (Err [_] 0))
+        size))))
+
+;;; The first sync of the program's files, which needs the program's state.
+;;; Refused it, this says so and waits: it looks again once the state file is
+;;; another size than it was, as it is when it is put there or a build has
+;;; written more of it, or once a request has been given the state. It does
+;;; not read the file on every look: one that stays refused is 150 MB of
+;;; another build's (research round 55).
+(defn first-sync! [(s (ptr Server)) (a (dyn Allocator)) (pause time/Duration)] (-> i64)
+  (take-session! s)
+  (let [path (state-at! s)]
+    (leave-session! s)
+    ; before the sync reads it: what is written meanwhile is a change
+    (let [(mut size) (file-size a path)]
+      (when (!= (sync-all! s a) 0)
+        (take-session! s)
+        (let [why (copy (.unavailable s))]
+          (leave-session! s)
+          (eprintln "live: the program's files are not followed: {}" why)
+          (alloc/free a why))
+        (loop
+          (time/sleep pause)
+          (let [now (file-size a path)
+                changed (!= now (load size))]
+            (set! size now)
+            (take-session! s)
+            (let [adopted (.adopted s)]
+              (leave-session! s)
+              (when (and (or changed adopted) (= (sync-all! s a) 0)) (break)))))
+        (eprintln "live: the program's files are followed: its compiler state is at {}" path)
+        0)
+      0)))
+
 ;;; Sync every file as a client's `sync` with no file does, and say on
-;;; standard error what was done, when anything was.
+;;; standard error what was done, when anything was. 1 when the program's state
+;;; cannot be had, and nothing is sent.
 (defn sync-all! [(s (ptr Server)) (a (dyn Allocator))] (-> i64)
   (must "live.nrepl: the edits' turn could not be taken" (lock! (field s turn)))
   (take-session! s)
@@ -3668,7 +3724,6 @@
       (do
         (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
         (leave-session! s)
-        (eprintln "live: the program's files are not followed: {}" (.unavailable s))
         1)
       (if (.held s)
           ; the files are held: what they say is sent when they are let go
@@ -3696,47 +3751,47 @@
                 (Ok [d] d)
                 (Err [_] (panic "live.nrepl: the watcher's interval is not a duration")))]
     ; what changed between the build and now is sent first
-    (when (= (sync-all! s a) 0)
-      (take-session! s)
-      (let [(mut n) (len (.files s))
-            (mut paths) (ArrayList::new [(slice u8)] a)]
-        (for [i 0 (load n)] (push! (mut paths) (copy (.path (elem (mut (.files s)) i)))))
-        (leave-session! s)
-        (for [i 0 (load n)]
-          (push! (mut seen) (match (fs/read-file a (get paths i)) (Ok [t] t) (Err [_] (copy ""))))
-          (push! (mut settling) false))
-        (loop
-          (time/sleep pause)
-          ; a file the program took on since (a module a save imported) is
-          ; followed too. It may have been saved again since it was taken, so
-          ; it is looked at as new: the sync that follows sends what changed,
-          ; or nothing
-          (take-session! s)
-          (let [now (len (.files s))]
-            (for [i (load n) now] (push! (mut paths) (copy (.path (elem (mut (.files s)) i)))))
-            (leave-session! s)
-            (for [i (load n) now]
-              (push! (mut seen) (copy ""))
-              (push! (mut settling) false))
-            (set! n now))
-          (let [(mut due) false]
-            (for [i 0 (load n)]
-              (let [now (match (fs/read-file a (get paths i)) (Ok [t] t) (Err [_] (copy "")))]
-                (if (= now (get seen i))
-                    (do
-                      (alloc/free a now)
-                      ; read the same twice since it changed: it is saved
-                      (when (get settling i)
-                        (set! (mut settling) i false)
-                        (set! due true)
-                        0)
+    (first-sync! s a pause)
+    (take-session! s)
+    (let [(mut n) (len (.files s))
+          (mut paths) (ArrayList::new [(slice u8)] a)]
+      (for [i 0 (load n)] (push! (mut paths) (copy (.path (elem (mut (.files s)) i)))))
+      (leave-session! s)
+      (for [i 0 (load n)]
+        (push! (mut seen) (match (fs/read-file a (get paths i)) (Ok [t] t) (Err [_] (copy ""))))
+        (push! (mut settling) false))
+      (loop
+        (time/sleep pause)
+        ; a file the program took on since (a module a save imported) is
+        ; followed too. It may have been saved again since it was taken, so
+        ; it is looked at as new: the sync that follows sends what changed,
+        ; or nothing
+        (take-session! s)
+        (let [now (len (.files s))]
+          (for [i (load n) now] (push! (mut paths) (copy (.path (elem (mut (.files s)) i)))))
+          (leave-session! s)
+          (for [i (load n) now]
+            (push! (mut seen) (copy ""))
+            (push! (mut settling) false))
+          (set! n now))
+        (let [(mut due) false]
+          (for [i 0 (load n)]
+            (let [now (match (fs/read-file a (get paths i)) (Ok [t] t) (Err [_] (copy "")))]
+              (if (= now (get seen i))
+                  (do
+                    (alloc/free a now)
+                    ; read the same twice since it changed: it is saved
+                    (when (get settling i)
+                      (set! (mut settling) i false)
+                      (set! due true)
                       0)
-                    (do
-                      (alloc/free a (get seen i))
-                      (set! (mut seen) i now)
-                      (set! (mut settling) i true)
-                      0))))
-            (when (load due) (sync-all! s a) 0)))))
+                    0)
+                  (do
+                    (alloc/free a (get seen i))
+                    (set! (mut seen) i now)
+                    (set! (mut settling) i true)
+                    0))))
+          (when (load due) (sync-all! s a) 0))))
     (primitive/cast (ptr i8) 0)))
 
 ; ---- requests ----------------------------------------------------------------------

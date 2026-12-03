@@ -15,6 +15,8 @@ the files are only saved, as an editor saves them.
 - A sync of one file the watcher already took (an agent's hook, after the
   save) says what the watcher took of it, once.
 - A file that joins the program (a save imports its module) is followed too.
+- A program started before its state file is there, or with one that is not its
+  own, follows its files once it has it (research round 55).
 
 Exit 0 when every check holds.
 """
@@ -176,6 +178,67 @@ def main() -> int:
             extra.write_text("(module extra)\n\n(defn bonus [] (-> i64) 50)\n")
             got = until("(step)", "1052")
             check("and the program follows that file from then on", got == "1052", got)
+            client.close()
+        finally:
+            program.kill()
+            program.wait()
+
+        state = work / "app.state"
+        whole = state.read_bytes()
+
+        def said(log: Path, wanted: str, seconds: float = 20.0) -> bool:
+            deadline = time.time() + seconds
+            while wanted not in log.read_text() and time.time() < deadline:
+                time.sleep(0.1)
+            return wanted in log.read_text()
+
+        def saved_step(n: int) -> None:
+            app.write_text(APP.replace("(defn step [] (-> i64) (base))", f"(defn step [] (-> i64) {n})"))
+
+        # no client is ever connected to this one
+        app.write_text(APP)
+        helper.write_text(HELP)
+        state.unlink()
+        log = work / "late.log"
+        with open(log, "wb") as err:
+            program = subprocess.Popen([str(work / "app")], cwd=work, stdout=subprocess.DEVNULL, stderr=err)
+        try:
+            check("a program with no state says its files are not followed, and runs",
+                  said(log, "files are not followed") and program.poll() is None, log.read_text())
+            state.write_bytes(whole[:len(whole) // 3])
+            time.sleep(1)
+            state.write_bytes(whole)
+            check("its state put there, in two parts, it says they are",
+                  said(log, "the program's files are followed"), log.read_text())
+            saved_step(7)
+            check("and a save lands", said(log, "live: sync ((redefined step))"), log.read_text())
+            check("and it said once that they were not", log.read_text().count("not followed") == 1, log.read_text())
+        finally:
+            program.kill()
+            program.wait()
+
+        # a file of the same size, so only a request finds that it is right now
+        app.write_text(APP)
+        state.write_bytes(b"x" * len(whole))
+        port_file.unlink()
+        log = work / "same.log"
+        with open(log, "wb") as err:
+            program = subprocess.Popen([str(work / "app")], cwd=work, stdout=subprocess.DEVNULL, stderr=err)
+        try:
+            check("a program given what is not its state says its files are not followed",
+                  said(log, "files are not followed"), log.read_text())
+            state.write_bytes(whole)
+            for _ in range(200):
+                if port_file.exists() and port_file.read_text().strip():
+                    break
+                time.sleep(0.05)
+            client = nrepl.Client(int(port_file.read_text().strip()))
+            got = client.eval("(step)", ns="app")
+            check("its own put there, a request is answered", got.get("value") == "1", got)
+            check("and its files are followed from then on", said(log, "the program's files are followed"),
+                  log.read_text())
+            saved_step(8)
+            check("and a save lands then too", said(log, "live: sync ((redefined step))"), log.read_text())
             client.close()
         finally:
             program.kill()

@@ -10,6 +10,9 @@ So is one that is not whole, as a build that writes it again may leave it for a
 moment. What the program read of the file is the system's again once its session
 has adopted it or refused it (research round 54): the program does not keep 150
 MB for nothing.
+A program refused its state looks for it again at its next request: the right
+file put there, it answers (research round 55), and refused many times it does
+not grow.
 Exit 0 when each holds.
 """
 from __future__ import annotations
@@ -69,6 +72,48 @@ def grown(work: Path, state: str) -> tuple[dict, dict, int]:
         process.wait(timeout=10)
 
 
+def put_right(work: Path, whole: bytes) -> list[str]:
+    """What goes wrong as a program is refused its state again and again, and
+    is then given it."""
+    wrong = []
+    put = work / "put.state"
+    process = subprocess.Popen([str(work / "first")], cwd=work, stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                               env=dict(os.environ, LIVE_STATE="put.state"))
+    try:
+        client = nrepl.Client(int(process.stdout.readline()))
+        missing = client.eval("(answer)", ns="app")
+        if missing.get("ex") != "state-unavailable" or "is not at put.state" not in missing.get("err", ""):
+            wrong.append(f"FAIL with no state the program answered {missing}")
+        shutil.copy(work / "second.state", put)
+        other = client.eval("(answer)", ns="app")
+        if other.get("ex") != "state-unavailable" or "another build" not in other.get("err", ""):
+            wrong.append(f"FAIL then given another build's, it answered {other}")
+        before = resident_mb(process.pid)
+        for _ in range(40):
+            other = client.eval("(answer)", ns="app")
+        more = resident_mb(process.pid) - before
+        if other.get("ex") != "state-unavailable" or more > 50:
+            wrong.append(f"FAIL refused 40 times more it grew by {more} MB, and answered {other}")
+        put.write_bytes(whole[:len(whole) // 2])
+        half = client.eval("(answer)", ns="app")
+        if half.get("ex") != "state-unavailable" or "is not at" in half.get("err", ""):
+            wrong.append(f"FAIL then given half of its own, it answered {half}")
+        put.write_bytes(whole)
+        own = client.eval("(answer)", ns="app")
+        if own.get("value") != "42":
+            wrong.append(f"FAIL then given its own state, it answered {own}")
+        edit = client.eval("(defn answer [] (-> i64) 43)", ns="app")
+        own = client.eval("(answer)", ns="app")
+        if edit.get("value") != "((redefined answer))" or own.get("value") != "43":
+            wrong.append(f"FAIL then edited, it answered {edit}, then {own}")
+        client.close()
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+    return wrong
+
+
 def main() -> int:
     failures = []
     with tempfile.TemporaryDirectory(prefix="live-state-") as raw:
@@ -94,6 +139,7 @@ def main() -> int:
         (work / "empty.state").write_bytes(b"")
         (work / "large.state").write_bytes(b"x" * (400 << 20))
         size = len(whole) >> 20
+        failures += put_right(work, whole)
         del whole
         for state in ("half.state", "empty.state", "large.state"):
             reply, again, more = grown(work, state)
@@ -108,7 +154,7 @@ def main() -> int:
             failures.append(f"FAIL the program answered {reply} and grew by {more} MB; its state is {size} MB")
     for failure in failures:
         print(failure)
-    print(f"state: 10 checks, {len(failures)} failed")
+    print(f"state: 16 checks, {len(failures)} failed")
     return 0 if not failures else 1
 
 
