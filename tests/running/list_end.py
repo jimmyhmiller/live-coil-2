@@ -5,8 +5,8 @@ anew, and builds the list again, would have made the pointer to it point past th
 storage, at nothing. It is refused, as it is for such a value anywhere else, and the
 value is as it was; once the program no longer points at one, the edit lands.
 
-The program makes lists until malloc puts a value at one's end: for a struct, and for a
-map whose keys are of one.
+The list and the value are of an arena, which puts one right after the other, as
+malloc does now and then: for a struct, and for a map whose keys are of one.
 
     tests/running/list_end.py         (compiler from $COIL, else `coil`)
 
@@ -35,7 +35,7 @@ APP = """(module app)
 (import "coil.primitive" :as primitive)
 (import "coil.time" :as time)
 (import "coil.arraylist" :use *)
-(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.alloc" :as alloc :use [malloc-allocator arena-allocator])
 (import "coil.hashmap" :use *)
 (import "coil.var" :use [Var var-static])
 (defstruct P [(a i64) (b i64)])
@@ -44,19 +44,12 @@ APP = """(module app)
 (defn ends [] (-> i64)
   (+ (primitive/cast i64 (.data (load (.cell many)))) (* (.cap (load (.cell many))) (primitive/cast i64 (primitive/sizeof T)))))
 (defn make! [] (-> bool)
-  (let [(mut found) false]
-    (for [try 0 5000]
-      (unless (load found)
-        (primitive/store! (.cell many) (ArrayList::new [T] (malloc-allocator)))
-        (push! (.cell many) VALUE)
-        (push! (.cell many) VALUE)
-        (let [p (alloc/box! (malloc-allocator) T VALUE)]
-          (when (= (primitive/cast i64 p) (ends))
-            (primitive/store! (.cell beside) p)
-            (set! found true)
-            0))
-        0))
-    (load found)))
+  (let [arena (arena-allocator 1048576)]
+    (primitive/store! (.cell many) (ArrayList::new [T] arena))
+    (push! (.cell many) VALUE)
+    (push! (.cell many) VALUE)
+    (primitive/store! (.cell beside) (alloc/box! arena T VALUE))
+    (= (primitive/cast i64 (primitive/load (.cell beside))) (ends))))
 FILL
 
 (def there (var-static i64 0))
@@ -95,7 +88,7 @@ def main() -> int:
             work = Path(tmp).resolve()
             text = APP.replace("FILL", fill).replace("VALUE", value)
             for a, b in (("(ArrayList T)", f"(ArrayList {type_})"), ("(ptr T)", f"(ptr {type_})"), ("sizeof T", f"sizeof {type_}"),
-                         ("[T]", f"[{type_}]"), ("(malloc-allocator) T ", f"(malloc-allocator) {type_} ")):
+                         ("[T]", f"[{type_}]"), ("box! arena T ", f"box! arena {type_} ")):
                 text = text.replace(a, b)
             (work / "app.coil").write_text(text)
             env = dict(os.environ, COIL_NAMESPACE_ROOTS=f"{ROOT / 'src'}:{work}", LIVE_WATCH="0")
@@ -119,11 +112,9 @@ def main() -> int:
                     return r.get("value", "") or ("ERR " + r.get("ex", "") + " " + r.get("err", ""))
 
                 said = value_of("(get there)")
-                if said != "1" and sys.platform != "darwin":
-                    # an allocator that never puts one there has nothing to mistake
-                    print(f"ok   {what}: this malloc puts none at a list's end ({said})")
+                check("the arena puts one at the list's end", said == "1", said)
+                if said != "1":
                     continue
-                check("malloc puts one at a list's end", said == "1", said)
                 value_of("(fill!)")
                 check("is there", value_of("(got)") == got, value_of("(got)"))
                 said = value_of(P_MORE)
