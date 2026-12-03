@@ -204,7 +204,9 @@ that file while held, and lands with the rest.
 A live build made with `live.api` and the profile below follows its files by
 itself: every 200 ms it reads them, and a file that reads the same twice since
 it changed is synced, which also sends again whatever was pending. What it
-did goes to standard error (`live: sync ((redefined step))`). `LIVE_WATCH=0`
+did goes to standard error (`live: sync ((redefined step))`). A save made
+while a sync compiles is sent by the next: the watcher goes by what the last sync
+read of each file. `LIVE_WATCH=0`
 turns that off; a program that calls `live/start-nrepl!` itself follows its
 files when `LIVE_WATCH=1`.
 

@@ -17,6 +17,8 @@ the files are only saved, as an editor saves them.
 - A file that joins the program (a save imports its module) is followed too.
 - A program started before its state file is there, or with one that is not its
   own, follows its files once it has it (research round 55).
+- A save made while a sync compiles lands, the watcher's first sync too, and so
+  does one that puts back what the file said before (research round 56).
 
 Exit 0 when every check holds.
 """
@@ -239,6 +241,86 @@ def main() -> int:
                   log.read_text())
             saved_step(8)
             check("and a save lands then too", said(log, "live: sync ((redefined step))"), log.read_text())
+            client.close()
+        finally:
+            program.kill()
+            program.wait()
+
+        # a constant that takes a second or so to compute keeps a sync compiling
+        slow = ("\n(defn sum [(n i64)] (-> i64)\n  (let [(mut t) 0]\n"
+                "    (for [i 0 n] (set! t (primitive/iadd (load t) (primitive/irem i 7))))\n    (load t)))\n")
+
+        def slowly(step: int, n: int) -> str:
+            return (APP.replace('(import "help" :use [base])',
+                                '(import "help" :use [base])\n(import "coil.primitive" :as primitive)')
+                       .replace("(defn step [] (-> i64) (base))",
+                                f"{slow}(const S (comptime (sum {n})))\n(defn step [] (-> i64) (+ {step} (* 0 S)))"))
+
+        def started(name: str) -> tuple[subprocess.Popen, nrepl.Client, Path]:
+            port_file.unlink()
+            log = work / name
+            with open(log, "wb") as err:
+                program = subprocess.Popen([str(work / "app")], cwd=work, stdout=subprocess.DEVNULL, stderr=err)
+            for _ in range(200):
+                if port_file.exists() and port_file.read_text().strip():
+                    break
+                time.sleep(0.05)
+            return program, nrepl.Client(int(port_file.read_text().strip()), timeout=120), log
+
+        def ends_at(client: nrepl.Client, expr: str, wanted: str, seconds: float = 30.0) -> str:
+            deadline = time.time() + seconds
+            got = ""
+            while got != wanted and time.time() < deadline:
+                time.sleep(0.2)
+                got = client.eval(expr, ns="app").get("value", "")
+            return got
+
+        # the file is not as it was built, and is saved again as the first sync
+        # compiles it
+        for wait in (0.3, 0.6, 0.9):
+            app.write_text(slowly(1, 300_000_000))
+            program, client, log = started("first.log")
+            try:
+                time.sleep(wait)
+                app.write_text(slowly(2, 300_000_000))
+                got = ends_at(client, "(step)", "2")
+                check(f"a save {wait} s after the start, as the first sync compiles, lands", got == "2",
+                      (got, log.read_text()[-600:]))
+                client.close()
+            finally:
+                program.kill()
+                program.wait()
+
+        # a client's edit waits for an expression that runs, and the watcher's
+        # sync of app.coil for that edit: help.coil is saved before the sync
+        # reads it, and put back as the sync compiles
+        app.write_text(APP)
+        helper.write_text(HELP)
+        program, client, log = started("back.log")
+        try:
+            got = ends_at(client, "(step)", "1")
+            check("the program starts as its files say", got == "1", got)
+            time.sleep(1)
+            client.send(op="eval", ns="app",
+                        code="(match (time/Duration::millis 4000) (Ok [d] (do (time/sleep d) 1)) (Err [_] 0))")
+            time.sleep(0.5)
+            edit = client.send(op="eval", ns="app", code="(defn other [] (-> i64) 1)")
+            time.sleep(0.5)
+            app.write_text(slowly(0, 900_000_000).replace("(+ 0 (* 0 S))", "(+ (* 0 S) (* 10 (base)))"))
+            time.sleep(1.5)
+            helper.write_text(HELP.replace("(defn base [] (-> i64) 1)", "(defn base [] (-> i64) 2)"))
+            while True:
+                m = client.receive()
+                if m.get("id") == edit and ("value" in m or "ex" in m):
+                    break
+            time.sleep(0.5)
+            helper.write_text(HELP)
+            deadline = time.time() + 60
+            while "(defined S)" not in log.read_text() and time.time() < deadline:
+                time.sleep(0.1)
+            got = ends_at(client, "(step)", "10")
+            check("a file saved before a sync read it, and put back as it compiled, is sent as it is",
+                  got == "10", (got, log.read_text()[-600:]))
             client.close()
         finally:
             program.kill()

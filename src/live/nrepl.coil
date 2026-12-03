@@ -1717,6 +1717,10 @@
    ; text it read (`text-hash`), and its records for the file, the server's
    (seen i64)
    (status (slice u8))
+   ; a hash of the text the last sync that looked at the file read of it,
+   ; whatever it made of it ("" for a file that is gone); 0 before the first.
+   ; The watcher sends a file that says anything else (`watch-files`)
+   (looked i64)
    ; what a sync of every file (the watcher's, `live sync`) last took of this
    ; file, as the records it said, and a hash of the text it took: an agent's
    ; hook that asks for the file after the watcher took its save is told what
@@ -1778,6 +1782,7 @@
                                          :cancelled (ArrayList::new [(slice u8)] a)
                                          :seen (text-hash text)
                                          :status (copy "")
+                                         :looked 0
                                          :took (copy "") :took-hash 0))
                             0))))))))
           0)))
@@ -2321,6 +2326,8 @@
                                    :failed (ArrayList::new [(slice u8)] a)
                                    :cancelled (ArrayList::new [(slice u8)] a)
                                    :seen 0 :status (copy "")
+                                   ; this sync sends what it read here
+                                   :looked (text-hash text)
                                    :took (copy "") :took-hash 0))
                       (let [fi (- (len (.files s)) 1)]
                         (match (files/plan a (field (elem (mut (.files s)) fi) tracked) text)
@@ -2559,8 +2566,9 @@
 
 ;;; A hash of TEXT (64-bit FNV-1a), which says in `.live/status` which save of
 ;;; a file the status is about, so that a reader can tell a status about the
-;;; file as it is from one about an earlier save. It decides nothing about what
-;;; to send.
+;;; file as it is from one about an earlier save; and which tells the watcher
+;;; that a file is not what the last sync read. It decides when the program is
+;;; sent its files, and nothing about what of them to send.
 (defn text-hash [(text (slice u8))] (-> i64)
   (let [(mut h) (primitive/cast i64 -3750763034362895579)]
     (for [i 0 (len text)]
@@ -2705,9 +2713,11 @@
         (when (or (< (load wanted) 0) (= i (load wanted)))
           (let [f (elem (mut (.files s)) i)]
             (match (fs/read-file a (.path f))
-              (Err [_] (do (open-record! (mut report) "(gone ") (push-quoted! (mut report) (.path f))
+              (Err [_] (do (set! (.looked f) (text-hash ""))
+                           (open-record! (mut report) "(gone ") (push-quoted! (mut report) (.path f))
                            (push-str! (mut report) ")") 0))
               (Ok [text]
+                (do (set! (.looked f) (text-hash text))
                 (match (files/plan a (field f tracked) text)
                   (files/NotRead [message line column]
                     (do (open-record! (mut report) "(unreadable ")
@@ -2766,7 +2776,7 @@
                                                :landed-deletes (falses a (len (.deletes plan)))))
                       (push! (mut texts) text)
                       (push! (mut whys) (load why))
-                      0)))))))
+                      0))))))))
           0))
     ; the migrations waiting to go with what is sent
     (let [read (read-migrations! a (mut report))]
@@ -3738,60 +3748,64 @@
             0))))
 
 ;;; Follow the program's files: whenever one of them reads the same on two
-;;; looks in a row and differently from the last time it was sent, send the
-;;; program what its files say (`converge!`), which also sends again what did
-;;; not land before. A file is read whole on each look: a save that replaces
-;;; it, as editors do, is a save like any other.
+;;; looks in a row, and differently from the look before them or from what the
+;;; last sync read of it, send the program what its files say (`converge!`),
+;;; which also sends again what did not land before. A file is read whole on
+;;; each look: a save that replaces it, as editors do, is a save like any other.
+;;;
+;;; What the sync read is what says whether the program has been sent a save:
+;;; a file may be saved between a look and the sync, and again while the sync
+;;; compiles, and then read as it did on the look before (research round 56).
 (defn watch-files [(argument (ptr i8))] (-> (ptr i8))
   (let [s (server)
         a (alloc/malloc-allocator)
+        ; for each file: where it is, what it read on the last look and the
+        ; hash of that, whether it read otherwise on the look before, and
+        ; whether the last sync read something else
+        (mut paths) (ArrayList::new [(slice u8)] a)
         (mut seen) (ArrayList::new [(slice u8)] a)
+        (mut hashes) (ArrayList::new [i64] a)
         (mut settling) (ArrayList::new [bool] a)
+        (mut unsent) (ArrayList::new [bool] a)
         pause (match (time/Duration::millis (watch-interval))
                 (Ok [d] d)
                 (Err [_] (panic "live.nrepl: the watcher's interval is not a duration")))]
     ; what changed between the build and now is sent first
     (first-sync! s a pause)
-    (take-session! s)
-    (let [(mut n) (len (.files s))
-          (mut paths) (ArrayList::new [(slice u8)] a)]
-      (for [i 0 (load n)] (push! (mut paths) (copy (.path (elem (mut (.files s)) i)))))
-      (leave-session! s)
-      (for [i 0 (load n)]
-        (push! (mut seen) (match (fs/read-file a (get paths i)) (Ok [t] t) (Err [_] (copy ""))))
-        (push! (mut settling) false))
-      (loop
-        (time/sleep pause)
-        ; a file the program took on since (a module a save imported) is
-        ; followed too. It may have been saved again since it was taken, so
-        ; it is looked at as new: the sync that follows sends what changed,
-        ; or nothing
-        (take-session! s)
-        (let [now (len (.files s))]
-          (for [i (load n) now] (push! (mut paths) (copy (.path (elem (mut (.files s)) i)))))
-          (leave-session! s)
-          (for [i (load n) now]
-            (push! (mut seen) (copy ""))
-            (push! (mut settling) false))
-          (set! n now))
-        (let [(mut due) false]
-          (for [i 0 (load n)]
-            (let [now (match (fs/read-file a (get paths i)) (Ok [t] t) (Err [_] (copy "")))]
-              (if (= now (get seen i))
-                  (do
-                    (alloc/free a now)
-                    ; read the same twice since it changed: it is saved
-                    (when (get settling i)
-                      (set! (mut settling) i false)
-                      (set! due true)
-                      0)
-                    0)
-                  (do
-                    (alloc/free a (get seen i))
-                    (set! (mut seen) i now)
-                    (set! (mut settling) i true)
-                    0))))
-          (when (load due) (sync-all! s a) 0))))
+    (loop
+      (take-session! s)
+      (let [n (len (load seen))
+            (mut due) false]
+        (for [i 0 n]
+          (set! (mut unsent) i (!= (get hashes i) (.looked (elem (mut (.files s)) i)))))
+        ; the program's files, and those it took on since (a module a save
+        ; imported)
+        (for [i n (len (.files s))]
+          (push! (mut paths) (copy (.path (elem (mut (.files s)) i)))))
+        (leave-session! s)
+        (for [i 0 n]
+          (let [now (match (fs/read-file a (get paths i)) (Ok [t] t) (Err [_] (copy "")))]
+            (if (= now (get seen i))
+                (do
+                  (alloc/free a now)
+                  ; read the same twice: it is saved
+                  (when (or (get settling i) (get unsent i)) (set! due true) 0)
+                  (set! (mut settling) i false)
+                  0)
+                (do
+                  (alloc/free a (get seen i))
+                  (set! (mut seen) i now)
+                  (set! (mut hashes) i (text-hash now))
+                  (set! (mut settling) i true)
+                  0))))
+        (for [i n (len (load paths))]
+          (let [now (match (fs/read-file a (get paths i)) (Ok [t] t) (Err [_] (copy "")))]
+            (push! (mut seen) now)
+            (push! (mut hashes) (text-hash now))
+            (push! (mut settling) false)
+            (push! (mut unsent) false)))
+        (when (load due) (sync-all! s a) 0)
+        (time/sleep pause)))
     (primitive/cast (ptr i8) 0)))
 
 ; ---- requests ----------------------------------------------------------------------
