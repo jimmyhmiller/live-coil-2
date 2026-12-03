@@ -41,6 +41,8 @@ LIB = """(module lib)
 (defstruct Mark [(m i64)])
 (defn own-cell [(t Code)] (-> Code) `(primitive/alloc-static ~t))
 (defn marked [] (-> Code) `(primitive/alloc-static Mark (Mark :m 5)))
+(defn by-gensym [(n Code)] (-> Code) (let [g (primitive/gensym)] `(let [~g (primitive/alloc-static i64 ~n)] (primitive/store! ~g (+ (primitive/load ~g) 1)) (primitive/load ~g))))
+(defn by-fresh [(n Code)] (-> Code) (let [g (primitive/fresh-identifier "kept")] `(let [~g (primitive/alloc-static i64 ~n)] (primitive/store! ~g (+ (primitive/load ~g) 1)) (primitive/load ~g))))
 (defn counted [(n Code)] (-> Code) `(let [c (primitive/alloc-static i64 ~n)] (primitive/store! c (+ (primitive/load c) 1)) (primitive/load c)))
 """
 
@@ -187,6 +189,7 @@ def main() -> int:
 (defn tail [] (-> (ptr i64)) (primitive/alloc-static i64))
 (defn twice [] (-> i64) (+ (counted 0) (* 1000 (counted 500))))
 (defn changes [] (-> i64) (let [n (primitive/alloc-static i64)] (add! n 5)))
+(defn generated [] (-> i64) (+ (by-gensym 10) (* 1000 (by-fresh 20))))
 (defn one-arm [(x bool)] (-> (ptr i64)) (if x (primitive/alloc-static i64) (primitive/alloc-static i64)))
 """, [
         ("(hits)", "1"), ("(hits)", "2"),
@@ -195,11 +198,14 @@ def main() -> int:
         ("(hits)", "6403"),
         # another name, as many of them
         ("(defn hits [] (-> i64) (let [size (primitive/alloc-static i64 64) count (primitive/alloc-static i64)] (add! count 1) (+ (* 100 (primitive/load size)) (primitive/load count))))",
-         ["(redefined hits)", "-reset"]),
+         ["(redefined hits)", "-reset", "(carried hits", "`count` has what `n` had"]),
         ("(hits)", "6404"),
         # taken out, and put back
         ("(defn hits [] (-> i64) 0)", ["(redefined hits)", "-reset"]), ("(hits)", "0"),
-        ("(defn hits [] (-> i64) (let [count (primitive/alloc-static i64)] (add! count 1)))", ["-reset"]), ("(hits)", "5"),
+        ("(defn hits [] (-> i64) (let [count (primitive/alloc-static i64)] (add! count 1)))",
+         ["-reset", "(carried hits", "`count` has what it had before an edit took it out"]), ("(hits)", "5"),
+        # defined again as it is, nothing is said
+        ("(defn hits [] (-> i64) (let [count (primitive/alloc-static i64)] (add! count 1)))", "((redefined hits))"), ("(hits)", "6"),
         # in another order
         ("(pair)", "11021"),
         ("(defn pair [] (-> i64) (let [b (primitive/alloc-static i64 20) a (primitive/alloc-static i64 10)] (add! a 1) (add! b 1) (+ (* 1000 (primitive/load a)) (primitive/load b))))",
@@ -211,11 +217,18 @@ def main() -> int:
         ("(add! (tail) 1)", "10"),
         # two of a macro's, each bound as the macro binds it
         ("(twice)", "501001"), ("(defn twice [] (-> i64) (+ (+ 0 (counted 0)) (* 1000 (counted 500))))", ["-reset"]), ("(twice)", "502002"),
+        # a macro's, bound to a name it makes anew each time
+        ("(generated)", "21011"), ("(defn generated [] (-> i64) (+ (+ 0 (by-gensym 10)) (* 1000 (by-fresh 20))))", "((redefined generated))"), ("(generated)", "22012"),
+        ("(defn generated [] (-> i64) (+ (+ 1 (by-gensym 10)) (* 1000 (by-fresh 20))))", "((redefined generated))"), ("(generated)", "23014"),
         # its type changed
         ("(changes)", "5"),
         ("(defn changes [] (-> i64) (let [n (primitive/alloc-static f64 0.5)] (primitive/store! n (* (primitive/load n) 2.0)) (primitive/cast i64 (primitive/load n))))",
          ["(redefined changes)", "(reset changes", "its type changed"]),
         ("(changes)", "1"),
+        # and the type it had, again
+        ("(defn changes [] (-> i64) (let [n (primitive/alloc-static i64)] (add! n 5)))",
+         ["(redefined changes)", "(carried changes", "`n` has what it had before an edit took it out"]),
+        ("(changes)", "10"),
         # which it was cannot be told
         ("(add! (one-arm true) 3)", "3"), ("(add! (one-arm false) 4)", "4"),
         ("(defn one-arm [(x bool)] (-> (ptr i64)) (primitive/alloc-static i64))", ["(redefined one-arm)", "(reset one-arm", "cannot tell"]),

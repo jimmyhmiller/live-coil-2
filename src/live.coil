@@ -9504,14 +9504,18 @@
          (primitive/DeclAmbiguous [] false))))
 
 ;;; The name the pattern P of a `let` binds, or "": `c` of `c` and of `(mut c)`.
+;;; One a macro had made (`primitive/gensym`, spelled `$g12`) is another each time
+;;; the macro is expanded, and is none.
 (defn let-name [(p Code)] (-> (slice u8))
-  (cond (primitive/code-sym? p) (primitive/code-source p)
-        (and (primitive/code-list? p)
-             (= (primitive/code-count p) 2)
-             (primitive/code-sym? (primitive/code-nth p 1))
-             (= (primitive/code-source (primitive/code-nth p 0)) "mut"))
-          (primitive/code-source (primitive/code-nth p 1))
-        :else ""))
+  (let [name
+          (cond (primitive/code-sym? p) (primitive/code-source p)
+                (and (primitive/code-list? p)
+                     (= (primitive/code-count p) 2)
+                     (primitive/code-sym? (primitive/code-nth p 1))
+                     (= (primitive/code-source (primitive/code-nth p 0)) "mut"))
+                  (primitive/code-source (primitive/code-nth p 1))
+                :else "")]
+    (if (starts-with name "$") "" name)))
 
 ;;; Add to SITES the places in X that ask for storage, in order; BINDER is the
 ;;; name what X is part of is bound to.
@@ -9690,6 +9694,25 @@
     (free! (mut taken))
     0))
 
+;;; What the edit's reply says of SITE having what ITEM, storage the function has
+;;; had, holds, or "": that it was bound to another name, which live takes for the
+;;; same storage by another name, though it may be other storage that came as that
+;;; went; or that the definition before this one had none of it (research round 65).
+(defn carried-why [(item Code) (site Site)] (-> (slice u8))
+  (let [named (if (= (len (.binder site)) 0)
+                  "storage of its own"
+                  (primitive/code-str "its storage `" (.binder site) "`"))]
+    (cond (!= (item-binder item) (.binder site))
+            (primitive/code-str named
+                                " has what "
+                                (if (= (len (item-binder item)) 0)
+                                    "storage bound to no name"
+                                    (primitive/code-str "`" (item-binder item) "`"))
+                                " had")
+          (not (item-used? item))
+            (primitive/code-str named " has what it had before an edit took it out")
+          :else "")))
+
 ;;; Whether one of ITEMS the last definition used, and no site has, is bound to
 ;;; BINDER.
 (defn binder-left? [(items Code) (taken (ptr (ArrayList i64))) (binder (slice u8))] (-> bool)
@@ -9817,7 +9840,14 @@
                   (for [s 0 (len sites)]
                     (let [site (get sites s)]
                       (if (>= (.item site) 0)
-                          (name-site! (mut sites) s (primitive/code-nth (primitive/code-nth items (.item site)) 0))
+                          (let [item (primitive/code-nth items (.item site))
+                                said (carried-why item site)]
+                            (name-site! (mut sites) s (primitive/code-nth item 0))
+                            (when (> (len said) 0)
+                              (primitive/code-list-push! (.report t)
+                                                         `(carried ~(primitive/code-nth source 1) ~(literal said)))
+                              0)
+                            0)
                           (let [named (storage-name module (primitive/code-nth source 1) owner (.binder site) generic (field t made))]
                             (name-site! (mut sites) s named)
                             (when (> (len (.why site)) 0)

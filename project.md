@@ -343,7 +343,10 @@ and each of its instances is built again.
   When the function is defined again, its storage is told by the name it is bound
   to with `let` and its type (`matched!`); bound to another name or to none, by
   its place among as many of its type. Where live cannot tell, or the type is
-  another, it starts anew, and the reply says `(reset f "…")`. What it starts with
+  another, it starts anew, and the reply says `(reset f "…")`. Where it has what
+  storage of another name had, or what it had before an earlier edit took it out,
+  the reply says `(carried f "…")` (research round 65): nothing tells a name that
+  is another from other storage that came as the first went. What it starts with
   is read once: another value there is no edit to what it holds. An initializer
   that no longer is of the type pauses the function, and what the storage held is
   carried all the same. Storage a definition no longer asks for is kept, for when

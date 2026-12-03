@@ -1,0 +1,10 @@
+(module unexpanded-argument)
+(import "show")
+(import "coil.primitive" :as primitive)
+
+(defn ten [(n Code)] (-> Code) `(let [x ~n] (+ x 1)))
+(defn f [] (-> i64)
+  (+ (+ (ten 1) (ten 2))
+     (+ 0 (ten 10) (ten 20))
+     (let [(mut t) 0] (for [i 0 3] (set! t i)) (load t))))
+(defn main [] (-> i64) (println "{}" (f)) 0)
