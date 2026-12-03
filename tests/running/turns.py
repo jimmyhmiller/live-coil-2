@@ -13,6 +13,9 @@ The program's loop holds the struct and waits on `ev`, which lacks `od`.
   to wait.
 - One that waits for its turn is told so, and can be interrupted there; edits
   land in the order they came, the one interrupted left out.
+- A client that goes away as its edit waits, or waits for its turn, holds nobody
+  up; and of edits interrupted as the turn passes, each landed or did not, as it
+  was answered.
 - A save that gives a function other types, with what its old version lacked put
   back, lands with a thread parked on that version, which goes on; one that leaves
   the thread where it is says so, as an eval does.
@@ -282,6 +285,45 @@ def main() -> int:
         p.turning(True)
         said = (p.ask(op="sync").wait(20) or {}).get("value", "")
         p.check("and leaves nothing to send", said == "()", said)
+
+    with Program("clients that go away", HOLDS) as p:
+        p.parks()
+        first = p.ask(op="eval", ns="app", code=DOG2)
+        p.check("the first waits for the loop", first.waits(), (first.reply, first.told))
+        queued = [p.ask(op="eval", ns="app", code=f"(defn gone{k} [] (-> i64) {k})") for k in range(3)]
+        saved = p.ask(op="sync")
+        time.sleep(1.5)
+        # one that waits for its turn, the one that waits for the loop, and a sync
+        for r in (queued[1], first, saved):
+            r.client.close()
+        time.sleep(0.3)
+        p.check("the program goes on", p.process.poll() is None and p.value("(+ 1 2)") == "3", p.errors.read_text()[-300:])
+        p.value(OD)
+        said = [(r.wait(15) or {}).get("value") for r in (queued[0], queued[2])]
+        p.check("those that stayed are answered", said == ["((defined gone0))", "((defined gone2))"], said)
+        p.turning(True)
+        p.check("and an edit after them lands", p.value("(defn after [] (-> i64) 1)") == "((defined after))", "")
+        got = [p.value("(gone1)"), p.value("(age)")]
+        p.check("what the others sent landed in its turn", got == ["1", "3"], got)
+        p.check("the program says nothing is wrong", "panic" not in p.errors.read_text(), p.errors.read_text()[-300:])
+
+    with Program("many that are interrupted as the turn passes", FREE) as p:
+        wrong = []
+        for k in range(40):
+            asked = [p.ask(op="eval", ns="app", code=f"(defn many{n} [] (-> i64) {k})") for n in range(6)]
+            time.sleep((k % 8) * 0.004)
+            for n in (1, 3, 4):
+                asked[n].interrupt(True)
+            for n, r in enumerate(asked):
+                said = r.wait(20)
+                if said is None or ("value" not in said and "interrupted" not in said.get("status", [])):
+                    wrong.append((k, n, said))
+                elif "value" in said and p.value(f"(many{n})") != str(k):
+                    wrong.append((k, n, said, p.value(f"(many{n})")))
+                elif "value" not in said and p.value(f"(many{n})") == str(k):
+                    wrong.append((k, n, said, "landed"))
+        p.check("240 edits, each landed or stopped as it was answered", not wrong, wrong[:4])
+        p.check("and the turn is free after them", p.value("(defn after [] (-> i64) 1)") == "((defined after))", "")
 
     print(f"turns: {len(failures)} failed")
     return 1 if failures else 0
