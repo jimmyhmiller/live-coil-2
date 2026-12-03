@@ -359,6 +359,11 @@ and each of its instances is built again.
   is compiled again. A method an edit sends as the program has it, with an impl of
   which another changed, is compiled again by what the edit changes besides
   (`sent-as-it-is?`).
+- A value that owns something (its type has `Drop`) is the program's to drop: live
+  borrows a global, by `(ref Self)` in `live.rt/Root`, and moves what it holds as
+  bytes, so an edit drops none (research round 67). At the prompt a global, a field of
+  one (`(.d held)`), and what a pointer points at are lent to what prints them
+  (`lending`); any other expression owns its value, which is dropped once it is shown.
 - What live keeps of a generic for each instance, its cell's accessor and those of
   the storage it owns, is bounded as the generic is. An edit to a trait declares
   those bounded by it again, of the same name, for which Coil keeps each instance's

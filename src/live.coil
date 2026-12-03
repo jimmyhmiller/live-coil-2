@@ -64,6 +64,7 @@
         show-debug
         null?
         deref
+        pointer-in
         shown
         show-more
         show-address
@@ -349,17 +350,20 @@
 (defn show-text [(out (ptr StrBuf)) (text (slice u8))] (-> i64)
   (rt/show-text out text))
 
-(defn show-display [(T Display)] [(out (ptr StrBuf)) (value T)] (-> i64)
+(defn show-display [(T Display)] [(out (ptr StrBuf)) (value (ref T))] (-> i64)
   (rt/show-display out value))
 
-(defn show-debug [(T Debug)] [(out (ptr StrBuf)) (value T)] (-> i64)
+(defn show-debug [(T Debug)] [(out (ptr StrBuf)) (value (ref T))] (-> i64)
   (rt/show-debug out value))
 
 (defn null? [T] [(p (ptr T))] (-> bool)
   (rt/null? p))
 
-(defn deref [T] [(p (ptr T))] (-> T)
+(defn deref [T] [(p (ptr T))] (-> (ref T))
   (rt/deref p))
+
+(defn pointer-in [T] [(p (ref (ptr T)))] (-> (ptr T))
+  (primitive/load p))
 
 ;;; How many of a list's N elements a printer writes, at most LIMIT (a
 ;;; negative LIMIT, all), and how many it left out, after them.
@@ -1786,6 +1790,71 @@
               (when (value-of? l (primitive/code-nth returned i) module names) (set! found true) 0)))
           0)))
     (load found)))
+
+;;; Whether F is what the server sends of an expression.
+(defn expression-form? [(f Code)] (-> bool)
+  (and (primitive/code-list? f)
+       (> (primitive/code-count f) 2)
+       (or (primitive/code-eq (primitive/code-nth f 0) `live/expression-printer)
+           (primitive/code-eq (primitive/code-nth f 0) `live/expression-into))))
+
+;;; F, what the server sends of an expression (`expression-printer`,
+;;; `expression-into`), with the expression lent to what prints it when it is a
+;;; global, or a field of one: the program goes on having what it holds, which may
+;;; own something, and is not the expression's to take (research round 67).
+(defn lending [(l (ptr Lowering)) (f Code)] (-> Code)
+  (let [last (- (primitive/code-count f) 1)
+        out (primitive/code-list-new)
+        x (primitive/code-nth f last)]
+    (for [i 0 last] (primitive/code-list-push! out (primitive/code-nth f i)))
+    (primitive/code-list-push! out
+                               (cond (global-place? l x) (lent-place x)
+                                     ; `(let [live--v EXPRESSION …] …)`
+                                     (and (primitive/code-list? x)
+                                          (> (primitive/code-count x) 2)
+                                          (primitive/code-vector? (primitive/code-nth x 1))
+                                          (> (primitive/code-count (primitive/code-nth x 1)) 1)
+                                          (global-place? l (primitive/code-nth (primitive/code-nth x 1) 1)))
+                                       (let [bound (primitive/code-nth x 1)]
+                                         `(~(primitive/code-nth x 0)
+                                            [~(primitive/code-nth bound 0)
+                                             ~(lent-place (primitive/code-nth bound 1))
+                                             ~@(reload/rr-body bound 2 (primitive/code-count bound))]
+                                            ~@(reload/rr-body x 2 (primitive/code-count x))))
+                                     :else x))
+    (primitive/code-list-like f (primitive/code-list-done out))))
+
+;;; X, a `global-place?`, lent: what it is a field of as well, which reading the
+;;; field would take otherwise.
+(defn lent-place [(x Code)] (-> Code)
+  (if (primitive/code-sym? x)
+      `(rt/lent ~x)
+      `(rt/lent ~(primitive/code-list-like x `(~(primitive/code-nth x 0) ~(lent-place (primitive/code-nth x 1)))))))
+
+;;; Whether X, an expression of L's module, is a global of the program's, or a field
+;;; of one, `(.field X)`.
+(defn global-place? [(l (ptr Lowering)) (x Code)] (-> bool)
+  (cond (primitive/code-sym? x)
+          (let [all (records-list (.roots l))
+                text (primitive/code-source x)
+                (mut found) false]
+            (for [i 0 (primitive/code-count all)]
+              (let [r (primitive/code-nth all i)]
+                (when (and (not (load found))
+                           (not (const-form? (primitive/code-nth r 3)))
+                           (denotes? l
+                                     (.module l)
+                                     text
+                                     (primitive/code-source (qualified (primitive/code-nth r 0) (primitive/code-nth r 1)))))
+                  (set! found true)
+                  0)))
+            (load found))
+        (and (primitive/code-list? x)
+             (= (primitive/code-count x) 2)
+             (primitive/code-sym? (primitive/code-nth x 0))
+             (starts-with (primitive/code-source (primitive/code-nth x 0)) "."))
+          (global-place? l (primitive/code-nth x 1))
+        :else false))
 
 ;;; Whether an edit calls E, a live function or method, as it lands, with the
 ;;; compiler in its hands: what makes a trait object again, and what an impl of
@@ -6705,6 +6774,8 @@
               (global-form? f) (lower-global! (mut l) entries f)
               (const-form? f) (lower-const! (mut l) entries f)
               (or (member-form? f `live/init) (member-form? f `live/becomes)) 0
+              (expression-form? f)
+                (do (primitive/code-list-push! (.out l) (lending (mut l) f)) 0)
               (eager-form? f) 0
               (deferred-form? f) (lower-deferred! (mut l) entries f)
               ; a closure's record is kept, and compiles to nothing: one sent
@@ -8279,8 +8350,11 @@
 
 ;;; Source that writes X, an expression of type T0, DEPTH levels into what the
 ;;; value printed holds.
-(defn printer! [(b (ptr StrBuf)) (t0 Code) (x (slice u8)) (depth i64)] (-> i64)
-  (let [t (if (or (printer-head? t0 "mut") (printer-head? t0 "ref")) (primitive/code-nth t0 1) t0)
+(defn printer! [(b (ptr StrBuf)) (t0 Code) (x0 (slice u8)) (depth i64)] (-> i64)
+  (let [lent (or (printer-head? t0 "mut") (printer-head? t0 "ref"))
+        t (if lent (primitive/code-nth t0 1) t0)
+        ; a pointer lent is read: it is what it points at that is looked at
+        x (if (and lent (printer-head? t "ptr")) (primitive/code-str "(live/pointer-in " x0 ")") x0)
         a (malloc-allocator)]
     ; the value itself as `{}` shows it; what it holds as `{:?}`, which
     ; quotes text, when it can
