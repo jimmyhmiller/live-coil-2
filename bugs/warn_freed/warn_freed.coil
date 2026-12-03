@@ -1,0 +1,21 @@
+(module warn-freed)
+(import "coil.alloc" :as alloc :use [malloc-allocator])
+(import "coil.primitive" :as primitive)
+(import "coil.str" :use *)
+(import "coil.slice" :use *)
+
+; a checker that builds its warning in a buffer, and frees the buffer once it has warned
+(defn warns [(modules Code)] (-> Code)
+  (for [i 0 (primitive/code-count modules)]
+    (let [m (primitive/code-nth modules i)]
+      (when (= (primitive/code-source (primitive/code-nth m 0)) "warn-freed")
+        (let [(mut b) (StrBuf::new (malloc-allocator))]
+          (push-str! (mut b) "the message this checker built, all of it as it was written")
+          (primitive/warn (primitive/code-nth m 1) (str (load b)))
+          (free! (mut b))
+          0)
+        0)))
+  `0)
+(checker warns)
+
+(defn main [] (-> i64) 0)
