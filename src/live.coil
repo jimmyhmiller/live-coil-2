@@ -687,24 +687,33 @@
        (= (primitive/code-count (primitive/code-nth f 4)) 1)
        (primitive/code-eq (primitive/code-nth (primitive/code-nth f 4) 0) `live/commit-fix)))
 
+;;; What F, a definition of KEY in MODULE, wakes when it is in its cell: `(KEY)`
+;;; when KEY is paused (HANDLED has `paused KEY` for each, `lower-modules`), or
+;;; the version it had with F's types (`version-key`) when that is; or `()`.
+(defn paused-key [(handled (HashMap (slice u8) i64)) (module Code) (key Code) (f Code)] (-> Code)
+  (let [version (version-key key f)]
+    (cond (match (get handled (primitive/code-str "paused " (key-of module version))) (Some [_] true) (None [] false))
+            `(~version)
+          (match (get handled (primitive/code-str "paused " (key-of module key))) (Some [_] true) (None [] false))
+            `(~key)
+          :else `())))
+
 ;;; Whether F, a form of the module M an edit writes, defines a paused function
 ;;; again (HANDLED has `paused KEY` for each, `lower-modules`): a live function,
 ;;; or an impl one of whose methods is paused, which lands whole.
 (defn fix-form? [(m Code) (f Code) (handled (ptr (HashMap (slice u8) i64)))] (-> bool)
   (or (and (live-defn? f)
-           (match (get (load handled)
-                       (primitive/code-str "paused " (key-of (primitive/code-nth m 0) (primitive/code-nth f 1))))
-             (Some [_] true)
-             (None [] false)))
+           (> (primitive/code-count (paused-key (load handled) (primitive/code-nth m 0) (primitive/code-nth f 1) f)) 0))
       (and (impl-form? f)
            (let [(mut any) false]
              (for [j (impl-methods-at f) (primitive/code-count f)]
-               (when (match (get (load handled)
-                                 (primitive/code-str "paused "
-                                                     (key-of (primitive/code-nth m 0)
-                                                             (method-key f (primitive/code-nth (primitive/code-nth f j) 0)))))
-                       (Some [_] true)
-                       (None [] false))
+               (when (and (method-form? (primitive/code-nth f j))
+                          (> (primitive/code-count
+                               (paused-key (load handled)
+                                           (primitive/code-nth m 0)
+                                           (method-key f (primitive/code-nth (primitive/code-nth f j) 0))
+                                           (method-definition f (primitive/code-nth f j))))
+                             0))
                  (set! any true)
                  0))
              (load any)))))
@@ -909,6 +918,64 @@
   `(~@(type-parameters f) ~(primitive/code-nth f (params-at f))
       ~(primitive/code-nth f (+ (params-at f) 1))))
 
+;;; The types of F's signature as text, `[i64 (ptr P)] (-> i64)`: what a call
+;;; compiled for it passes and is answered, whatever its parameters are called.
+(defn types-text [(f Code)] (-> (slice u8))
+  (let [types (primitive/code-list-new)
+        params (primitive/code-nth f (params-at f))]
+    (for [i 0 (primitive/code-count params)]
+      (let [p (primitive/code-nth params i)]
+        (primitive/code-list-push! types
+                                   (if (and (primitive/code-list? p) (= (primitive/code-count p) 2))
+                                       (primitive/code-nth p 1)
+                                       p))))
+    (primitive/code-str (if (generic? f)
+                            (primitive/code-str (primitive/code-source (primitive/code-nth f (header-end f))) " ")
+                            "")
+                        "["
+                        (joined-types (primitive/code-list-done types))
+                        "] "
+                        (primitive/code-source (primitive/code-nth f (+ (params-at f) 1))))))
+
+(defn joined-types [(types Code)] (-> (slice u8))
+  (let [(mut text) ""]
+    (for [i 0 (primitive/code-count types)]
+      (set! text (primitive/code-str (load text)
+                                     (if (= i 0) "" " ")
+                                     (primitive/code-source (primitive/code-nth types i)))))
+    (load text)))
+
+; ---- versions a name had ---------------------------------------------------------
+; A function deleted, or given other types, is still called by what live does
+; not compile again: a `defn*` that was compiled against it, and a function
+; value made of it. Each call reaches the newest code the function had with the
+; types it was compiled for (coexist §18.2). So the version stays an entry,
+; under a key that says its types (`say as [i64] (-> i64)`): an edit that
+; lays out anew what it reads compiles it again, as it does the program's
+; functions, and a definition of the name with those types takes its cell back.
+; There is one for each signature a name has had, however often it is edited.
+
+;;; The key of the version of the function or method KEY whose definition is F.
+(defn version-key [(key Code) (f Code)] (-> Code)
+  (primitive/syntax->datum (primitive/code-symbol key (primitive/code-str " as " (types-text f)))))
+
+;;; Whether E is a version its name had, and not what it names now.
+(defn version? [(e Code)] (-> bool)
+  (> (primitive/code-count e) 6))
+
+;;; What calls the version E, by name, as it was when the name left it: a
+;;; `defn*`, or the key of another version (`callers-kept`).
+(defn version-callers [(e Code)] (-> Code)
+  (if (version? e) (primitive/code-nth e 6) `()))
+
+;;; E as it is kept once its name leaves it, CALLERS what still calls it.
+(defn version-of [(e Code) (callers Code)] (-> Code)
+  `(~(entry-module e) ~(version-key (entry-name e) (entry-source e)) ~(entry-implementation e)
+      ~(entry-signature e)
+      ~(entry-source e)
+      ~(entry-cell e)
+      ~callers))
+
 ;;; F's parameters as a function that only passes them on declares them: each
 ;;; one a name and its type. A parameter F binds by a pattern keeps the name
 ;;; the pattern gives the whole value (`(as NAME …)`), or gets a name of its
@@ -1049,20 +1116,26 @@
     (primitive/code-list-done out)))
 
 ;;; The keys of the live functions and methods M defines or deletes in this
-;;; submission: what it does not also check again as dependents.
+;;; submission, and of the version of each it defines (`version-key`): what it does not also check again as dependents.
 (defn submitted-keys [(m Code)] (-> Code)
   (let [out (primitive/code-list-new)]
     (for [i 1 (primitive/code-count m)]
       (let [f (primitive/code-nth m i)]
-        (cond (or (live-defn? f) (delete-form? f))
+        (cond (delete-form? f)
                 (do (primitive/code-list-push! out (primitive/code-nth f 1)) 0)
+              (live-defn? f)
+                (do
+                  (primitive/code-list-push! out (primitive/code-nth f 1))
+                  (primitive/code-list-push! out (version-key (primitive/code-nth f 1) f))
+                  0)
               (impl-form? f)
                 (for [k (impl-methods-at f) (primitive/code-count f)]
-                  (primitive/code-list-push! out
-                                             (method-key f
-                                                         (primitive/code-nth (primitive/code-nth f
-                                                                                                 k)
-                                                                             0))))
+                  (let [method (primitive/code-nth f k)
+                        key (method-key f (primitive/code-nth method 0))]
+                    (primitive/code-list-push! out key)
+                    (when (method-form? method)
+                      (primitive/code-list-push! out (version-key key (method-definition f method)))
+                      0)))
               :else 0)))
     (primitive/code-list-done out)))
 
@@ -1500,6 +1573,133 @@
                            (names (ptr (ArrayList (slice u8))))] (-> i64)
   (recheck-entries! l entries (dependent-entries entries target) self names))
 
+;;; As `recheck-dependents!`, of TARGET, a name that is deleted or is given
+;;; other types. What a name has left (`version?`), or leaves in this edit, is
+;;; not checked again: it goes on calling TARGET as it was, which is kept too.
+(defn recheck-callers! [(l (ptr Lowering)) (entries (ptr Table)) (target Code) (self Code)] (-> i64)
+  (let [dependents (dependent-entries entries target)
+        out (primitive/code-list-new)]
+    (for [i 0 (primitive/code-count dependents)]
+      (let [e (primitive/code-nth dependents i)]
+        (unless (or (version? e) (leaving? l e)) (primitive/code-list-push! out e) 0)))
+    (recheck-entries! l entries (primitive/code-list-done out) self (no-types))))
+
+;;; Whether this edit deletes E, or gives its name other types.
+(defn leaving? [(l (ptr Lowering)) (e Code)] (-> bool)
+  (and (not (version? e))
+       (submits-in? (.submitted l) (entry-module e) (entry-name e))
+       (not (submits-in? (.submitted l) (entry-module e) (version-key (entry-name e) (entry-source e))))))
+
+;;; Whether this edit defines what E is: the same name with the same types.
+(defn redefined-here? [(l (ptr Lowering)) (e Code)] (-> bool)
+  (submits-in? (.submitted l)
+               (entry-module e)
+               (if (version? e) (entry-name e) (version-key (entry-name e) (entry-source e)))))
+
+;;; Whether E's parameters or what it returns hold a value, and not a pointer
+;;; to one, of one of the types NAMES, which this edit lays out anew.
+(defn passes-values? [(l (ptr Lowering)) (e Code) (names (ptr (ArrayList (slice u8))))] (-> bool)
+  (let [f (entry-source e)
+        params (primitive/code-nth f (params-at f))
+        returned (primitive/code-nth f (+ (params-at f) 1))
+        (mut found) false]
+    (for [i 0 (primitive/code-count params)]
+      (let [p (primitive/code-nth params i)]
+        (when (and (primitive/code-list? p)
+                   (= (primitive/code-count p) 2)
+                   (value-of? l (primitive/code-nth p 1) (entry-module e) names))
+          (set! found true)
+          0)))
+    (for [i 1 (primitive/code-count returned)]
+      (when (value-of? l (primitive/code-nth returned i) (entry-module e) names) (set! found true) 0))
+    (load found)))
+
+(defn value-of? [(l (ptr Lowering)) (type Code) (module Code) (names (ptr (ArrayList (slice u8))))] (-> bool)
+  (and (> (len (load names)) 0)
+       (not (and (primitive/code-list? type)
+                 (> (primitive/code-count type) 0)
+                 (let [head (primitive/code-source (primitive/code-nth type 0))]
+                   (or (= head "ptr") (= head "ref") (= head "mut") (= head "slice") (= head "fnptr")))))
+       (mentions-types? l type module names)))
+
+;;; The name of E's function leaves it: it is kept as a version it had, and
+;;; CALLERS (`callers-kept`) is what still calls it. One that is paused is
+;;; checked again as that version, whose pause it is from now on.
+(defn leave! [(l (ptr Lowering)) (entries (ptr Table)) (e Code) (callers Code)] (-> i64)
+  (let [kept (version-of e callers)]
+    (entries-put! entries (entry-module e) (entry-name e) `())
+    (entries-put! entries (entry-module e) (entry-name kept) kept)
+    (when (match (get (load (.handled l)) (primitive/code-str "paused " (key-of (entry-module e) (entry-name e))))
+            (Some [_] true)
+            (None [] false))
+      (recheck-entries! l entries `(~kept) (entry-name e) (no-types))
+      0)
+    0))
+
+;;; What goes on calling TARGET, as the compiler names a function that is
+;;; deleted or given other types: each `defn*` that calls it, and each version
+;;; a name had or leaves in this edit, by its key with its module before it.
+(defn callers-kept [(l (ptr Lowering)) (entries (ptr Table)) (target Code)] (-> Code)
+  (let [out (primitive/code-list-new)
+        dependents (dependent-entries entries target)
+        owners
+          (match (meta/dependents target)
+            (primitive/Answer [records] records)
+            (primitive/NotInProgram [] `())
+            (primitive/NoProgram [] `()))]
+    (for [i 0 (primitive/code-count dependents)]
+      (let [e (primitive/code-nth dependents i)]
+        (cond (version? e)
+                (do (primitive/code-list-push! out (qualified (entry-module e) (entry-name e))) 0)
+              (leaving? l e)
+                (do (primitive/code-list-push! out
+                                               (qualified (entry-module e) (version-key (entry-name e) (entry-source e))))
+                    0)
+              :else 0)))
+    (for [i 0 (primitive/code-count owners)]
+      (let [owner (primitive/code-nth (primitive/code-nth owners i) 0)]
+        (when (fixed-function? l entries owner)
+          (primitive/code-list-push! out
+                                     (primitive/syntax->datum (primitive/code-symbol (primitive/code-source owner))))
+          0)))
+    (primitive/code-list-done out)))
+
+;;; The `defn*` that still calls E, a version a name had, itself or through
+;;; another version; "" when none does, and only a function value can reach it.
+(defn still-called-by [(t (ptr Table)) (e Code)] (-> (slice u8))
+  (let [(mut queue) (ArrayList::new [Code] (malloc-allocator))
+        (mut seen) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))
+        (mut at) 0
+        (mut found) ""]
+    (push! (mut queue) e)
+    (loop
+      (if (or (> (len (load found)) 0) (>= (load at) (len queue)))
+          (break)
+          (let [callers (version-callers (get queue (load at)))]
+            (set! at (+ (load at) 1))
+            (for [i 0 (primitive/code-count callers)]
+              (let [name (primitive/code-source (primitive/code-nth callers i))]
+                (when (match (get seen name) (Some [_] false) (None [] true))
+                  (set! (mut seen) name 1)
+                  (let [(mut version) false]
+                    (for [k 0 (len (.items t))]
+                      (let [v (get (.items t) k)]
+                        (when (and (entry? v)
+                                   (version? v)
+                                   (= (primitive/code-source (qualified (entry-module v) (entry-name v))) name))
+                          (push! (mut queue) v)
+                          (set! version true)
+                          0)))
+                    ; a version since taken back, or the `defn*` itself
+                    (when (and (not (load version)) (= (len (load found)) 0)
+                               (match (find name " as ") (Some [_] false) (None [] true)))
+                      (set! found name)
+                      0))
+                  0))))))
+    (free! (mut queue))
+    (free! (mut seen))
+    (load found)))
+
 ;;; Add DEPENDENTS, entries of the table, to the submission again from their
 ;;; accepted source, as `recheck-dependents!` says.
 (defn recheck-entries! [(l (ptr Lowering))
@@ -1513,11 +1713,14 @@
             key (entry-name e)
             home (same-text? (entry-module e) (.module l))]
         (unless (or (and home (same-text? key self))
-                    (submits-in? (.submitted l) (entry-module e) key)
+                    (redefined-here? l e)
                     (handled! l (entry-module e) key))
           (let [source (entry-source e)
                 implementation (implementation-name (primitive/code-nth source 1))
-                later (defer? l)
+                ; what its name has left, or leaves in this edit, has no stub
+                ; of the name's, and is not compiled later, as what the name is
+                old (or (version? e) (leaving? l e))
+                later (and (not old) (defer? l))
                 ; Every dependent is checked by this edit, so that what it
                 ; pauses is in its reply (A1); one left for later is then
                 ; compiled as a thunk only (`pause`), and its body when called.
@@ -1528,7 +1731,7 @@
                   (primitive/code-list-push! (.out l)
                                              `(retire-defn ~(entry-implementation e)))
                   (primitive/code-list-push! (.out l) compiled)
-                  (when (restub? l e names)
+                  (when (and (not old) (restub? l e names))
                     (primitive/code-list-push! (.out l) `(retire-defn ~key))
                     (primitive/code-list-push! (.out l) (stub-of (.checked l) (entry-cell e) source))
                     0)
@@ -1539,7 +1742,7 @@
                   (primitive/code-list-push! (.out there)
                                              `(retire-defn ~(entry-implementation e)))
                   (primitive/code-list-push! (.out there) compiled)
-                  (when (restub? l e names)
+                  (when (and (not old) (restub? l e names))
                     (primitive/code-list-push! (.out there) `(retire-defn ~key))
                     (primitive/code-list-push! (.out there)
                                                (stub-of (.checked there) (entry-cell e) source))
@@ -1548,10 +1751,17 @@
                   (there-done! l (mut there) (primitive/code-nth source 1))))
             ; what calls a function whose stub is compiled again passes it
             ; values laid out the old way
-            (when (restub? l e names)
+            (when (and (not old) (restub? l e names))
               (recheck-dependents! l entries (qualified (entry-module e) key) key names)
               0)
             (cond
+              (and old (passes-values? l e names))
+                ; what calls it passes or takes values as they were
+                (primitive/code-list-push! (.recheck l)
+                                           `(~(entry-module e) ~implementation ~key
+                                               (reordered (~(primitive/code-nth `(~(primitive/code-str "what still calls `"
+                                                                                                     (primitive/code-source (primitive/code-nth source 1))
+                                                                                                     "` as it was passes it, or is answered, a value this edit lays out anew")) 0)))))
               (> (len (reordered-why l entries e)) 0)
                 ; written for fields in the order they had: paused
                 (primitive/code-list-push! (.recheck l)
@@ -1577,7 +1787,8 @@
                           `(~(entry-module e) ~key ~implementation
                               ~(entry-signature e)
                               ~source
-                              ~(entry-cell e)))
+                              ~(entry-cell e)
+                              ~@(reload/rr-body e 6 (primitive/code-count e))))
             0)))))
   0)
 
@@ -1609,23 +1820,43 @@
                               `(~module ~name ~implementation ~signature ~f
                                   ~(entry-cell known)))
           0)
-        (let [cell (numbered name "--cell")]
-          ; Another signature is another stub and another cell. Code compiled
-          ; against the old ones keeps them, and what they hold: the old
-          ; implementation stays, as a function value of the old type calls it
-          ; through the old cell (`fnptr-of` is the stub). Only its name goes
-          ; out of use; its code is not given back.
+        (let [; its parameters have other names, and its types are what they
+              ; were: what calls it as it was goes on calling it
+              renamed (and (entry? known) (= (types-text (entry-source known)) (types-text f)))
+              ; a version the name had with these types: its cell is this
+              ; one's, for what calls it still
+              version (entry-of entries module (version-key name f))
+              cell (cond renamed (entry-cell known)
+                         (entry? version) (entry-cell version)
+                         :else (numbered name "--cell"))]
+          ; Another signature is another stub, and other types another cell.
+          ; Code compiled against the old ones keeps them, and what they hold:
+          ; the old implementation stays, as a `defn*`, or a function value of
+          ; the old type, calls it through the old cell (`fnptr-of` is the
+          ; stub), and is kept as a version the name had.
           (when (entry? known)
             (primitive/code-list-push! (.out l) `(retire-defn ~name))
-            (recheck-dependents! l entries (qualified module name) name (no-types))
-            0)
-          (primitive/code-list-push! (.out l)
-                                     (cell-of cell implementation f))
-          (primitive/code-list-push! (.out l) (stub-of (.checked l) cell f))
-          (when (entry? known)
-            (push! (.retyped l) (primitive/code-source (qualified module name)))
+            (recheck-callers! l entries (qualified module name) name)
             (constants-again-of! l entries name (qualified module name) (no-types) true)
+            (unless renamed
+              (push! (.retyped l) (primitive/code-source (qualified module name)))
+              ; as the edit has compiled it again, if it has
+              (leave! l entries (entry-of entries module name)
+                      (callers-kept l entries (qualified module name)))
+              0)
             0)
+          (cond renamed
+                  (do
+                    (primitive/code-list-push! (.out l) `(retire-defn ~(entry-implementation known)))
+                    (install! l cell implementation f))
+                (entry? version)
+                  (do
+                    (primitive/code-list-push! (.out l) `(retire-defn ~(entry-implementation version)))
+                    (entries-put! entries module (entry-name version) `())
+                    (install! l cell implementation f))
+                :else
+                  (do (primitive/code-list-push! (.out l) (cell-of cell implementation f)) 0))
+          (primitive/code-list-push! (.out l) (stub-of (.checked l) cell f))
           ; defined again after an edit deleted it: what that paused is
           ; checked again (research round 34)
           (unless (entry? known) (readers-again! l entries name) 0)
@@ -1681,17 +1912,16 @@
           0)
           :else
         (do
-          ; the name goes; the implementation the cell holds stays, as a
-          ; function value made before calls it through the cell
+          ; the name goes; the implementation the cell holds stays, as a `defn*`
+          ; compiled against it, or a function value made before, calls it
+          ; through the cell
           (primitive/code-list-push! (.out l) `(retire-defn ~name))
-          (recheck-dependents! l
-                               entries
-                               (qualified (.module l) name)
-                               name
-                               (no-types))
+          (recheck-callers! l entries (qualified (.module l) name) name)
           (primitive/code-list-push! (.report l) `(deleted ~name))
           (deleted! l name "defn")
-          (entries-put! entries (.module l) name `())
+          ; as the edit has compiled it again, if it has
+          (leave! l entries (entry-of entries (.module l) name)
+                  (callers-kept l entries (qualified (.module l) name)))
           0)))
   0)
 
@@ -1708,7 +1938,7 @@
       (for [i 0 (primitive/code-count paused)]
         (let [p (primitive/code-nth paused i)
               e (entry-of entries (primitive/code-nth p 0) (primitive/code-nth p 1))]
-          (when (entry? e) (primitive/code-list-push! again e) 0)))
+          (when (and (entry? e) (not (leaving? l e))) (primitive/code-list-push! again e) 0)))
       (recheck-entries! l entries (primitive/code-list-done again) name (no-types)))
     0)
   0)
@@ -1789,7 +2019,7 @@
       (deleted! l name (if constant "const" "def"))
       (when constant (settled! l name) 0)
       (records-put! (.roots l) key `())
-      (recheck-dependents! l entries target name (no-types))
+      (recheck-callers! l entries target name)
       (recheck-through-fixed! l entries target name (no-types))
       (primitive/code-list-push! (.report l) `(deleted ~name))
       0)
@@ -1898,19 +2128,16 @@
               (set! kept true)
               0))
           (unless (load kept)
-            (primitive/code-list-push! (.out l)
-                                       `(retire-defn ~(entry-implementation e)))
-            (let [target (method-target f name)]
-              (when (> (primitive/code-count target) 0)
-                (recheck-dependents! l
-                                     entries
-                                     (primitive/code-nth target 0)
-                                     (entry-name e)
-                                     (no-types))
-                0))
+            (let [target (method-target f name)
+                  found (> (primitive/code-count target) 0)]
+              (when found
+                (recheck-callers! l entries (primitive/code-nth target 0) (entry-name e))
+                0)
+              ; kept, as a function deleted is
+              (leave! l entries (entry-of entries module (entry-name e))
+                      (if found (callers-kept l entries (primitive/code-nth target 0)) `())))
             (primitive/code-list-push! (.report l) `(deleted ~name))
             (deleted! l (entry-name e) "method")
-            (entries-put! entries module (entry-name e) `())
             0)))
       0)
     (for [k first (primitive/code-count f)]
@@ -1926,7 +2153,14 @@
                   implementation (implementation-name name)
                   e (entry-of entries module key)
                   same (and (entry? e) (same-text? (entry-signature e) signature))
-                  cell (if same (entry-cell e) (method-cell-name l name))
+                  ; other names for its parameters, and the types it had
+                  renamed (and (entry? e) (not same)
+                               (= (types-text (entry-source e)) (types-text definition)))
+                  ; a version the method had with these types (`version?`)
+                  version (if (or same renamed) `() (entry-of entries module (version-key key definition)))
+                  cell (cond (or same renamed) (entry-cell e)
+                             (entry? version) (entry-cell version)
+                             :else (method-cell-name l name))
                   ; compiled again already by this edit, as what uses another
                   ; type it changes: the impl declared again takes that
                   done (or (and (handled! l module key) (and again same))
@@ -1945,7 +2179,7 @@
               (unless done
                 (primitive/code-list-push! (.out l)
                                            (implementation-of implementation definition))
-                (when (entry? e)
+                (when (or same renamed)
                   (primitive/code-list-push! (.out l)
                                              `(retire-defn ~(entry-implementation e)))
                   0)
@@ -1964,22 +2198,33 @@
                   :else
                   (do
                     (when (entry? e)
-                      (let [target (method-target f name)]
-                        (when (> (primitive/code-count target) 0)
-                          (recheck-dependents! l
-                                               entries
-                                               (primitive/code-nth target 0)
-                                               key
-                                               (no-types))
+                      (let [target (method-target f name)
+                            found (> (primitive/code-count target) 0)]
+                        (when found
+                          (recheck-callers! l entries (primitive/code-nth target 0) key)
+                          0)
+                        (unless renamed
+                          (leave! l entries (entry-of entries module key)
+                                  (if found (callers-kept l entries (primitive/code-nth target 0)) `()))
                           0))
                       0)
-                    (primitive/code-list-push! (.out l)
-                                               (cell-of cell
-                                                        implementation
-                                                        definition))
-                    (primitive/code-list-push! (.out l)
-                                               (method-type cell definition))
-                    (when (entry? e)
+                    (cond renamed (install! l cell implementation definition)
+                          (entry? version)
+                            (do
+                              (primitive/code-list-push! (.out l)
+                                                         `(retire-defn ~(entry-implementation version)))
+                              (entries-put! entries module (entry-name version) `())
+                              (install! l cell implementation definition))
+                          :else
+                            (do
+                              (primitive/code-list-push! (.out l)
+                                                         (cell-of cell
+                                                                  implementation
+                                                                  definition))
+                              (primitive/code-list-push! (.out l)
+                                                         (method-type cell definition))
+                              0))
+                    (when (and (entry? e) (not renamed))
                       (push! (.retyped l) (primitive/code-source (qualified module key)))
                       0)
                     (unless (again-name? name)
@@ -3992,12 +4237,40 @@
                 (set! at (get (.same-spelling t) (load at))))))
     (load found)))
 
+;;; Whether OWNER, a definition as the compiler answers it, is a function live
+;;; compiles once and for all: a `defn*`, or a function with a calling
+;;; convention of its own. Live's own (they name `--`) and methods (`$`, their
+;;; impl's) are not such functions.
+(defn fixed-function? [(l (ptr Lowering)) (entries (ptr Table)) (owner Code)] (-> bool)
+  (let [text (primitive/code-source owner)]
+    (and (match (find text "--") (Some [_] false) (None [] true))
+         (match (find text "$") (Some [_] false) (None [] true))
+         (match (primitive/definition-kind owner)
+           (primitive/KindIs [kind]
+                             (match kind
+                               (primitive/Function [] true)
+                               (primitive/Generic [] true)
+                               (_ false)))
+           (primitive/KindNotInProgram [] false)
+           (primitive/KindNoProgram [] false))
+         (not (live-owner? entries owner))
+         ; not an implementation, spelled as its function is and another
+         ; identifier: one this edit has compiled again already. `main` is
+         ; named without its module, and is no implementation
+         (or (= (len (module-of-name text)) 0)
+             (names? owner
+                     (primitive/datum->syntax (.module l) (module-of-name text))
+                     (primitive/datum->syntax (.module l) (last-part text))))
+         ; a live function is compiled again as live functions are
+         (not (entry? (entry-of entries
+                                (primitive/datum->syntax (.module l) (module-of-name text))
+                                (primitive/datum->syntax (.module l) (last-part text))))))))
+
 ;;; Refuse the edit when a function that is no cell's depends on TARGET, which
 ;;; it changes (a type laid out anew, a constant, a global given a new cell): a
 ;;; `defn*`, or a function with a calling convention of its own. live compiles
 ;;; such a function once and for all, and it would go on with TARGET as it was
-;;; (Jimmy, 2026-11-29). Live's own (they name `--`) and methods (`$`, their
-;;; impl's) are not such functions.
+;;; (Jimmy, 2026-11-29).
 (defn recheck-through-fixed! [(l (ptr Lowering))
                               (entries (ptr Table))
                               (target Code)
@@ -4013,21 +4286,7 @@
             text (primitive/code-source owner)
             key (primitive/code-str "through " text)]
         (when (and (match (get (load (.handled l)) key) (Some [_] false) (None [] true))
-                   (match (find text "--") (Some [_] false) (None [] true))
-                   (match (find text "$") (Some [_] false) (None [] true))
-                   (match (primitive/definition-kind owner)
-                     (primitive/KindIs [kind]
-                                       (match kind
-                                         (primitive/Function [] true)
-                                         (primitive/Generic [] true)
-                                         (_ false)))
-                     (primitive/KindNotInProgram [] false)
-                     (primitive/KindNoProgram [] false))
-                   (not (live-owner? entries owner))
-                   ; a live function is compiled again as live functions are
-                   (not (entry? (entry-of entries
-                                          (primitive/datum->syntax (.module l) (module-of-name text))
-                                          (primitive/datum->syntax (.module l) (last-part text))))))
+                   (fixed-function? l entries owner))
           (set! (.handled l) key 1)
           (primitive/code-session-condition! (not-implemented))
           (primitive/report (primitive/code-nth (.forms l) 0)
@@ -6038,28 +6297,28 @@
                   0)
               (live-defn? f)
                 (do
-                  (when (match (get (load (.handled l))
-                                    (primitive/code-str "paused " (key-of (.module l) (primitive/code-nth f 1))))
-                          (Some [_] true)
-                          (None [] false))
-                    (primitive/code-list-push! (.notes l)
-                                               `(rt/fixes! ~(type-text (.module l) (primitive/code-nth f 1))
-                                                           ~(primitive/code-nth `(~(primitive/code-source (.module l))) 0)
-                                                           ~(primitive/code-nth `(~(primitive/code-source f)) 0)))
-                    0)
+                  (let [woken (paused-key (load (.handled l)) (.module l) (primitive/code-nth f 1) f)]
+                    (when (> (primitive/code-count woken) 0)
+                      (primitive/code-list-push! (.notes l)
+                                                 `(rt/fixes! ~(type-text (.module l) (primitive/code-nth woken 0))
+                                                             ~(primitive/code-nth `(~(primitive/code-source (.module l))) 0)
+                                                             ~(primitive/code-nth `(~(primitive/code-source f)) 0)))
+                      0))
                   (lower-definition! (mut l) entries (hoisted-definition! (mut l) entries f)))
               (impl-form? f)
                 (let [g (hoisted-impl! (mut l) entries f)]
                   ; an impl that defines a paused method again lands whole
                   ; first, for a thread parked on it (`live.rt/fixes!`)
                   (for [k (impl-methods-at f) (primitive/code-count f)]
-                    (let [key (method-key f (primitive/code-nth (primitive/code-nth f k) 0))]
-                      (when (match (get (load (.handled l))
-                                        (primitive/code-str "paused " (key-of (.module l) key)))
-                              (Some [_] true)
-                              (None [] false))
+                    (let [method (primitive/code-nth f k)
+                          woken (if (method-form? method)
+                                    (paused-key (load (.handled l)) (.module l)
+                                                (method-key f (primitive/code-nth method 0))
+                                                (method-definition f method))
+                                    `())]
+                      (when (> (primitive/code-count woken) 0)
                         (primitive/code-list-push! (.notes l)
-                                                   `(rt/fixes! ~(type-text (.module l) key)
+                                                   `(rt/fixes! ~(type-text (.module l) (primitive/code-nth woken 0))
                                                                ~(primitive/code-nth `(~(primitive/code-source (.module l))) 0)
                                                                ~(primitive/code-nth `(~(primitive/code-source f)) 0)))
                         0)))
@@ -7224,12 +7483,45 @@
     (when (and (primitive/code-list? f) (>= (primitive/code-count f) 5))
       (for [i 0 (primitive/code-count recheck)]
         (let [r (primitive/code-nth recheck i)]
+          ; by identity: an edit may compile again both what a name is and a
+          ; version it had, each spelled as the name
           (when (and (same-text? (primitive/code-nth r 0) module)
-                     (same-text? (primitive/code-nth r 1) (primitive/code-nth f 1)))
+                     (primitive/code-sym? (primitive/code-nth f 1))
+                     (primitive/bound-identifier=? (primitive/code-nth r 1) (primitive/code-nth f 1)))
             (set! found r)
             0)))
       0)
     (load found)))
+
+;;; The entry of T whose implementation is IMPLEMENTATION, of MODULE; or an
+;;; empty list.
+(defn entry-implemented-by [(t (ptr Table)) (module Code) (implementation Code)] (-> Code)
+  (let [(mut found) `()
+        (mut at)
+          (match (get (.by-spelling t)
+                      (primitive/code-str (primitive/code-source module) "." (primitive/code-source implementation)))
+            (Some [position] position)
+            (None [] -1))]
+    (loop (if (< (load at) 0)
+              (break)
+              (let [e (get (.items t) (load at))]
+                (when (and (entry? e) (primitive/bound-identifier=? (entry-implementation e) implementation))
+                  (set! found e)
+                  0)
+                (set! at (get (.same-spelling t) (load at))))))
+    (load found)))
+
+;;; ERROR, the checker's message as `first-error` answers it, of a version NAME
+;;; had, KEY, which CALLER still calls ("" when no `defn*` does).
+(defn version-error [(name Code) (caller (slice u8)) (key Code) (error Code)] (-> Code)
+  (let [said (primitive/code-nth error 0)
+        text (if (primitive/code-string? said) (primitive/code-str said) (primitive/code-source said))]
+    (primitive/code-nth
+      `((~(primitive/code-nth `(~(if (= (len caller) 0)
+                                     text
+                                     (primitive/code-str "`" caller "` still calls it as it was (`" (primitive/code-source key)
+                                                         "`), which no longer checks: " text))) 0)))
+      0)))
 
 ;;; F, the checked definition of an implementation, as a pause: it parks the
 ;;; calling thread until the cell of the live function E holds something else,
@@ -8578,7 +8870,6 @@
             recheck (state-recheck state)
             report (primitive/code-list-new)
             pending (primitive/code-list-new)
-            (mut seen) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))
             (mut paused) (state-paused state)
             undeferred (primitive/code-list-new)
             out (primitive/code-list-new)]
@@ -8600,21 +8891,12 @@
                           (printed given)
                           given)
                     found (rechecked recheck module f)
-                    ; An implementation is spelled as its function is, and so
-                    ; is the stub an edit of a type compiles again after it:
-                    ; the first form of the name is the implementation.
-                    mark
-                      (if (= (primitive/code-count found) 0)
-                          ""
-                          (primitive/code-str (primitive/code-source module)
-                                              " "
-                                              (primitive/code-source (primitive/code-nth found
-                                                                                         1))))
-                    again
-                      (and (> (len mark) 0)
-                           (match (get seen mark) (Some [_] true) (None [] false)))
-                    r (if again `() found)]
-                (when (and (> (len mark) 0) (not again)) (set! (mut seen) mark 1) 0)
+                    ; what the edit leaves of the function: the entry whose
+                    ; implementation this is
+                    e (if (entry? found)
+                          (entry-implemented-by (mut table) module (primitive/code-nth found 1))
+                          `())
+                    r (if (entry? e) found `())]
                 (primitive/code-list-push! forms
                                            (if (= (primitive/code-count r) 0)
                                                f
@@ -8623,12 +8905,13 @@
                                                                ; variant's fields no longer have
                                                                (primitive/code-nth (primitive/code-nth r 3) 1)
                                                                (first-error f))
-                                                     key (primitive/code-nth r 2)
-                                                     name
-                                                       (primitive/code-nth (entry-source (entry-of (mut table)
-                                                                                                   module
-                                                                                                   key))
-                                                                           1)]
+                                                     key (entry-name e)
+                                                     name (primitive/code-nth (entry-source e) 1)
+                                                     ; of a version its name had, only
+                                                     ; what a `defn*` still calls is
+                                                     ; worth saying
+                                                     caller (if (version? e) (still-called-by (mut table) e) "")
+                                                     quiet (and (version? e) (= (len caller) 0))]
                                                  (if (= (primitive/code-count error)
                                                         0)
                                                      (do
@@ -8638,16 +8921,14 @@
                                                            (do
                                                              (primitive/code-list-push! report
                                                                                         `(deferred ~name))
-                                                             (thunk-of-checked f
-                                                                               (entry-of (mut table) module key)
-                                                                               module))
+                                                             (thunk-of-checked f e module))
                                                            (do
-                                                             (unless (again-name? name)
+                                                             (unless (or (again-name? name) (version? e))
                                                                (primitive/code-list-push! report
                                                                                           `(recompiled ~name))
                                                                0)
                                                              f)))
-                                                     (do
+                                                     (let [error (if (version? e) (version-error name caller key error) error)]
                                                        (set! paused
                                                              (with-paused-one (without-paused (load paused) module key)
                                                                               module
@@ -8656,22 +8937,20 @@
                                                        ; an edit that lands whole
                                                        ; pauses nothing: what it
                                                        ; would pause is its error
-                                                       (when (state-whole? state)
+                                                       (when (and (state-whole? state) (not quiet))
                                                          (primitive/report f (paused-whole name error))
                                                          0)
-                                                       (primitive/code-list-push! report
-                                                                                  `(paused ~name
-                                                                                           ~@error))
+                                                       (unless quiet
+                                                         (primitive/code-list-push! report
+                                                                                    `(paused ~name
+                                                                                             ~@error))
+                                                         0)
                                                        ; a paused one is not left for later
                                                        (when (later-record? r)
                                                          (primitive/code-list-push! undeferred
                                                                                     (primitive/code-nth (primitive/code-nth r 3) 1))
                                                          0)
-                                                       (pause-of f
-                                                                 (entry-of (mut table)
-                                                                           module
-                                                                           key)
-                                                                 `(paused ~name ~@error)))))))))
+                                                       (pause-of f e `(paused ~name ~@error)))))))))
             (primitive/code-list-push! pending (primitive/code-list-done forms))))
         ; what runs as the edit lands may not wait on a paused function: it
         ; would wait with the program held, or with nothing left to redefine it
@@ -8761,7 +9040,6 @@
                                                                                 reach)
                                                               dropped)))))
           (table-free! (mut table))
-          (free! (mut seen))
           `(do ~@(primitive/code-list-done out))))))
 
 ; One pass: what it returns it would return unchanged, and a second run to show

@@ -270,6 +270,14 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# What a defn* calls is the newest function with the types it was compiled for,
+# whatever edits its name has had; and it is compiled again as what it reads is
+# laid out anew.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/versions.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # What a file writes twice is not sent, and the program keeps what it has; a
 # type's methods in several inherent impls are one impl.
 if [ $# = 0 ]; then

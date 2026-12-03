@@ -564,9 +564,10 @@ retired and nothing is left running code that is gone:
   and sent again as it is, it is left out: what runs it goes on in the one it
   has, until the program starts again. `sync` says `(restart FILE LINE
   NAME)` of one changed in a file, and sends nothing.
-- One that calls a function given another signature is not refused: it goes
-  on calling the function as it was, as a function value saved before the
-  retype does (coexist §18.3).
+- One that calls a function given other types, or deleted, is not refused: it
+  goes on calling the function as it was, as a function value saved before
+  does (coexist §18.3), until the name is defined with those types again
+  ("Versions a name had").
 
 A `live/init` or `live/becomes` reads `old`, the value being carried, and
 may read a global the edit leaves as it is. One that reads a global the edit
@@ -927,6 +928,31 @@ Not done: a library's functions that run outside its callbacks (Veneer's
 event loop itself) run outside every region.
 
 An edit may write several modules. One entry, `(live/commit)`, lands all of it.
+
+### Versions a name had
+
+A call reaches the newest code the function had with the types it was compiled
+for (coexist §18.2). A `defn*` is compiled once, and so is a function value, so
+each goes on calling a function that is deleted or given other types. That
+version stays an entry of live's table (research round 57), under a key that
+says its types: `say as [i64] (-> i64)`, or `area of Dog as [(ptr Dog)] (-> i64)`
+for a method.
+
+- A definition of the name with the same types takes its cell back, and what
+  still calls it runs the new code: a function cut from a file and pasted back,
+  or given other types and then the types it had. Parameters given other names
+  are the same types, and the same cell.
+- An edit that lays out anew what it reads, or computes again a constant it
+  has, compiles it again, as it does the program's functions. Without that it
+  went on reading where the values were.
+- Deleting what it calls, or giving that other types, does not check it again:
+  what it calls is kept as a version too.
+- One that no longer checks is paused. The edit's reply says `(paused say …)`
+  with who still calls it, when a `defn*` does, itself or through another
+  version. Otherwise only a function value can reach it, and a thread that
+  calls one waits, as at any paused function.
+- There is one for each signature a name has had, however often it is edited.
+  live cannot tell that no function value of one is left, so it does not go.
 
 ### The game
 
