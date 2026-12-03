@@ -278,6 +278,13 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# A function value whose function takes or returns by value a type an edit lays
+# out anew refuses the edit, unless a migration gives it the function as it is.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/function_values.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # What a file writes twice is not sent, and the program keeps what it has; a
 # type's methods in several inherent impls are one impl.
 if [ $# = 0 ]; then

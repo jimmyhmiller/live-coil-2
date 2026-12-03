@@ -383,8 +383,18 @@ a pointer it finds cannot be placed (ruling 2):
   A pointer into a map's values is placed, as each entry is built again where
   it was.
 
-A `live/migrate` answers only for the first; for the others the pointer is
-pointed elsewhere first (an expression can), or the map's entry taken out.
+- a function value whose function returns a type the edit lays out anew, or
+  takes one by value as C does (`(fnptr (cc/C) [P] …)`): the code it points at
+  is compiled for the values as they were (research round 58). A struct a
+  function's parameter is declared as is passed by reference, so its function
+  value's type says `(ref P)`, and goes on working, as one that takes or
+  returns a pointer does. A `live/migrate` that uses the global the value is in
+  gives it the function as it is: `(primitive/store! (.cell held)
+  (primitive/fnptr-of f))`, which runs once the edit's functions are in place.
+
+A `live/migrate` answers only for the first and the last; for the others the
+pointer is pointed elsewhere first (an expression can), or the map's entry
+taken out.
 
 A map whose keys are of a type the edit lays out anew is not built again:
 its entries are where their hash, of bytes they no longer have, says. One

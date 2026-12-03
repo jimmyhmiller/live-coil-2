@@ -3705,6 +3705,77 @@
   (ends [(of (Of (slice T)))] (-> i64) (tag-of [(slice T)]))
   (named [(of (Of (slice T)))] (-> (slice u8)) "a slice"))
 
+;;; Whether T, what a function value's function takes or returns by value, is of
+;;; a type the landing edit lays out anew, and the edit does not say that no
+;;; such value is read again (`live/unreached`).
+(defn passed-anew? [(T Reshape)] [] (-> bool)
+  (and (reshapes? (primitive/alloc-stack T))
+       (let [w (walk)
+             (mut said) false]
+         (for [k 0 (len (.unreached w))]
+           (when (= (get (.unreached w) k) (tag-of [T])) (set! said true) 0))
+         (not (load said)))))
+
+;;; The function value at AT, as the survey finds it, is of a function that
+;;; takes or returns by value the type NAME, which the edit lays out anew. Its
+;;; code is compiled for NAME as it was, and what calls it afterwards passes it,
+;;; or makes room for, NAME as it is: the edit is refused, unless a migration
+;;; of it uses the global the value is in (research round 58).
+(defn function-value! [(at (ptr u8)) (name (slice u8))] (-> i64)
+  (let [w (walk)]
+    (when (and (= (.mode w) 1)
+               (!= (primitive/load (primitive/cast (ptr i64) at)) 0)
+               (not (and (.answered w) (reached? w (.root w)))))
+      (let [(mut b) (StrBuf::new (alloc/malloc-allocator))]
+        (push-str! (mut b) "a function value whose function takes or returns `")
+        (push-str! (mut b) name)
+        (push-str! (mut b) "` by value, and the edit lays that type out anew: the function it points at is compiled for the values as they were. Give it the function as it is in a (live/migrate …) of the edit, which runs once the edit's functions are in place, as in (live/migrate (primitive/store! (.cell HOLDER) (primitive/fnptr-of F))), or clear it first (an expression can)")
+        (stale! (str (load b)))
+        (free! (mut b))
+        0)
+      0)
+    0))
+
+;;; `Repoint` for the function types of N parameters: a function value is no
+;;; pointer the walk places, and is judged by what it takes and returns by value.
+;;; A struct a function's parameter is declared as is passed by reference, so
+;;; its function value's type says `(ref P)`, and is as it was.
+(defn function-impl [(n i64)] (-> Code)
+  (let [bounds (primitive/code-list-new)
+        parameters (primitive/code-list-new)
+        looks (primitive/code-list-new)
+        result (primitive/fresh-identifier "R")
+        at (primitive/fresh-identifier "at")]
+    (for [i 0 n]
+      (let [p (primitive/fresh-identifier "A")]
+        (primitive/code-list-push! bounds `(~p Reshape Repoint))
+        (primitive/code-list-push! parameters p)
+        (primitive/code-list-push! looks `(passed-anew? [~p]))
+        (primitive/code-list-push! looks `(function-value! ~at (named (Of [~p]))))
+        0))
+    (let [type `(fnptr (cc/C) [~@(primitive/code-list-done parameters)] ~result)
+          looked (primitive/code-list-done looks)]
+      `(impl [~@(primitive/code-list-done bounds) (~result Reshape Repoint)] Repoint ~type
+         (repoint! [(of (Of ~type)) (~at (ptr u8))] (-> i64)
+           (cond ~@looked
+                 (passed-anew? [~result]) (function-value! ~at (named (Of [~result])))
+                 :else 0))
+         (repoint-was! [(of (Of ~type)) (was (ptr u8))] (-> i64)
+           (repoint! of was))
+         (moved-offset [(of (Of ~type)) (offset i64) (whole i64)] (-> i64)
+           (if (and (= offset 0) (= whole (tag-of [~type]))) 0 -2))
+         (ends [(of (Of ~type))] (-> i64) (tag-of [~type]))
+         (named [(of (Of ~type))] (-> (slice u8)) "a function value")))))
+
+;;; A function type of more parameters than these is walked as any other value
+;;; is (`Repoint T`).
+(defn function-impls [] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (for [n 0 17] (primitive/code-list-push! out (function-impl n)))
+    `(do ~@(primitive/code-list-done out))))
+
+(function-impls)
+
 ;;; A fixed array: each element, where an array of Ts puts it, as it is and as
 ;;; it was.
 (impl [(T Repoint) (const N i64)] Repoint (array T N)
