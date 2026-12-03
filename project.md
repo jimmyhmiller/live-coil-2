@@ -809,7 +809,8 @@ sync's client is told what its edit waits for, as an eval's is.
 
 Requests that edit take turns, in the order they came (`Turns`; research round
 63). One that waits for its turn is told so after a second, and every five, and
-can be interrupted there. An `eval` that only defines paused functions again, or
+can be interrupted there. One whose client has gone lands when its turn comes, as any
+`eval` runs whose client has gone. An `eval` that only defines paused functions again, or
 puts back what they lack, is tried ahead of an edit that waits for a thread parked
 on one, and looks again as it waits: it may come before that edit has begun to
 wait. An edit that waits for the program has the session free, so others are
