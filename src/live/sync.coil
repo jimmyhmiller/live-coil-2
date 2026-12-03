@@ -746,6 +746,10 @@
               (set! (mut (.matched p)) (load k) (get (.matched p) last))
               (pop! (mut (.had t)))
               (pop! (mut (.matched p)))
+              ; what P says is kept is said by its place, once this has landed
+              ; (research round 59)
+              (for [i 0 (len (.kept p))]
+                (when (= (get (.kept p) i) last) (set! (mut (.kept p)) i (load k)) 0))
               0)
             (set! k (+ (load k) 1)))))
     0))

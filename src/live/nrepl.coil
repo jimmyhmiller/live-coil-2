@@ -483,6 +483,21 @@
             (alloc/free a bytes)
             1)))))
 
+;;; The edit about to be compiled is the request's this thread serves, if any:
+;;; its client is told what it waits for (`notice`).
+(defn editing-asker! [(s (ptr Server))] (-> i64)
+  (let [self (thread/current-id)]
+    (set! (.editing s) (primitive/cast (ptr Connection) 0))
+    (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
+    (for [i 0 (len (.askers s))]
+      (let [asker (get (.askers s) i)]
+        (when (= (.thread asker) self)
+          (set! (.editing s) (.connection asker))
+          (set! (.editing-id s) (.id asker))
+          (set! (.editing-session s) (.session asker))
+          0)))
+    (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))))
+
 ;;; Tell the client of the request ID, before its answer, TEXT, as what the
 ;;; request wrote to standard error.
 (defn note! [(c (ptr Connection))
@@ -684,6 +699,16 @@
     (pthread_exit (primitive/cast (ptr i8) 0))
     0))
 
+;;; The request the asker at I serves is cancelled: each submission it makes is
+;;; cancelled as it starts, and one that waits for the program waits no longer.
+;;; Called with `runs-lock` held.
+(defn cancel-asker! [(s (ptr Server)) (i i64)] (-> i64)
+  (let [(mut marked) (get (.askers s) i)]
+    (set! (.cancelled marked) true)
+    (set! (mut (.askers s)) i (load marked))
+    (rt/give-up! (.thread marked))
+    0))
+
 ;;; `interrupt`: stop what the request `interrupt-id` sent (nREPL's), which is
 ;;; one of:
 ;;; - an expression that runs still: it stops at its next call of a live
@@ -700,15 +725,17 @@
 ;;; - a request served that compiles nothing yet, as the session adopts the
 ;;;   program's state for it or it waits its turn: each submission it makes is
 ;;;   cancelled as it starts, and its client is answered `interrupted`
-;;;   (research round 40). One whose edit has landed is not stopped: its
-;;;   migrations run on, and the interrupt is a mismatch (round 49).
+;;;   (research round 40). One whose edit waits for the program, for a thread
+;;;   inside its region or parked, waits no longer, and nothing of it lands
+;;;   (round 59). One whose edit has landed is not stopped: its migrations run
+;;;   on, and the interrupt is a mismatch (round 49).
 ;;; Ids are the client's own: an expression or request of this connection, and
 ;;; of its session when the request names one (research round 24). An interrupt
 ;;; that names no id cancels the submission the session compiles, whoever's
 ;;; it is (the program's own watcher's sync too), or else the request whose
 ;;; thread holds the session (`take-session!`): it adopts the program's state
-;;; for it, or readies what it will submit. It is answered `session-idle` when
-;;; there is neither.
+;;; for it, or readies what it will submit; or else the edit that waits for the
+;;; program. It is answered `session-idle` when there is none of them.
 (defn interrupt-op! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
   (let [s (server)
         wanted (.interrupt-id request)
@@ -775,11 +802,21 @@
                          (and (= (primitive/cast i64 (.connection asker)) (primitive/cast i64 c))
                               (= (.id asker) wanted)
                               (or (= (len (.session request)) 0) (= (.session asker) (.session request))))))
-            (let [(mut marked) asker]
-              (set! (.cancelled marked) true)
-              (set! (mut (.askers s)) i (load marked)))
+            (cancel-asker! s i)
             (set! found true)
             0)))
+      0)
+    ; nothing is served with the session, and an edit waits for the program:
+    ; a client's, or the watcher's own
+    (when (and any (not (load found)) (not (load late)))
+      (let [thread (rt/waiting-thread)]
+        (for [i 0 (len (.askers s))]
+          (when (and (not (load found)) (!= thread 0) (= (.thread (get (.askers s) i)) thread))
+            (cancel-asker! s i)
+            (set! found true)
+            0))
+        (when (and (not (load found)) (!= thread 0)) (set! found (rt/give-up! thread)) 0)
+        0)
       0)
     (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))
     (when (load queued)
@@ -870,8 +907,10 @@
             (rt/cancel-compile!)
             0)
           0)))
-    ; what live said of the last compile's compile-time code is not this one's
+    ; what live said of the last compile's compile-time code is not this one's,
+    ; nor is it that stood aside
     (rt/forget-compile-time-why!)
+    (rt/forget-aside!)
     (set! (.compiling s) (load k))
     (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))))
 
@@ -1121,6 +1160,15 @@
 ;;; again once it has it. The program's threads are stopped for that second
 ;;; compile. Called with the server's lock and the edits' turn held, and
 ;;; answers with them held.
+;;; An interrupt gave up the edit that waited for the program: nothing of it
+;;; lands, as of one cancelled as it compiled. Called with the server's lock
+;;; held.
+(defn given-up! [(s (ptr Server))] (-> i64)
+  (rt/release-reserved!)
+  (rt/say-given-up!)
+  (set! (.interrupted s) true)
+  0)
+
 ;;; Land NAME's definition as the edit that stood aside writes it, alone: a
 ;;; thread parked on NAME, the paused function, holds what the edit lays out
 ;;; anew, and goes on once NAME is defined again. True when it landed; false
@@ -1158,10 +1206,12 @@
                             (rt/reserve! (primitive/cast (ptr i8) (primitive/fnptr-of locate)))
                             (take-session! s)
                             (place! s (mut none))
-                            (let [again (do (submitting! s)
+                            (let [again (if (rt/gave-up?)
+                                            (do (given-up! s) first)
+                                            (do (submitting! s)
                                             (let [status (edit/compile-fix! (field s session) a source)]
                                               (submitted! s false)
-                                              status))]
+                                              status)))]
                               (when (!= again 0) (rt/release-reserved!) 0)
                               again))
                           first)))]
@@ -1199,6 +1249,7 @@
         (mut split) (if (and (!= (load status) 0) (rt/stood-aside?)) (copy (rt/split-wanted)) "")]
     (loop
       (cond (= (load status) 0) (break)
+            (.interrupted s) (break)
             ; the function lands first, alone, the thread runs out of its
             ; region, and the edit is sent again (ruling 3); one that does not
             ; compile alone refuses the edit (`old-code`)
@@ -1217,6 +1268,9 @@
                 (leave-session! s)
                 (rt/reserve! (primitive/cast (ptr i8) (primitive/fnptr-of locate)))
                 (take-session! s)
+                (when (rt/gave-up?)
+                  (given-up! s)
+                  (break))
                 (if (rt/reserved?)
                     (do
                       (set! status (submit-once! s a source places whole))
@@ -2879,9 +2933,12 @@
                                (do (forget-interrupted! s)
                                    (check-edit! s a (str (load source)) (mut places)))
                                (do
-                                 (set! (.editing s) (primitive/cast (ptr Connection) 0))
+                                 ; what it waits for is said to its client
+                                 (editing-asker! s)
                                  (forget-interrupted! s)
-                                 (compile-edit! s a (str (load source)) (mut places) whole)))
+                                 (let [status (compile-edit! s a (str (load source)) (mut places) whole)]
+                                   (set! (.editing s) (primitive/cast (ptr Connection) 0))
+                                   status)))
                     kind (jit/jit-condition-kind (field s session))
                     ; an interrupt cancelled it as it compiled: the form it
                     ; ran on in is not sent again while the file has it so

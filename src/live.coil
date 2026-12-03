@@ -698,11 +698,24 @@
             `(~key)
           :else `())))
 
+;;; Whether F, a form of the module M an edit writes, puts back a function an
+;;; edit deleted, with a function paused that may have lacked it (HANDLED has
+;;; `deleted KEY` for each deleted one when any is paused, `lower-modules`). It
+;;; gives nothing that runs other code: one a `defn*` goes on calling as it was
+;;; (`version?`) is not among them.
+(defn gives-back? [(m Code) (f Code) (handled (ptr (HashMap (slice u8) i64)))] (-> bool)
+  (and (live-defn? f)
+       (match (get (load handled)
+                   (primitive/code-str "deleted " (key-of (primitive/code-nth m 0) (primitive/code-nth f 1))))
+         (Some [_] true)
+         (None [] false))))
+
 ;;; Whether F, a form of the module M an edit writes, defines a paused function
 ;;; again (HANDLED has `paused KEY` for each, `lower-modules`): a live function,
 ;;; or an impl one of whose methods is paused, which lands whole.
 (defn fix-form? [(m Code) (f Code) (handled (ptr (HashMap (slice u8) i64)))] (-> bool)
-  (or (and (live-defn? f)
+  (or (gives-back? m f handled)
+      (and (live-defn? f)
            (> (primitive/code-count (paused-key (load handled) (primitive/code-nth m 0) (primitive/code-nth f 1) f)) 0))
       (and (impl-form? f)
            (let [(mut any) false]
@@ -1571,7 +1584,26 @@
                            (target Code)
                            (self Code)
                            (names (ptr (ArrayList (slice u8))))] (-> i64)
-  (recheck-entries! l entries (dependent-entries entries target) self names))
+  (let [dependents (dependent-entries entries target)]
+    ; each may hold a value as it was laid out, also one that never names its
+    ; type and got it from a function that does, and one the edit defines again
+    ; itself
+    (for [i 0 (primitive/code-count dependents)]
+      (note-holder! l (primitive/code-nth dependents i)))
+    (recheck-entries! l entries dependents self names)))
+
+;;; Say, for the edit's entry to pass on, that a thread inside E, a live
+;;; function or method, may hold what the edit lays out anew
+;;; (`live.rt/touched?`).
+(defn note-holder! [(l (ptr Lowering)) (e Code)] (-> i64)
+  (let [text (spelling-of e)
+        key (primitive/code-str "fixed " text)]
+    (when (match (get (load (.handled l)) key) (Some [_] false) (None [] true))
+      (set! (.handled l) key 1)
+      (primitive/code-list-push! (.notes l)
+                                 `(rt/replaces-named! ~(primitive/code-nth `(~text) 0)))
+      0)
+    0))
 
 ;;; As `recheck-dependents!`, of TARGET, a name that is deleted or is given
 ;;; other types. What a name has left (`version?`), or leaves in this edit, is
@@ -2145,6 +2177,7 @@
                   signature (signature-of definition)
                   implementation (implementation-name name)
                   e (entry-of entries module key)
+                  _ (if (and again (entry? e)) (note-holder! l e) 0)
                   same (and (entry? e) (same-text? (entry-signature e) signature))
                   ; other names for its parameters, and the types it had
                   renamed (and (entry? e) (not same)
@@ -3732,6 +3765,8 @@
     (primitive/code-list-push! (.leftovers l) `(~(.module l) defn ~before))
     (define-root! l name f)
     (set! (.handled l) "reshapes" 1)
+    ; what reads it reads the cell it had
+    (note-fixed! l (primitive/code-source (qualified (.module l) name)))
     (primitive/code-list-push! (.surveys l)
                                `(rt/walking-root! ~(type-text (.module l) name)))
     (primitive/code-list-push! (.surveys l)
@@ -4191,10 +4226,9 @@
   0)
 
 ;;; Say, for the edit's entry to pass on, each definition the compiler has
-;;; depend on the type NAME, a qualified name. A thread in a blocking call
-;;; that is inside one of them holds a value as it was laid out
-;;; (`live.rt/touched?`). A live function is known there by the code its cell
-;;; held; this names the others, which the compiler compiles again itself.
+;;; depend on NAME, a qualified name: a type the edit lays out anew, or a
+;;; global it gives a new cell. A thread in a blocking call, or parked, that is
+;;; inside one of them holds a value as it was laid out (`live.rt/touched?`).
 (defn note-fixed! [(l (ptr Lowering)) (name (slice u8))] (-> i64)
   (let [owners
           (match (meta/dependents (primitive/syntax->datum (primitive/code-symbol name)))
@@ -7212,6 +7246,70 @@
         (free! (mut accepted))
         (primitive/code-list-like modules (primitive/code-list-done out)))))
 
+;;; Whether a version NAME of MODULE had is called still by a `defn*`, and is
+;;; not paused: what puts NAME back may give that one other code.
+(defn called-version? [(t (ptr Table)) (module Code) (name Code)] (-> bool)
+  (let [(mut found) false
+        start (primitive/code-str (primitive/code-source name) " as ")]
+    (for [i 0 (len (.items t))]
+      (let [e (get (.items t) i)]
+        (when (and (not (load found))
+                   (entry? e)
+                   (version? e)
+                   (same-text? (entry-module e) module)
+                   (starts-with (primitive/code-source (entry-name e)) start)
+                   (> (len (still-called-by t e)) 0))
+          (set! found true)
+          0)))
+    (load found)))
+
+;;; Say, for the entry of the edit MODULES, how each paused function of PAUSED
+;;; that the edit does not define again may go on: with the functions the edit
+;;; puts back (`gives-back?`), which land first and alone for a thread parked on
+;;; it that holds what the edit lays out anew (`live.rt/fixes!`; research round
+;;; 59).
+(defn say-given-back! [(modules Code)
+                       (paused Code)
+                       (handled (ptr (HashMap (slice u8) i64)))
+                       (notes CodeBuilder)] (-> i64)
+  (let [(mut first) `()
+        (mut text) ""
+        (mut last) ""]
+    (for [i 0 (primitive/code-count modules)]
+      (let [m (primitive/code-nth modules i)]
+        (when (lowers? m)
+          (for [k 1 (primitive/code-count m)]
+            (let [f (primitive/code-nth m k)]
+              (when (gives-back? m f handled)
+                (let [module (primitive/code-source (primitive/code-nth m 0))]
+                  (when (= (primitive/code-count (load first)) 0)
+                    (set! first `(~(primitive/code-nth m 0)))
+                    (set! last module)
+                    0)
+                  (set! text
+                        (primitive/code-str (load text)
+                                            (if (= (load last) module)
+                                                ""
+                                                (primitive/code-str "(module " module ")\n(import \"live\")\n"))
+                                            (primitive/code-source f)
+                                            "\n"))
+                  (set! last module)
+                  0)
+                0)))
+          0)))
+    (when (> (primitive/code-count (load first)) 0)
+      (let [submission (submission-keys modules)]
+        (for [i 0 (primitive/code-count paused)]
+          (let [p (primitive/code-nth paused i)]
+            (unless (submits-in? submission (primitive/code-nth p 0) (primitive/code-nth p 1))
+              (primitive/code-list-push! notes
+                                         `(rt/fixes! ~(type-text (primitive/code-nth p 0) (primitive/code-nth p 1))
+                                                     ~(primitive/code-nth `(~(primitive/code-source (primitive/code-nth (load first) 0))) 0)
+                                                     ~(primitive/code-nth `(~(load text)) 0)))
+              0))))
+      0)
+    0))
+
 (defn lower-modules [(modules Code)] (-> Code)
   (let [(mut active) false]
     (for [i 0 (primitive/code-count modules)]
@@ -7273,8 +7371,21 @@
               (set! (mut handled)
                     (primitive/code-str "paused " (key-of (primitive/code-nth p 0) (primitive/code-nth p 1)))
                     1)))
+          ; and the functions an earlier edit deleted, which one of those may
+          ; lack: putting one back may be what a thread parked on it waits for
+          (when (> (primitive/code-count (state-paused state)) 0)
+            (for [i 0 (primitive/code-count (state-deleted state))]
+              (let [d (primitive/code-nth (state-deleted state) i)
+                    module (primitive/code-nth d 0)
+                    name (primitive/code-nth d 1)]
+                (when (and (= (primitive/code-str (primitive/code-nth d 2)) "defn")
+                           (not (called-version? (mut table) module name)))
+                  (set! (mut handled) (primitive/code-str "deleted " (key-of module name)) 1)
+                  0)))
+            0)
+          (say-given-back! modules (state-paused state) (mut handled) notes)
           ; an edit that lands ahead of one that waits defines paused
-          ; functions again, and nothing else; one that only does that, sent
+          ; functions again, or puts back what they lack, and nothing else; one that only does that, sent
           ; or not ahead, lands without waiting for threads inside their
           ; regions (Jimmy, 2026-11-29)
           (let [(mut fixes) 0

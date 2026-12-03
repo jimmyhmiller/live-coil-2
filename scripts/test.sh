@@ -285,6 +285,19 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# An edit waits only for a thread that holds what it lays out anew, what the
+# thread waits for can land ahead of it, and its client can stop it.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/waiting.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
+# A struct with a trait impl, laid out anew in a program of two files.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/trait_files.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # What a file writes twice is not sent, and the program keeps what it has; a
 # type's methods in several inherent impls are one impl.
 if [ $# = 0 ]; then

@@ -128,6 +128,11 @@
         Fix
         fix-of
         split-wanted
+        forget-aside!
+        waiting-thread
+        give-up!
+        gave-up?
+        say-given-up!
         reserved?
         holder-of
         edit-awaits-parked?
@@ -651,10 +656,16 @@
             0
             (primitive/load (compile-time-why-length))))
 
+;;; An edit that waited for the program was interrupted (`give-up!`).
+(defn say-given-up! [] (-> i64)
+  (say-compile-time-why! "live: it was interrupted as it waited for the program: nothing of it landed\n" "" "" "" ""))
+
 ;;; Whether the last submission was stopped as it was about to land
-;;; (`publish-allowed!`): it compiles, and would land sent again.
+;;; (`publish-allowed!`), or as it waited for the program (`give-up!`): it
+;;; compiles, and would land sent again.
 (defn interrupted-landing? [] (-> bool)
-  (starts-with (compile-time-why) "live: it was interrupted as it was about to land"))
+  (or (starts-with (compile-time-why) "live: it was interrupted as it was about to land")
+      (starts-with (compile-time-why) "live: it was interrupted as it waited for the program")))
 
 (defn forget-compile-time-why! [] (-> i64)
   (primitive/store! (compile-time-why-length) 0)
@@ -952,14 +963,35 @@
   (clear! (field m frames))
   0)
 
-;;; Whether FRAME is a function the edit compiles again, or one whose code is
-;;; made for a type the edit lays out anew: an instance of a generic, or a
-;;; method of the type, which its symbol names.
+;;; Whether FRAME is in a function that depends on what the edit lays out anew,
+;;; which the edit says by name (`replaces-named!`), or one whose code is made
+;;; for such a type: an instance of a generic, or a method of the type, which
+;;; its symbol names. A function that only got such a value from another that
+;;; says its type is said too. One the edit compiles again for another reason
+;;; holds nothing of it: a paused one that what it lacked is put back for, or
+;;; one the edit's own forms define again, goes on as it was, as under an edit
+;;; that lays nothing out anew (research round 59).
 (defn touched? [(e (ptr Edit)) (frame (ptr Frame))] (-> bool)
   (let [(mut found) false
+        (mut replaced) false
+        a (alloc/malloc-allocator)
+        ; an implementation's symbol, as its function is written
+        written (written-name a (.name frame))
         name (.name frame)]
     (for [i 0 (len (.replaced e))]
-      (when (= (get (.replaced e) i) (.start frame)) (set! found true) 0))
+      (when (= (get (.replaced e) i) (.start frame)) (set! replaced true) 0))
+    ; one that cannot be told by name may hold anything
+    (when (and (load replaced) (= (len name) 0)) (set! found true) 0)
+    (for [i 0 (len (.named e))]
+      (let [fixed (get (.named e) i)]
+        (when (and (load replaced)
+                   (or (= written fixed)
+                       (and (> (len written) (+ (len fixed) 2))
+                            (= (subslice written 0 (len fixed)) fixed)
+                            (= (subslice written (len fixed) (+ (len fixed) 2)) "__"))))
+          (set! found true)
+          0)))
+    (when (> (len written) 0) (alloc/free a written) 0)
     (for [i 0 (len (.named e))]
       (let [fixed (get (.named e) i)]
         (when (or (= name fixed)
@@ -1022,6 +1054,9 @@
         ; (research round 22)
         (when (and (= (len found) 0)
                    (.parked m)
+                   ; what it is inside is read first (`resolve-frames!`): it may
+                   ; hold nothing the edit lays out anew
+                   (not (unread-in? m))
                    (match (fix-of (.awaited m)) (Some [_] true) (None [] false))
                    (= (primitive/cast i64 (primitive/load (primitive/cast (ptr (ptr i8)) (.awaits m))))
                       (.pause m))
@@ -1179,11 +1214,16 @@
   (let [(mut found) false]
     (for [i 0 (len (.members g))]
       (let [m (get (.members g) i)]
-        (when (.blocked m)
-          (for [k 0 (len (.frames m))]
-            (match (.site (get (.frames m) k))
-              (Unresolved [] (do (set! found true) 0))
-              (_ 0))))))
+        (when (and (.blocked m) (unread-in? m)) (set! found true) 0)))
+    found))
+
+;;; Whether M, a thread in a blocking call, has a frame not read yet.
+(defn unread-in? [(m (ptr Member))] (-> bool)
+  (let [(mut found) false]
+    (for [k 0 (len (.frames m))]
+      (match (.site (get (.frames m) k))
+        (Unresolved [] (do (set! found true) 0))
+        (_ 0)))
     found))
 
 ;;; How long an edit waits before it says so, and between saying so again.
@@ -1316,6 +1356,10 @@
     (loop (if (quiet? g reshapes)
               (break)
               (do
+                ; an interrupt gave up the edit this thread waits for
+                (when (and (= (.waiting (aside)) self) (.gave-up (aside)))
+                  (set! had false)
+                  (break))
                 ; a thread parked on a function the edit defines again, that
                 ; holds what it lays out anew, would wait for the edit, and
                 ; the edit for it: the function goes first (ruling 3)
@@ -1401,8 +1445,11 @@
 ;;; aside (`publish-begin!`), so the session can serve what else is sent.
 (const STAND-ASIDE-MS 250)
 
-;;; Whether the last edit stood aside, and whether it lays values out anew.
-(defstruct Aside [(stood bool) (reshapes bool) (split (slice u8))])
+;;; Whether the last edit stood aside, and whether it lays values out anew; the
+;;; thread that waits for the program for it (`reserve!`), and whether an
+;;; interrupt gave the wait up (`give-up!`).
+(defstruct Aside
+  [(stood bool) (reshapes bool) (split (slice u8)) (waiting i64) (gave-up bool)])
 
 (defn aside [] (-> (ptr Aside))
   (primitive/alloc-static Aside))
@@ -1503,6 +1550,13 @@
 (defn stood-aside? [] (-> bool)
   (.stood (aside)))
 
+;;; A submission is about to be compiled, which has not stood aside: one that
+;;; does not compile never asks for the program, and what stood aside before it
+;;; was another edit, which may be waiting still (an edit tried ahead of it).
+(defn forget-aside! [] (-> i64)
+  (set! (.stood (aside)) false)
+  0)
+
 ;;; Wait, for as long as it takes, for the program the edit that stood aside
 ;;; could not have, and keep it: the edit is submitted again by this thread
 ;;; and lands at once. While this waits it says what it waits for. LOCATE
@@ -1513,8 +1567,37 @@
   (let [g (ready-gate)
         self (thread/current-id)]
     (lock-gate! g)
+    (set! (.waiting (aside)) self)
+    (set! (.gave-up (aside)) false)
     (alone-within! g self false (.reshapes (aside)) 0 locate)
+    (set! (.waiting (aside)) 0)
     (unlock-gate! g)))
+
+;;; The thread that waits for the program, for an edit that stood aside; 0 when
+;;; none does.
+(defn waiting-thread [] (-> i64)
+  (let [g (ready-gate)]
+    (lock-gate! g)
+    (let [thread (.waiting (aside))]
+      (unlock-gate! g)
+      thread)))
+
+;;; THREAD's edit, which waits for the program, waits no longer: its client
+;;; interrupted it. False when THREAD waits for nothing.
+(defn give-up! [(thread i64)] (-> bool)
+  (let [g (ready-gate)]
+    (lock-gate! g)
+    (let [waits (and (!= thread 0) (= (.waiting (aside)) thread))]
+      (when waits
+        (set! (.gave-up (aside)) true)
+        (wake! g)
+        0)
+      (unlock-gate! g)
+      waits)))
+
+;;; Whether the last wait for the program ended as an interrupt gave it up.
+(defn gave-up? [] (-> bool)
+  (.gave-up (aside)))
 
 ;;; Whether the calling thread has the program, reserved for the edit it is
 ;;; to submit again (`reserve!`).

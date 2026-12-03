@@ -10,7 +10,9 @@
   next `sync`, and what it paused goes on; an expression that calls it
   meanwhile is told the compiler's error;
 - one an eval gave the program is drift only while the program has it: not
-  once a sync or an eval deletes it (research round 52).
+  once a sync or an eval deletes it (research round 52);
+- one the program keeps, as no edit takes it away, is said to be kept by the
+  form the file no longer has, whatever else the save changes (round 59).
 
     tests/running/sync_deletes.py         (compiler from $COIL, else `coil`)
 
@@ -172,6 +174,22 @@ def main() -> int:
             said = value("(live/delete N)")
             check("a delete that is refused leaves it drift",
                   "(deleted N)" not in said and '(drift "app" "N")' in sync(), (said, sync()))
+
+            # the form that is gone is the file's last; what lands moves what is
+            # kept of the others
+            text = app.read_text()
+            at = text.index("(defn* main")
+            kept = text[at:].strip()
+            app.write_text(text[:at])
+            said = sync()
+            check("main taken out of the file is kept", said.count("(kept ") == 1 and "(defn* main" in said, said)
+            app.write_text(text[:at].replace("(defn helper [] (-> i64) 10)", "(defn helper [] (-> i64) 20)"))
+            said = sync()
+            check("and is what is said to be kept as another form lands",
+                  "(redefined helper)" in said and said.count("(kept ") == 1 and "(defn* main" in said.split("(kept ")[1], said)
+            check("in the status too", "(kept " in status() and "(defn* main" in status().split("(kept ")[1], status())
+            app.write_text(text[:at].replace("(defn helper [] (-> i64) 10)", "(defn helper [] (-> i64) 20)") + kept + "\n")
+            check("put back, nothing is kept", "(kept " not in sync(), sync())
             client.close()
         finally:
             program.kill()
