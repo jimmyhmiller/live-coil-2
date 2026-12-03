@@ -13,6 +13,8 @@
   once a sync or an eval deletes it (research round 52);
 - one the program keeps, as no edit takes it away, is said to be kept by the
   form the file no longer has, whatever else the save changes (round 59).
+- one an eval changed, saved as it is in a save that is rejected, is drift again
+  once the file is put back: the program did not take it from the file (round 63).
 
     tests/running/sync_deletes.py         (compiler from $COIL, else `coil`)
 
@@ -174,6 +176,21 @@ def main() -> int:
             said = value("(live/delete N)")
             check("a delete that is refused leaves it drift",
                   "(deleted N)" not in said and '(drift "app" "N")' in sync(), (said, sync()))
+
+            whole = app.read_text()
+            said = value("(defn uses-helper [] (-> i64) 77)")
+            check("an eval changes a function", "(redefined uses-helper)" in said, said)
+            app.write_text(whole.replace("(defn uses-helper [] (-> i64) (+ (helper) 1))", "(defn uses-helper [] (-> i64) 77)")
+                           .replace("(defn helper [] (-> i64) 10)", "(defn helper [] (-> i64) 10)\n(deftrait T [Self] (t [(s (ptr Self))] (-> i64)))\n(impl T Nowhere (t [(s (ptr Nowhere))] (-> i64) 1))"))
+            rejected = sync()
+            check("saved as it is, with what does not land", "(rejected " in rejected or "(pending " in rejected, rejected)
+            app.write_text(whole)
+            said = sync()
+            check("and put back, it is sent again, or is drift",
+                  value("(uses-helper)") == "11" or '(drift "app" "uses-helper")' in said,
+                  (said, value("(uses-helper)")))
+            value("(defn uses-helper [] (-> i64) (+ (helper) 1))")
+            sync()
 
             # the form that is gone is the file's last; what lands moves what is
             # kept of the others

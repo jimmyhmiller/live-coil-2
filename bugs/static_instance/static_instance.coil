@@ -1,0 +1,29 @@
+(module static-instance)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.jit" :as jit)
+(import "coil.slice" :use *)
+
+; a generic with storage of its own for each instance, as live's cells are. The
+; instance at [P] is made, then P is laid out anew, and the instance asked again:
+; the storage is the instance's still, by the type's name
+(defn value [(s (ptr jit/JitSession)) (what (slice u8)) (text (slice u8)) (entry (slice u8))] (-> i64)
+  (let [r (if (= (len entry) 0) (jit/jit-compile! s text) (jit/jit-compile-with-entry! s text entry))]
+    (println "{}: {}" what r)
+    (when (and (= (len entry) 0) (!= r 0)) (println "{}" (jit/jit-diagnostic s)) 0)
+    r))
+
+(defn main [] (-> i64)
+  (let [(mut s) (jit/jit-session-new (malloc-allocator))]
+    (jit/jit-session-set-quiet! (mut s) true)
+    (value (mut s) "define" "(module app) (import \"coil.primitive\" :as primitive)
+      (defstruct P [(x i64)])
+      (defn cell [T] [] (-> (ptr i64)) (primitive/alloc-static i64))" "")
+    (value (mut s) "store 42 in the instance's storage" "(module app)
+      (defn put [] (-> i64) (do (primitive/store! (cell [P]) 42) 0))
+      (defn at [] (-> i64) (primitive/load (cell [P])))" "(put)")
+    (value (mut s) "before, want 42" "(module app)" "(at)")
+    (value (mut s) "P laid out anew" "(module app) (retire-defn put) (retire-defn at) (retire-struct P)
+      (defstruct P [(z i64) (x i64)])
+      (defn at [] (-> i64) (primitive/load (cell [P])))" "")
+    (value (mut s) "after, want 42" "(module app)" "(at)")
+    0))

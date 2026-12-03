@@ -292,6 +292,12 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# Edits of several clients at once: in turn, and what one waits for is its own.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/turns.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # A function an edit pauses goes on once an edit undoes that one.
 if [ $# = 0 ]; then
   out=$(COIL="$COIL" python3 tests/running/undo.py 2>&1); rc=$?
@@ -301,6 +307,12 @@ fi
 # A program whose modules have (export …) lists is edited as any other.
 if [ $# = 0 ]; then
   out=$(COIL="$COIL" python3 tests/running/exports.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
+# A function value of a generic's instance calls the generic as it is.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/generic_instances.py 2>&1); rc=$?
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi

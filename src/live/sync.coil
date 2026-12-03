@@ -40,6 +40,7 @@
         tracked-free!
         tracked-count
         tracked-text
+        has-text?
         forget!
         Plan
         plan
@@ -469,6 +470,13 @@
 
 (defn tracked-text [(t (ptr Tracked)) (i i64)] (-> (slice u8))
   (.text (elem (mut (.had t)) i)))
+
+;;; Whether the program has a form from T's file that is written TEXT.
+(defn has-text? [(t (ptr Tracked)) (text (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (len (.had t))]
+      (when (= (.text (elem (mut (.had t)) i)) text) (set! found true) 0))
+    (load found)))
 
 ; ---- what a save touched ------------------------------------------------------------
 

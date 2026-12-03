@@ -116,8 +116,10 @@ def main() -> int:
                 edit("a constant", "util", "(const SIZE 4)", ["(redefined SIZE)"], "28")
                 edit("a function given other types", "util", "(defn far [(n i64) (k i64)] (-> i64) (+ n k))",
                      ["(retyped far)", "(paused uses "], None)
-                edit("and put back", "util", "(defn far [(n i64)] (-> i64) (secret n))",
-                     ["(retyped far)", "(recompiled uses)"], "28")
+                edit("and put back", "util", "(defn far [(n i64)] (-> i64) (secret n))", ["(retyped far)"], None)
+                # by eval what that paused is the client's to send again (SPEC.md A1)
+                own = next(line for line in app_text.splitlines() if line.startswith("(defn uses "))
+                edit("and its caller sent again", "app", own, ["(redefined uses)"], "28")
                 edit("a struct another module's global holds", "util", "(defstruct Shape [(z i64 :default 1) (n i64)])",
                      ["(changed Shape)"], "28")
                 edit("a struct, with another module's globals to walk", "app",

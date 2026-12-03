@@ -39,6 +39,16 @@
 (defn compiling-thread [] (-> thread/ThreadConfig)
   (thread/ThreadConfig::new (* 64 (* 1024 1024)) 0))
 
+;;; The edits' turn: one request at a time has it, in the order they came. Each
+;;; takes a ticket, which is served when `now` comes to it; one whose request was
+;;; interrupted, or landed ahead, as it waited is in `left`, and is passed over.
+(defstruct Turns
+  [(lock sync/Mutex)
+   (changed sync/Condition)
+   (next i64)
+   (now i64)
+   (left (ArrayList i64))])
+
 ;;; The one server of the process.
 (defstruct Server
   [(listener socket/TcpListener)
@@ -48,7 +58,7 @@
    ; so edits land in the order they were sent. An edit that waits for the
    ; program keeps this and lets go of `lock`: expressions are served
    ; meanwhile. Taken before `lock`.
-   (turn sync/Mutex)
+   (turns Turns)
    (session jit/JitSession)
    ; whether the session exists and has the program's state
    (adopted bool)
@@ -156,7 +166,10 @@
 (defstruct Drift
   [(module (slice u8))
    (key (slice u8))
-   (text (slice u8))])
+   (text (slice u8))
+   ; a file says it so, as the last sync read it, and the program has not taken
+   ; it from there (`report-drift!`)
+   (said bool)])
 
 (defn server [] (-> (ptr Server))
   (primitive/alloc-static Server))
@@ -308,6 +321,135 @@
   (set! (.holder s) 0)
   (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))
   (must "live.nrepl: the session's lock could not be released" (unlock! (field s lock))))
+
+;;; A ticket for the edits' turn.
+(defn queue! [(s (ptr Server))] (-> i64)
+  (let [q (field s turns)]
+    (must "live.nrepl: the edits' turns could not be looked at" (lock! (field q lock)))
+    (let [ticket (.next q)]
+      (set! (.next q) (+ ticket 1))
+      (must "live.nrepl: the edits' turns could not be let go of" (unlock! (field q lock)))
+      ticket)))
+
+;;; The turn passes on to the next ticket not left. Called with the turns' lock
+;;; held.
+(defn pass-turn! [(q (ptr Turns))] (-> i64)
+  (set! (.now q) (+ (.now q) 1))
+  (loop
+    (let [(mut at) -1]
+      (for [i 0 (len (.left q))]
+        (when (= (get (.left q) i) (.now q)) (set! at i) 0))
+      (when (< (load at) 0) (break))
+      (set! (mut (.left q)) (load at) (get (.left q) (- (len (.left q)) 1)))
+      (pop! (mut (.left q)))
+      (set! (.now q) (+ (.now q) 1))))
+  (must "live.nrepl: the edits' turns could not be told" (notify-all! (field q changed)))
+  0)
+
+;;; The edits' turn, which this request has, passes on.
+(defn give-turn! [(s (ptr Server))] (-> i64)
+  (let [q (field s turns)]
+    (must "live.nrepl: the edits' turns could not be looked at" (lock! (field q lock)))
+    (pass-turn! q)
+    (must "live.nrepl: the edits' turns could not be let go of" (unlock! (field q lock)))
+    0))
+
+;;; TICKET's request does not want its turn any more.
+(defn leave-queue! [(s (ptr Server)) (ticket i64)] (-> i64)
+  (let [q (field s turns)]
+    (must "live.nrepl: the edits' turns could not be looked at" (lock! (field q lock)))
+    (if (= (.now q) ticket) (pass-turn! q) (push! (mut (.left q)) ticket))
+    (must "live.nrepl: the edits' turns could not be let go of" (unlock! (field q lock)))
+    0))
+
+;;; How long a request waits for its turn before it looks whether it was
+;;; interrupted, or can land ahead.
+(const TURN-LOOK-MS 50)
+
+;;; Whether TICKET's turn has come, waited for at most TURN-LOOK-MS.
+(defn turn-comes? [(s (ptr Server)) (ticket i64)] (-> bool)
+  (let [q (field s turns)
+        pause (must "live.nrepl: a wait could not be timed" (time/Duration::millis TURN-LOOK-MS))]
+    (must "live.nrepl: the edits' turns could not be looked at" (lock! (field q lock)))
+    (when (!= (.now q) ticket)
+      (must "live.nrepl: an edit's turn could not be waited for"
+            (wait-for! (field q changed) (field q lock) pause))
+      0)
+    (let [mine (= (.now q) ticket)]
+      (must "live.nrepl: the edits' turns could not be let go of" (unlock! (field q lock)))
+      mine)))
+
+;;; How a wait for the edits' turn goes: the turn has come; an interrupt stopped
+;;; the request, which has left the queue; or the edit may land ahead of one that
+;;; waits for a thread parked on a paused function (`rt/awaits-parked`).
+(defsum Turn (Mine) (Stopped) (Ahead))
+
+;;; Wait for TICKET's turn. TRIED, when not null, is the last such wait the edit
+;;; was tried ahead of: it is tried once ahead of each.
+(defn await-turn! [(s (ptr Server)) (ticket i64) (tried (ptr i64))] (-> Turn)
+  (let [(mut turns) 0
+        (mut answer) (Mine)]
+    (loop
+      (when (turn-comes? s ticket) (break))
+      (when (stopped-asker? s)
+        (leave-queue! s ticket)
+        (set! answer (Stopped))
+        (break))
+      (when (!= (primitive/cast i64 tried) 0)
+        (let [wait (rt/awaits-parked)]
+          (when (and (!= wait 0) (!= wait (primitive/load tried)))
+            (primitive/store! tried wait)
+            (set! answer (Ahead))
+            (break)))
+        0)
+      (set! turns (+ (load turns) 1))
+      ; its client is told after a second, and every five
+      (when (or (= (load turns) (/ 1000 TURN-LOOK-MS))
+                (= (% (load turns) (/ 5000 TURN-LOOK-MS)) 0))
+        (note-asker! s "live: the request waits for its turn: an edit sent before it has not landed yet. nREPL's interrupt stops either\n")
+        0))
+    (load answer)))
+
+;;; Take the edits' turn, for the request this thread serves. False when an
+;;; interrupt stopped the request as it waited.
+(defn take-turn! [(s (ptr Server))] (-> bool)
+  (match (await-turn! s (queue! s) (primitive/cast (ptr i64) 0))
+    (Stopped [] false)
+    (_ true)))
+
+;;; Take the edits' turn again, for a request that has had it and has more to
+;;; send: what an interrupt stops then is what it sends (`submitting!`).
+(defn take-turn-again! [(s (ptr Server))] (-> i64)
+  (let [ticket (queue! s)]
+    (loop (when (turn-comes? s ticket) (break)))
+    0))
+
+;;; What the client of a request interrupted as it waited for its turn is told.
+(const NO-TURN "live: the request was interrupted as it waited for its turn: nothing of it was done\n")
+
+;;; Whether the request this thread serves was interrupted (`interrupt-op!`).
+(defn stopped-asker? [(s (ptr Server))] (-> bool)
+  (let [self (thread/current-id)
+        (mut stopped) false]
+    (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
+    (for [i 0 (len (.askers s))]
+      (let [asker (get (.askers s) i)]
+        (when (and (= (.thread asker) self) (.cancelled asker)) (set! stopped true) 0)))
+    (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))
+    (load stopped)))
+
+;;; Tell the client of the request this thread serves, if any, TEXT.
+(defn note-asker! [(s (ptr Server)) (text (slice u8))] (-> i64)
+  (let [self (thread/current-id)
+        (mut asker) (primitive/zeroed Asker)]
+    (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
+    (for [i 0 (len (.askers s))]
+      (when (= (.thread (get (.askers s) i)) self) (set! asker (get (.askers s) i)) 0))
+    (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))
+    (unless (= (primitive/cast i64 (.connection asker)) 0)
+      (note! (.connection asker) (.id asker) (.session asker) text)
+      0)
+    0))
 
 ;;; Where S's program's state is. Called with the server's lock held.
 (defn state-at! [(s (ptr Server))] (-> (slice u8))
@@ -1162,6 +1304,24 @@
 ;;; again once it has it. The program's threads are stopped for that second
 ;;; compile. Called with the server's lock and the edits' turn held, and
 ;;; answers with them held.
+;;; Wait for the program, for the edit that just stood aside, with the session
+;;; free. The edit that waits is this thread's, and how its wait ends is this
+;;; thread's to know: others are compiled meanwhile, and stand aside too (research
+;;; round 63). Called with the server's lock held, and answers with it held.
+(defn wait-for-program! [(s (ptr Server))] (-> rt/Reserved)
+  (let [reshapes (rt/aside-reshapes?)
+        ; what it waits for is said to its client, whoever is served meanwhile
+        client (.editing s)
+        id (.editing-id s)
+        session (.editing-session s)]
+    (leave-session! s)
+    (let [ended (rt/reserve! reshapes (primitive/cast (ptr i8) (primitive/fnptr-of locate)))]
+      (take-session! s)
+      (set! (.editing s) client)
+      (set! (.editing-id s) id)
+      (set! (.editing-session s) session)
+      ended)))
+
 ;;; An interrupt gave up the edit that waited for the program: nothing of it
 ;;; lands, as of one cancelled as it compiled. Called with the server's lock
 ;;; held.
@@ -1251,11 +1411,9 @@
                           ; a thread is inside a region: wait for the program
                           ; with the session free, and send it again
                           (do
-                            (leave-session! s)
-                            (rt/reserve! (primitive/cast (ptr i8) (primitive/fnptr-of locate)))
-                            (take-session! s)
-                            (place! s (mut none))
-                            (let [again (if (rt/gave-up?)
+                            (let [waited (wait-for-program! s)
+                                  _ (place! s (mut none))
+                                  again (if (match waited (rt/GaveUp [] true) (_ false))
                                             (do (given-up! s) first)
                                             (do (submitting! s)
                                             (let [status (if ordinary (edit/compile! (field s session) a source) (edit/compile-fix! (field s session) a source))]
@@ -1322,26 +1480,17 @@
               (do
                 ; wait for the program with the session free, keep it, and
                 ; send the edit again, at once
-                (leave-session! s)
-                (rt/reserve! (primitive/cast (ptr i8) (primitive/fnptr-of locate)))
-                (take-session! s)
-                (when (rt/gave-up?)
-                  (given-up! s)
-                  (break))
-                (if (rt/reserved?)
+                (match (wait-for-program! s)
+                  (rt/GaveUp [] (do (given-up! s) (break)))
+                  (rt/Had []
                     (do
                       (set! status (submit-once! s a source places whole))
                       ; what was sent meanwhile may have left the edit not
                       ; compiling
                       (when (!= (load status) 0) (rt/release-reserved!) 0)
-                      (break))
-                    ; it gave up for a thread parked on a function the edit
-                    ; defines again
-                    (do
-                      (set! split (copy (rt/split-wanted)))
-                      (when (= (len (load split)) 0)
-                        (panic "live.nrepl: an edit waited for the program and neither had it nor knew why"))
-                      0)))))
+                      (break)))
+                  ; a part of it is to land first
+                  (rt/Split [name] (do (set! split name) 0))))))
     (load status)))
 
 ;;; Compile SOURCE, an edit, once, as `compile-edit!` says.
@@ -1404,6 +1553,10 @@
         ; CODE is all that follows live's own forms
         offset (- (len source) (+ (len code) 1))
         (mut places) (places-of a origin offset (+ offset (len code)))
+        ; the client of an edit that waits, which this one is tried ahead of
+        before (.editing s)
+        before-id (.editing-id s)
+        before-session (.editing-session s)
         status
           (do
             (rt/forget-refusal!)
@@ -1412,7 +1565,9 @@
             (set! (.editing-session s) session)
             (forget-interrupted! s)
             (let [status (compile-edit! s a source (mut places) false)]
-              (set! (.editing s) (primitive/cast (ptr Connection) 0))
+              (set! (.editing s) before)
+              (set! (.editing-id s) before-id)
+              (set! (.editing-session s) before-session)
               (when (= status 0) (retired! s ns) 0)
               status))
         report (if (= status 0) (copy (rt/last-report)) (copy ""))
@@ -1436,8 +1591,7 @@
     ; an edit only another client can send.
     (leave-session! s)
     (when turn
-      (must "live.nrepl: the edits' turn could not be released"
-            (unlock! (field s turn)))
+      (give-turn! s)
       0)
     ; this program's own `live.rt` is the one the edit was compiled against
     (rt/land! (= status 0))
@@ -2611,7 +2765,7 @@
             (when definition
               ; a definition sent again replaces what was sent of it before
               (when (> (len (.key f)) 0) (undrift! s a ns (.key f)) 0)
-              (push! (mut (.drift s)) (Drift :module (copy ns) :key (copy (.key f)) :text (copy text)))
+              (push! (mut (.drift s)) (Drift :module (copy ns) :key (copy (.key f)) :text (copy text) :said false))
               0)))
         (files/free-forms! a (mut forms))
         0))))
@@ -2634,18 +2788,30 @@
             (set! k (+ (load k) 1)))))
     0))
 
+;;; Whether a file says the definition the drift at K is of (`Drift`).
+(defn says-drift! [(s (ptr Server)) (k i64) (said bool)] (-> i64)
+  (let [(mut d) (get (.drift s) k)]
+    (set! (.said d) said)
+    (set! (mut (.drift s)) k (load d))
+    0))
+
 ;;; Say in REPORT what is drift still: each definition `eval` gave the program
-;;; that no file of the program has as it is now. One a file has, as it was
-;;; sent (an editor sent a saved form), is not drift any more.
+;;; that no file of the program has as it is now. One the program has from a file
+;;; as it was sent, as that file's tracker says, is not drift any more. One that a
+;;; file says so and the program has not taken from it (a save that was rejected,
+;;; or is not sent yet) is not said, and is kept: the file may be put back, and
+;;; then no file says it (research round 63).
 (defn report-drift! [(s (ptr Server)) (a (dyn Allocator)) (report (ptr StrBuf))] (-> i64)
   (let [(mut k) 0]
     (loop
       (when (>= (load k) (len (.drift s))) (break))
       (let [d (get (.drift s) (load k))
-            (mut said) false]
+            (mut said) false
+            (mut taken) false]
         (for [i 0 (len (.files s))]
           (let [f (elem (mut (.files s)) i)]
-            (when (and (not (load said)) (= (.module (.tracked f)) (.module d)))
+            (when (and (not (load taken)) (= (.module (.tracked f)) (.module d)))
+              (when (files/has-text? (field f tracked) (.text d)) (set! taken true) 0)
               (match (fs/read-file a (.path f))
                 (Err [_] 0)
                 (Ok [text]
@@ -2662,16 +2828,18 @@
                     (alloc/free a text)
                     0)))
               0)))
-        (if (load said)
-            (do (undrift! s a (.module d) (.key d)) 0)
-            (do
-              (open-record! report "(drift ")
-              (push-quoted! report (.module d))
-              (push-str! report " ")
-              (push-quoted! report (if (> (len (.key d)) 0) (.key d) (.text d)))
-              (push-str! report ")")
-              (set! k (+ (load k) 1))
-              0))))
+        (cond (load taken) (do (undrift! s a (.module d) (.key d)) 0)
+              (load said) (do (says-drift! s (load k) true) (set! k (+ (load k) 1)) 0)
+              :else
+                (do
+                  (says-drift! s (load k) false)
+                  (open-record! report "(drift ")
+                  (push-quoted! report (.module d))
+                  (push-str! report " ")
+                  (push-quoted! report (if (> (len (.key d)) 0) (.key d) (.text d)))
+                  (push-str! report ")")
+                  (set! k (+ (load k) 1))
+                  0))))
     0))
 
 
@@ -2715,11 +2883,13 @@
         (push-str! (mut out) ")")))
     (for [i 0 (len (.drift s))]
       (let [d (get (.drift s) i)]
-        (push-str! (mut out) "\n  (drift ")
-        (push-quoted! (mut out) (.module d))
-        (push-str! (mut out) " ")
-        (push-quoted! (mut out) (if (> (len (.key d)) 0) (.key d) (.text d)))
-        (push-str! (mut out) ")")))
+        (unless (.said d)
+          (push-str! (mut out) "\n  (drift ")
+          (push-quoted! (mut out) (.module d))
+          (push-str! (mut out) " ")
+          (push-quoted! (mut out) (if (> (len (.key d)) 0) (.key d) (.text d)))
+          (push-str! (mut out) ")")
+          0)))
     (push-str! (mut out) (.waiting s))
     (when (.held s) (push-str! (mut out) "\n  (held)") 0)
     (push-str! (mut out) ")\n")
@@ -3219,12 +3389,13 @@
                                 (do (set! (field part out-deletes) (.delete item) true) 0))))))
                         (set! rejected-kind (cond cancel ""
                                                   (> (len (rt/refusal)) 0) "needs-migration"
-                                                  (> (len (.old-code s)) 0) "old-code-in-use"
+                                                  (or (> (len (.old-code s)) 0) (> (len (rt/stranded-why)) 0)) "old-code-in-use"
                                                   (= kind 1) "not-implemented"
                                                   (= kind 3) "needs-migration"
                                                   :else "does-not-compile"))
                         (unless cancel
                           (set! rejected-why (copy (cond (> (len (rt/refusal)) 0) (rt/refusal)
+                                                         (> (len (rt/stranded-why)) 0) (rt/stranded-why)
                                                          (> (len (.old-code s)) 0) (.old-code s)
                                                          :else (jit/jit-diagnostic (field s session)))))
                           0)
@@ -3242,7 +3413,7 @@
                 ; as an edit does: the turn goes, migrations run, and what
                 ; earlier edits retired is given back (`reclaim!`)
                 (leave-session! s)
-                (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
+                (give-turn! s)
                 (set! turn false)
                 ; a check sent the program nothing to land
                 (when (not (.held s))
@@ -3253,7 +3424,7 @@
                 ; to send what is left: the turn before the lock, as every
                 ; edit takes them
                 (when (not (load done))
-                  (must "live.nrepl: the edits' turn could not be taken" (lock! (field s turn)))
+                  (take-turn-again! s)
                   (set! turn true)
                   0)
                 (take-session! s)
@@ -3274,7 +3445,7 @@
           (free! (mut retiring))
           (free! (mut source))))
       (when (load turn)
-        (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
+        (give-turn! s)
         0))
     ; a constant left behind is computed though no edit landed for it to follow
     (when (not (.held s))
@@ -3530,18 +3701,20 @@
 (defn sync! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
   (let [s (server)
         a (alloc/malloc-allocator)]
-    (must "live.nrepl: the edits' turn could not be taken" (lock! (field s turn)))
+    (if (not (take-turn! s))
+        (interrupted! c (.id request) (.session request) NO-TURN)
+        (do
     (take-session! s)
     (if (not (ready? s))
         (do
-          (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
+          (give-turn! s)
           (refuse! c (.id request) (.session request) "state-unavailable" (.unavailable s)))
         ; `converge!` lets go of the turn
         (let [report (converge! s a (.file request) false (= (.retry request) "1"))]
           (answer! c (.id request) (.session request) (.module s) report)
           (alloc/free a report)
           0))
-    (leave-session! s)))
+    (leave-session! s)))))
 
 ;;; `hold`: from now on a sync checks what the program's files say against
 ;;; the program, and says what does not compile, but lands none of it; the
@@ -3550,19 +3723,21 @@
 (defn hold! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
   (let [s (server)
         a (alloc/malloc-allocator)]
-    (must "live.nrepl: the edits' turn could not be taken" (lock! (field s turn)))
+    (if (not (take-turn! s))
+        (interrupted! c (.id request) (.session request) NO-TURN)
+        (do
     (take-session! s)
     (if (not (ready? s))
         (do
-          (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
+          (give-turn! s)
           (refuse! c (.id request) (.session request) "state-unavailable" (.unavailable s)))
         (do
           (set! (.held s) true)
           (write-status! s a)
-          (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
+          (give-turn! s)
           (answer! c (.id request) (.session request) (.module s) "((holding))")
           0))
-    (leave-session! s)))
+    (leave-session! s)))))
 
 ;;; `land`: the files are held no longer, and the program is sent everything
 ;;; they say that it does not have, as one edit, as `sync` sends it, but whole
@@ -3571,11 +3746,13 @@
 (defn land-held! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
   (let [s (server)
         a (alloc/malloc-allocator)]
-    (must "live.nrepl: the edits' turn could not be taken" (lock! (field s turn)))
+    (if (not (take-turn! s))
+        (interrupted! c (.id request) (.session request) NO-TURN)
+        (do
     (take-session! s)
     (if (not (ready? s))
         (do
-          (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
+          (give-turn! s)
           (refuse! c (.id request) (.session request) "state-unavailable" (.unavailable s)))
         (do
           (set! (.held s) false)
@@ -3585,7 +3762,7 @@
             (answer! c (.id request) (.session request) (.module s) report)
             (alloc/free a report)
             0)))
-    (leave-session! s)))
+    (leave-session! s)))))
 
 ;;; `eval`: one edit, or one expression.
 ;;; REQUEST's code begins with `(module NAME)`, as a file does: the code is
@@ -3639,26 +3816,30 @@
         edits (match leading
                 (Some [_] false)
                 (None [] (definition? (.code request))))]
-    ; An edit that only defines paused functions again lands ahead of an edit
-    ; that waits for a thread parked on one (ruling 6): it is tried with
-    ; `live/commit-fix`, without the turn, and waits for its turn when it does
-    ; more.
-    (let [ahead
-            (and edits
-                 (rt/edit-awaits-parked?)
-                 (do
-                   (take-session! s)
-                   (set! (.fixing s) true)
-                   (let [landed (and (ready? s) (fix-ahead! c id session ns (.code request) origin))]
-                     (set! (.fixing s) false)
-                     (leave-session! s)
-                     landed)))]
-      (when (and edits (not ahead))
-        (must "live.nrepl: the edits' turn could not be taken" (lock! (field s turn)))
-        0)
-      (if ahead
-          0
-          (eval-held! c request ns origin a leading edits)))))
+    (if (not edits)
+        (eval-held! c request ns origin a leading edits)
+        ; An edit that only defines paused functions again lands ahead of an
+        ; edit that waits for a thread parked on one (ruling 6): it is tried
+        ; with `live/commit-fix`, without the turn, and waits for its turn when
+        ; it does more. It may come before that edit has begun to wait: it looks
+        ; again as it waits for its turn (research round 63).
+        (let [ticket (queue! s)
+              (mut tried) 0]
+          (loop
+            (match (await-turn! s ticket (mut tried))
+              (Mine [] (do (eval-held! c request ns origin a leading edits) (break)))
+              (Stopped [] (do (interrupted! c id session NO-TURN) (break)))
+              (Ahead []
+                (do
+                  (take-session! s)
+                  (set! (.fixing s) true)
+                  (let [landed (and (ready? s) (fix-ahead! c id session ns (.code request) origin))]
+                    (set! (.fixing s) false)
+                    (leave-session! s)
+                    (when landed
+                      (leave-queue! s ticket)
+                      (break)))))))
+          0))))
 
 ;;; `eval!` with the edits' turn taken when EDITS (CODE is a definition).
 (defn eval-held! [(c (ptr Connection))
@@ -3678,8 +3859,7 @@
     (cond (not (ready? s))
             (do
               (when edits
-                (must "live.nrepl: the edits' turn could not be released"
-                      (unlock! (field s turn)))
+                (give-turn! s)
                 0)
               (refuse! c id session "state-unavailable" (.unavailable s)))
           ; `edit!` lets go of the turn
@@ -3842,17 +4022,17 @@
 ;;; standard error what was done, when anything was. 1 when the program's state
 ;;; cannot be had, and nothing is sent.
 (defn sync-all! [(s (ptr Server)) (a (dyn Allocator))] (-> i64)
-  (must "live.nrepl: the edits' turn could not be taken" (lock! (field s turn)))
+  (take-turn! s)
   (take-session! s)
   (if (not (ready? s))
       (do
-        (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
+        (give-turn! s)
         (leave-session! s)
         1)
       (if (.held s)
           ; the files are held: what they say is sent when they are let go
           (do
-            (must "live.nrepl: the edits' turn could not be released" (unlock! (field s turn)))
+            (give-turn! s)
             (leave-session! s)
             0)
           (let [report (converge! s a "" false false)]
@@ -4259,7 +4439,10 @@
     (must "live.nrepl: the session's lock could not be made"
           (sync/Mutex::init (field s lock)))
     (must "live.nrepl: the lock edits take turns by could not be made"
-          (sync/Mutex::init (field s turn)))
+          (sync/Mutex::init (field (field s turns) lock)))
+    (must "live.nrepl: the condition edits take turns by could not be made"
+          (sync/Condition::init (field (field s turns) changed)))
+    (set! (.left (field s turns)) (ArrayList::new [i64] a))
     (match (socket/TcpListener::listen a (field s listener) host port true 16)
       (Err [e] (do (eprintln "live: nREPL cannot listen: {}" e) -1))
       (Ok [_]

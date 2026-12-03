@@ -49,6 +49,11 @@ def decode(data: bytes, at: int = 0):
     return data[colon + 1:colon + 1 + n].decode(), colon + 1 + n
 
 
+# A request is answered within this many seconds, or the test fails: a client is
+# told every 5 s that its edit waits, so a limit on each read never passes.
+LONGEST = 300.0
+
+
 class Client:
     def __init__(self, port: int, timeout: float = 30.0):
         self.timeout = timeout
@@ -76,21 +81,20 @@ class Client:
                     raise ConnectionError("the program closed the connection")
                 self.buffer += more
 
-    def request(self, seconds: float | None = None, **message) -> dict:
+    def request(self, seconds: float = LONGEST, **message) -> dict:
         """Send MESSAGE and answer its reply: the one that says the request is
         done. What the program said meanwhile, an edit that had to wait, is the
-        reply's "notes". With SECONDS, a TimeoutError once that many pass with
-        no such reply, however much the program says meanwhile."""
+        reply's "notes". A TimeoutError once SECONDS pass with no such reply,
+        however much the program says meanwhile."""
         wanted = self.send(**message)
         notes = ""
-        deadline = None if seconds is None else time.monotonic() + seconds
+        deadline = time.monotonic() + seconds
         try:
             while True:
-                if deadline is not None:
-                    left = deadline - time.monotonic()
-                    if left <= 0:
-                        raise TimeoutError(f"no reply in {seconds} s")
-                    self.socket.settimeout(min(left, self.timeout))
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError(f"no reply in {seconds} s")
+                self.socket.settimeout(min(left, self.timeout))
                 reply = self.receive()
                 if reply.get("id") != wanted:
                     continue
@@ -99,10 +103,9 @@ class Client:
                     return reply
                 notes += reply.get("err", "")
         finally:
-            if deadline is not None:
-                self.socket.settimeout(self.timeout)
+            self.socket.settimeout(self.timeout)
 
-    def eval(self, code: str, seconds: float | None = None, **more) -> dict:
+    def eval(self, code: str, seconds: float = LONGEST, **more) -> dict:
         return self.request(seconds=seconds, op="eval", code=code, **more)
 
     def close(self):

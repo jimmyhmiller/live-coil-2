@@ -6661,9 +6661,50 @@
 (defn strands-guard [(l (ptr Lowering)) (body Code)] (-> Code)
   (if (= (len (load (.retyped l))) 0)
       body
-      `(if (rt/strands? ~(primitive/code-nth `(~(joined-lines (.retyped l))) 0))
+      ; which of them leave a thread where it is, the check says (`stranding`)
+      `(if (rt/strands? ~(primitive/code-nth `(~(primitive/code-str (strands-placeholder) (joined-lines (.retyped l)))) 0))
            (do (rt/publish-abandon!) 1)
            ~body)))
+
+;;; What the names begin with in the entry as it is lowered: each function given
+;;; other types, one to a line. The check leaves those a thread parked on them
+;;; would be left waiting on: a version the name had that is paused still
+;;; (`version?`). One the edit lets go on, with what it lacked put back, strands
+;;; nobody (research round 63).
+(defn strands-placeholder [] (-> (slice u8))
+  "live--strands\n")
+
+;;; The lines of NAMES, after the placeholder, whose old version is paused in
+;;; PAUSED (`state-paused`).
+(defn stranding [(names (slice u8)) (paused Code)] (-> (slice u8))
+  (let [(mut out) ""
+        (mut from) (len (strands-placeholder))]
+    (for [i (load from) (len names)]
+      (when (= (get names i) 10)
+        (let [name (subslice names (load from) i)
+              start (primitive/code-str name " as ")
+              (mut held) false]
+          (for [k 0 (primitive/code-count paused)]
+            (when (starts-with (primitive/code-source (primitive/code-nth (primitive/code-nth paused k) 2)) start)
+              (set! held true)
+              0))
+          (when (load held) (set! out (primitive/code-str (load out) name "\n")) 0)
+          (set! from (+ i 1))
+          0)
+        0))
+    (load out)))
+
+;;; F with each string that begins with the placeholder replaced by the names it
+;;; leaves (`stranding`).
+(defn with-stranding [(f Code) (paused Code)] (-> Code)
+  (cond (and (primitive/code-string? f) (starts-with (primitive/code-str f) (strands-placeholder)))
+          (primitive/code-nth `(~(stranding (primitive/code-str f) paused)) 0)
+        (primitive/code-list? f)
+          (let [out (primitive/code-list-new)]
+            (for [i 0 (primitive/code-count f)]
+              (primitive/code-list-push! out (with-stranding (primitive/code-nth f i) paused)))
+            (primitive/code-list-like f (primitive/code-list-done out)))
+        :else f))
 
 ;;; NAMES, one to a line, as a string.
 (defn joined-lines [(names (ptr (ArrayList (slice u8))))] (-> (slice u8))
@@ -9354,12 +9395,13 @@
                                          (module-loop-points
                                            ; the compiler's answers are of the checked
                                            ; forms: what is written again has none
-                                           (without-deferrals (with-placeholder (with-report (without-relays (primitive/code-nth done mi)
+                                           (without-deferrals (with-stranding (with-placeholder (with-report (without-relays (primitive/code-nth done mi)
                                                                                                              (field (resets) handled)
                                                                                                              (calm? (primitive/code-nth done mi)))
                                                                                              text)
                                                                                 (reach-placeholder)
                                                                                 reach)
+                                                                              (load paused))
                                                               dropped)))))
           (table-free! (mut table))
           `(do ~@(primitive/code-list-done out))))))

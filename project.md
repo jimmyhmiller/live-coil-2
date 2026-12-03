@@ -807,6 +807,23 @@ when the session serves nothing else: it waits no longer, nothing of it lands,
 its client is answered `interrupted`, and the edits behind it have their turn. A
 sync's client is told what its edit waits for, as an eval's is.
 
+Requests that edit take turns, in the order they came (`Turns`; research round
+63). One that waits for its turn is told so after a second, and every five, and
+can be interrupted there. An `eval` that only defines paused functions again, or
+puts back what they lack, is tried ahead of an edit that waits for a thread parked
+on one, and looks again as it waits: it may come before that edit has begun to
+wait. An edit that waits for the program has the session free, so others are
+compiled meanwhile, and stand aside too: how its wait ends is the waiting thread's
+own to know (`live.rt/reserve!`), and not the gate's.
+
+An edit that gives a function other types, with a thread parked on it, is refused
+as `old-code-in-use` when the thread would be left there: when the version it
+waits on is paused still once the edit has landed (`stranding`).
+
+A definition an `eval` gave the program is drift until the program has it from a
+file. A file that says the same, in a save that was rejected, does not count: the
+file may be put back, and then the two differ with nothing to send.
+
 A paused function waits until it is redefined, and sent again unchanged counts
 (SPEC.md A1). An `eval` that undoes what paused one leaves it paused, for its
 client to send again. A sync's files say each function as it is, so a save that

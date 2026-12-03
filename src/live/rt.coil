@@ -133,11 +133,12 @@
         forget-aside!
         waiting-thread
         give-up!
-        gave-up?
         say-given-up!
         reserved?
         holder-of
-        edit-awaits-parked?
+        awaits-parked
+        aside-reshapes?
+        Reserved
         forget-refusal-of-program
         survey-from!
         repoint-root!
@@ -1126,20 +1127,26 @@
 (defn split-wanted [] (-> (slice u8))
   (.split (aside)))
 
-;;; Whether an edit waits for the program because a thread parked on a paused
-;;; function holds what it lays out anew: then an edit that only defines
-;;; paused functions again may land ahead of it (ruling 6, 2026-11-28).
-(defn edit-awaits-parked? [] (-> bool)
+;;; Which wait for the program an edit is in because a thread parked on a paused
+;;; function holds what it lays out anew, by number; 0 when none is. Then an edit
+;;; that only defines paused functions again may land ahead of it (ruling 6,
+;;; 2026-11-28).
+(defn awaits-parked [] (-> i64)
   (let [g (ready-gate)
-        (mut found) false]
+        a (aside)
+        (mut found) 0]
     (lock-gate! g)
-    (when (and (> (.wanting g) 0) (.reshapes (aside)))
+    (when (and (!= (.waiting a) 0) (.waits-reshapes a))
       (for [i 0 (len (.members g))]
         (let [m (get (.members g) i)]
-          (when (and (.parked m) (> (len (holding m)) 0)) (set! found true) 0)))
+          (when (and (.parked m) (> (len (holding m)) 0)) (set! found (.waits a)) 0)))
       0)
     (unlock-gate! g)
-    found))
+    (load found)))
+
+;;; Whether the edit that just stood aside lays values out anew.
+(defn aside-reshapes? [] (-> bool)
+  (.reshapes (aside)))
 
 ;;; Whether a thread in a blocking call holds what the edit changes.
 (defn any-holding? [(g (ptr Gate))] (-> bool)
@@ -1368,14 +1375,17 @@
 
 ;;; Wait until the calling thread can have the program to itself (`quiet?`),
 ;;; and take it. With a LIMIT-MS above 0 it waits no longer than that, and
-;;; answers false when the program could not be had in time. Called with the
-;;; lock held.
+;;; answers false when the program could not be had in time. It answers false
+;;; too when a part of the edit is to land first, for a thread parked on a paused
+;;; function: SPLIT, when not null, is given the function, owned by malloc. The
+;;; caller's own: other threads wait here meanwhile. Called with the lock held.
 (defn alone-within! [(g (ptr Gate))
                      (self i64)
                      (expression bool)
                      (reshapes bool)
                      (limit-ms i64)
-                     (locate (ptr i8))] (-> bool)
+                     (locate (ptr i8))
+                     (split (ptr (slice u8)))] (-> bool)
   (let [tick
           (must "live: a wait could not be timed"
                 (time/Duration::new 0 20000000))
@@ -1383,7 +1393,6 @@
         (mut next) (+ began NOTICE-AFTER-MS)
         (mut had) true]
     (set! (.wanting g) (+ (.wanting g) 1))
-    (set! (.split (aside)) "")
     (loop (if (quiet? g reshapes)
               (break)
               (do
@@ -1394,10 +1403,10 @@
                 ; a thread parked on a function the edit defines again, that
                 ; holds what it lays out anew, would wait for the edit, and
                 ; the edit for it: the function goes first (ruling 3)
-                (when reshapes
+                (when (and reshapes (!= (primitive/cast i64 split) 0))
                   (let [parked (split-for g)]
                     (when (> (len parked) 0)
-                      (set! (.split (aside)) parked)
+                      (primitive/store! split (kept-text parked))
                       (set! had false)
                       (break))
                     0))
@@ -1441,7 +1450,7 @@
               (self i64)
               (expression bool)
               (reshapes bool)] (-> i64)
-  (alone-within! g self expression reshapes 0 (primitive/cast (ptr i8) 0))
+  (alone-within! g self expression reshapes 0 (primitive/cast (ptr i8) 0) (primitive/cast (ptr (slice u8)) 0))
   0)
 
 ;;; Let go of what H says the thread has, so an edit can land. Called with the
@@ -1480,7 +1489,10 @@
 ;;; thread that waits for the program for it (`reserve!`), and whether an
 ;;; interrupt gave the wait up (`give-up!`).
 (defstruct Aside
-  [(stood bool) (reshapes bool) (split (slice u8)) (waiting i64) (gave-up bool) (no-split bool)])
+  [(stood bool) (reshapes bool) (split (slice u8)) (waiting i64) (gave-up bool) (no-split bool)
+   ; of the wait: whether its edit lays values out anew, and how many there
+   ; have been
+   (waits-reshapes bool) (waits i64)])
 
 (defn aside [] (-> (ptr Aside))
   (primitive/alloc-static Aside))
@@ -1497,7 +1509,8 @@
 (defn publish-begin! [(reshapes bool)] (-> bool)
   (let [g (ready-gate)
         self (thread/current-id)
-        a (aside)]
+        a (aside)
+        (mut split) ""]
     (set! (.stood a) false)
     (lock-gate! g)
     (let [reserved (= (.owner g) self)
@@ -1510,18 +1523,22 @@
                                    false
                                    reshapes
                                    STAND-ASIDE-MS
-                                   (primitive/cast (ptr i8) 0))
+                                   (primitive/cast (ptr i8) 0)
+                                   (mut split))
                   :else
                     (alone-within! g
                                    self
                                    false
                                    reshapes
                                    0
-                                   (primitive/cast (ptr i8) 0)))
+                                   (primitive/cast (ptr i8) 0)
+                                   (mut split)))
           had (and took (publish-allowed! g reserved))]
       (unless took
         (set! (.stood a) true)
         (set! (.reshapes a) reshapes)
+        (when (> (len (.split a)) 0) (alloc/free (alloc/malloc-allocator) (.split a)) 0)
+        (set! (.split a) (load split))
         0)
       (when had
         (primitive/store! (inside-cell)
@@ -1588,21 +1605,43 @@
   (set! (.stood (aside)) false)
   0)
 
+;;; How a wait for the program ended (`reserve!`).
+(defsum Reserved
+  ; the calling thread has the program
+  (Had)
+  ; an interrupt gave the edit up (`give-up!`)
+  (GaveUp)
+  ; a part of the edit is to land first, for a thread parked on the paused
+  ; function NAME, which is the caller's
+  (Split [(name (slice u8))]))
+
 ;;; Wait, for as long as it takes, for the program the edit that stood aside
 ;;; could not have, and keep it: the edit is submitted again by this thread
 ;;; and lands at once. While this waits it says what it waits for. LOCATE
 ;;; names the function an address is in (`resolve-frames!`), so an edit that
 ;;; lays values out anew waits only for a thread in a blocking call that is
 ;;; inside a function the edit compiles again.
-(defn reserve! [(locate (ptr i8))] (-> i64)
+(defn reserve! [(reshapes bool) (locate (ptr i8))] (-> Reserved)
   (let [g (ready-gate)
-        self (thread/current-id)]
+        self (thread/current-id)
+        a (aside)
+        (mut split) ""]
     (lock-gate! g)
-    (set! (.waiting (aside)) self)
-    (set! (.gave-up (aside)) false)
-    (alone-within! g self false (.reshapes (aside)) 0 locate)
-    (set! (.waiting (aside)) 0)
-    (unlock-gate! g)))
+    (set! (.waiting a) self)
+    (set! (.gave-up a) false)
+    (set! (.waits-reshapes a) reshapes)
+    (set! (.waits a) (+ (.waits a) 1))
+    (let [had (alone-within! g self false reshapes 0 locate (mut split))
+          stopped (.gave-up a)]
+      (set! (.waiting a) 0)
+      ; one that could be had as it was given up is given up: its client was told
+      (when (and had stopped) (disown! g) (wake! g) 0)
+      (unlock-gate! g)
+      (cond stopped (do
+                      (when (> (len (load split)) 0) (alloc/free (alloc/malloc-allocator) (load split)) 0)
+                      (GaveUp))
+            had (Had)
+            :else (Split (load split))))))
 
 ;;; The thread that waits for the program, for an edit that stood aside; 0 when
 ;;; none does.
@@ -1625,10 +1664,6 @@
         0)
       (unlock-gate! g)
       waits)))
-
-;;; Whether the last wait for the program ended as an interrupt gave it up.
-(defn gave-up? [] (-> bool)
-  (.gave-up (aside)))
 
 ;;; Whether the calling thread has the program, reserved for the edit it is
 ;;; to submit again (`reserve!`).
