@@ -149,7 +149,9 @@ it would lose what its author meant.
 A definition sent with `eval` that no file says is *drift*: it runs, and a
 restart, which builds from the files, would not have it. Every `sync` reply
 says each as `(drift MODULE NAME)` until a file of the program says it (a save
-whose form lands, or a file that already has the form as it was sent).
+whose form lands, or a file that already has the form as it was sent), or until
+the program no longer has it: a sync deletes it with its file's form, or an
+`eval` deletes it.
 
 After each sync, and each `eval` that defines something, the program writes
 `.live/status` beside `.nrepl-port`: its process, the save of each file its

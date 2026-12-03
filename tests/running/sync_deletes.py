@@ -8,7 +8,9 @@
   `sync` says so (`pending-delete`), with why;
 - a definition an eval deletes that the file still has is sent again by the
   next `sync`, and what it paused goes on; an expression that calls it
-  meanwhile is told the compiler's error.
+  meanwhile is told the compiler's error;
+- one an eval gave the program is drift only while the program has it: not
+  once a sync or an eval deletes it (research round 52).
 
     tests/running/sync_deletes.py         (compiler from $COIL, else `coil`)
 
@@ -145,6 +147,31 @@ def main() -> int:
                   "(defined helper)" in said and "(recompiled uses-helper)" in said, said)
             check("and it runs", value("(uses-helper)") == "11", value("(uses-helper)"))
             check("a sync after it sends nothing", sync() == "()", sync())
+
+            def status() -> str:
+                return (work / ".live" / "status").read_text()
+
+            said = value("(defn uses-k [] (-> i64) 5)")
+            check("an eval defines a file's function again", "(redefined uses-k)" in said, said)
+            check("which is drift", sync() == '((drift "app" "uses-k"))', sync())
+            edit("(defn uses-k [] (-> i64) 4)\n", "")
+            said = sync()
+            check("deleted from the file, it is deleted and no drift", said == "((deleted uses-k))", said)
+            check("nor is it in the status", "(drift" not in status(), status())
+            check("nor does the next sync say it is", sync() == "()", sync())
+            said = value("(defn extra [] (-> i64) 5)\n(defn extra2 [] (-> i64) 6)")
+            check("an eval defines two functions no file has", "(defined extra)" in said and "(defined extra2)" in said, said)
+            said = value("(live/delete extra)")
+            check("an eval deletes one of them", "(deleted extra)" in said, said)
+            check("the status says at once that only the other is drift",
+                  '(drift "app" "extra2")' in status() and '"extra")' not in status(), status())
+            check("and so does a sync", sync() == '((drift "app" "extra2"))', sync())
+            # a global made from it keeps the program's constant: it has it still
+            said = value("(const N 8)\n(def made (var-static i64 N))")
+            check("an eval defines a constant and a global made from it", "(defined N)" in said, said)
+            said = value("(live/delete N)")
+            check("a delete that is refused leaves it drift",
+                  "(deleted N)" not in said and '(drift "app" "N")' in sync(), (said, sync()))
             client.close()
         finally:
             program.kill()

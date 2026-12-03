@@ -2408,9 +2408,11 @@
                              (_ false))]
             ; a definition a file has that an eval deletes: the file's
             ; tracker forgets it, and the next sync sends it again (research
-            ; round 34)
+            ; round 34). What an eval gave the program of it is gone: it is
+            ; not drift (research round 52)
             (when (starts-with text "(live/delete ")
               (let [name (trim (subslice text (len "(live/delete ") (- (len text) 1)))]
+                (undrift! s a ns name)
                 (for [k 0 (len (.files s))]
                   (let [file (elem (mut (.files s)) k)]
                     (when (= (.module (.tracked file)) ns)
@@ -2425,7 +2427,8 @@
         (files/free-forms! a (mut forms))
         0))))
 
-;;; The definition KEY of MODULE is a file's again: it is not drift.
+;;; The definition KEY of MODULE is a file's again, or the program no longer has
+;;; it: it is not drift.
 (defn undrift! [(s (ptr Server)) (a (dyn Allocator)) (module (slice u8)) (key (slice u8))] (-> i64)
   (let [(mut k) 0]
     (loop
@@ -2875,6 +2878,12 @@
                                         (push-str! (mut report) ")")
                                         0))
                                   (_ 0)))
+                              0))
+                          ; what an eval gave the program of one it deleted is
+                          ; gone too (research round 52)
+                          (for [i 0 (len (.deletes (.plan part)))]
+                            (when (get in-deletes i)
+                              (undrift! s a (.module (.tracked f)) (get (.deletes (.plan part)) i))
                               0))
                           (files/land! a (field f tracked) (get texts k) (field part plan)
                                        (slice in) (slice in-deletes))
