@@ -346,6 +346,12 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# A trait is edited in a program with generics bounded by it.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/bounded.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # A function value of a generic's instance calls the generic as it is.
 if [ $# = 0 ]; then
   out=$(COIL="$COIL" python3 tests/running/generic_instances.py 2>&1); rc=$?

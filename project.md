@@ -359,6 +359,10 @@ and each of its instances is built again.
   is compiled again. A method an edit sends as the program has it, with an impl of
   which another changed, is compiled again by what the edit changes besides
   (`sent-as-it-is?`).
+- What live keeps of a generic for each instance, its cell's accessor and those of
+  the storage it owns, is bounded as the generic is. An edit to a trait declares
+  those bounded by it again, of the same name, for which Coil keeps each instance's
+  storage (`rebound!`; research round 66).
 - A trait object that may be of a changed type is made again, and the object
   it points at built again as its type is now: where the edit has put it,
   when it is a global's cell, and otherwise in memory of its own from

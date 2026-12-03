@@ -1430,6 +1430,7 @@
   (-> i64)
   (if (generic? f)
       (let [instances (instances-of cell)]
+        (set! (.handled l) (primitive/code-str "cell " (key-of (.module l) cell)) 1)
         (primitive/code-list-push! (.out l) `(retire-defn ~cell))
         (primitive/code-list-push! (.out l)
                                    (cell-of cell implementation f))
@@ -1604,6 +1605,91 @@
   (set! (.handled l) (primitive/code-str "stub " (key-of module key)) 1)
   0)
 
+;;; Whether the type parameters of F, a generic, are bounded by a trait this edit
+;;; defines again.
+(defn bounded-anew? [(l (ptr Lowering)) (module Code) (f Code)] (-> bool)
+  (let [(mut traits) (ArrayList::new [(slice u8)] (malloc-allocator))
+        (mut found) false]
+    (when (generic? f)
+      (for [i 0 (len (load (.changed l)))]
+        (let [q (get (load (.changed l)) i)]
+          (when (trait-name? l q) (push! (mut traits) q) 0)))
+      (when (> (len traits) 0)
+        (set! found (mentions-types? l (primitive/code-nth f (header-end f)) module (mut traits)))
+        0)
+      0)
+    (free! (mut traits))
+    (load found)))
+
+;;; What live keeps of a generic for each of its instances, its cell's accessor and
+;;; those of the storage it owns, is bounded as the generic is, and a trait this
+;;; edit defines again is another than the one they were bounded by: nothing
+;;; compiled after could call them (research round 66). Each is declared again, of
+;;; the same name, for which Coil keeps each instance's storage and what it holds.
+(defn rebound! [(l (ptr Lowering)) (entries (ptr Table))] (-> i64)
+  (when (> (len (load (.changed l))) 0)
+    (let [all (table-entries entries)
+          records (primitive/code-nth (state-storage (primitive/code-session-state (empty-state))) 0)
+          (mut seen) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))]
+      (for [i 0 (primitive/code-count all)]
+        (let [e (primitive/code-nth all i)
+              module (entry-module e)
+              source (entry-source e)]
+          (when (bounded-anew? l module source)
+            ; one this edit makes, or has declared again as it compiled the
+            ; generic (`install!`), is bounded by the trait as it is
+            (when (and (defined? (qualified module (entry-cell e)))
+                       (match (get (load (.handled l)) (primitive/code-str "cell " (key-of module (entry-cell e))))
+                         (Some [_] false)
+                         (None [] true)))
+              (primitive/code-list-push! (.elsewhere l) `(~module (retire-defn ~(entry-cell e))))
+              (primitive/code-list-push! (.elsewhere l)
+                                         `(~module ~(cell-of (entry-cell e) (entry-implementation e) source)))
+              0)
+            (for [k 0 (primitive/code-count records)]
+              (let [record (primitive/code-nth records k)
+                    items (primitive/code-nth record 2)]
+                (when (and (same-text? (primitive/code-nth record 0) module)
+                           (= (owner-of-key (primitive/code-str (primitive/code-nth record 1)))
+                              (owner-of-key (primitive/code-source (entry-name e)))))
+                  (for [n 0 (primitive/code-count items)]
+                    (let [name (primitive/code-nth (primitive/code-nth items n) 0)]
+                      (when (> (len (item-parameters (primitive/code-nth items n))) 0)
+                        (redeclare! l module name (mut seen))
+                        (redeclare! l module (suffixed name "--first") (mut seen))
+                        0)))
+                  0)))
+            0)))
+      (free! (mut seen)))
+    0)
+  0)
+
+;;; The function NAME of MODULE is declared again as the program has it, once in
+;;; an edit, unless the edit retires it (`refuse-generic-static!`).
+(defn redeclare! [(l (ptr Lowering)) (module Code) (name Code) (seen (ptr (HashMap (slice u8) i64)))] (-> i64)
+  (let [target (qualified module name)
+        q (primitive/code-source target)]
+    (when (and (match (get (load seen) q) (Some [_] false) (None [] true))
+               (match (get (load (.handled l)) (primitive/code-str "storage gone " q)) (Some [_] false) (None [] true)))
+      (set! seen q 1)
+      (match (primitive/definition-source target)
+        (primitive/Answer [form]
+                          (do
+                            (primitive/code-list-push! (.elsewhere l) `(~module (retire-defn ~name)))
+                            (primitive/code-list-push! (.elsewhere l) `(~module ~(written-at form name)))
+                            0))
+        (primitive/NotInProgram [] 0)
+        (primitive/NoProgram [] 0))
+      0)
+    0))
+
+;;; Whether the program has a definition TARGET, a qualified name.
+(defn defined? [(target Code)] (-> bool)
+  (match (primitive/definition-kind target)
+    (primitive/KindIs [_] true)
+    (primitive/KindNotInProgram [] false)
+    (primitive/KindNoProgram [] false)))
+
 ;;; What this edit lays out anew, once every type is, goes through stubs as it is
 ;;; now (research round 64). A function or method the edit defines again itself is
 ;;; not compiled again as what uses a changed type is (`recheck-entries!`), and
@@ -1636,7 +1722,15 @@
                   (primitive/code-list-push! (.elsewhere l) `(~module (retire-defn ~key)))
                   (primitive/code-list-push! (.elsewhere l)
                                              `(~module ~(stub-of (checked-module? module) (entry-cell e) (entry-source e))))))
-            (recheck-dependents! l entries (qualified module key) key (.affected l))
+            ; one whose type parameters alone name it passes and answers what it
+            ; did: it names a trait, which has no layout
+            (when (mentions-types? l
+                                   `(~(primitive/code-nth (entry-source e) (params-at (entry-source e)))
+                                      ~(primitive/code-nth (entry-source e) (+ (params-at (entry-source e)) 1)))
+                                   module
+                                   (.affected l))
+              (recheck-dependents! l entries (qualified module key) key (.affected l))
+              0)
             0)))
       (for [i 0 (primitive/code-count impls)]
         (let [record (primitive/code-nth impls i)
@@ -6720,6 +6814,7 @@
       0)
     (when (commits? m)
       (restub-rest! (mut l) entries)
+      (rebound! (mut l) entries)
       (refresh-instances! (mut l) entries)
       (paused-again! (mut l) entries)
       0)
