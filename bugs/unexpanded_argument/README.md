@@ -17,4 +17,5 @@ structs, vectors, `match`, `cond`, `println`) it is expanded.
 live finds the storage a function owns there (`stored`), and puts the point where a
 loop can be interrupted (`with-loop-points`). Storage a macro asks for in such an
 argument starts anew with each edit to the function, with nothing said, and a loop in
-one is not stopped by an interrupt.
+one is not stopped by an interrupt, which is answered `done`: it runs on, and the
+client's next request is not answered (`tests/running/arguments.py`).
