@@ -779,7 +779,10 @@ A function holds what an edit lays out anew when it depends on it, as the
 compiler says (`coil.meta/dependents` of each type laid out anew, and of each
 global given a new cell), or calls a function whose signature names such a type:
 it may have the value from that one and never name its type (`note-holder!`,
-`live.rt/touched?`). One the edit compiles again for
+`live.rt/touched?`). So does what calls a function that depends on it and may
+hand out a pointer, as its signature says: it returns anything but a number or a
+truth, or is given somewhere to write one. The pointer may be into such a value,
+to a field of it (`(ptr i64)`; research round 60). One the edit compiles again for
 another reason holds nothing of it, and is not waited for: a paused function
 whose missing callee the edit puts back, or one the edit's forms define again
 (research round 59). Before that a save that put back a deleted function, and
@@ -789,13 +792,31 @@ on the caller, which waited for the save.
 An edit that puts back a function an earlier edit deleted is taken as one that
 defines a paused function again is: alone it lands ahead of one that waits, and
 as part of an edit a parked thread holds up, it lands first, alone
-(`gives-back?`). It is not when a `defn*` still calls the deleted function as it
+(`gives-back?`), with the paused function when the edit defines that again too:
+it may call what is put back (research round 62). When that is not enough, every
+function a sync gives another meaning lands first, as an edit of its own that
+waits for threads inside their regions (`turns?`): one given the types it had, or
+one a `defn*` calls still. A part lands first only when the function is paused no
+longer with it (`(live/frees NAME)`), and an edit that lands whole lands no such
+part. When nothing of the edit lets the thread go on, it waits, and an interrupt's
+answer says whether a part had landed. It is not when a `defn*` still calls the deleted function as it
 was ("Versions a name had"): that one would change under a thread's region.
 
 An edit that waits can be stopped (`interrupt`; round 59), by its id, or by none
 when the session serves nothing else: it waits no longer, nothing of it lands,
 its client is answered `interrupted`, and the edits behind it have their turn. A
 sync's client is told what its edit waits for, as an eval's is.
+
+A paused function waits until it is redefined, and sent again unchanged counts
+(SPEC.md A1). An `eval` that undoes what paused one leaves it paused, for its
+client to send again. A sync's files say each function as it is, so a save that
+undoes what paused one sends it again, and it goes on (research round 60).
+Nothing says what a paused function lacks: a pause calls nothing its function
+did, so the compiler has no dependent to name. Each is checked again from its
+source by every sync that does more than give functions other bodies
+(`paused-again!`): one that gives a function other types, or changes a type, a
+global or a constant. One that stays paused, and for the same reason, is not said
+again, and does not keep a change that lands whole from landing.
 
 A woken thread goes back into its region ahead of an edit that waits, as one
 back from a blocking call does.

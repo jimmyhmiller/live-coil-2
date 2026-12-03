@@ -83,6 +83,8 @@
    ; (`take-session!`): the request it serves, if any, is the one the session
    ; works on, adopting the program's state for it or compiling it
    (holder i64)
+   ; whether a part of the edit being compiled has landed first (`land-first!`)
+   (ahead bool)
    ; whether a submission since the last `forget-interrupted!` was cancelled
    ; by an interrupt (`jit-cancelled?`). Under the session's lock
    (interrupted bool)
@@ -1165,7 +1167,7 @@
 ;;; held.
 (defn given-up! [(s (ptr Server))] (-> i64)
   (rt/release-reserved!)
-  (rt/say-given-up!)
+  (rt/say-given-up! (.ahead s))
   (set! (.interrupted s) true)
   0)
 
@@ -1174,8 +1176,51 @@
 ;;; anew, and goes on once NAME is defined again. True when it landed; false
 ;;; when it does not compile alone, and then `old-code` says why. Called with
 ;;; the server's lock held.
-(defn land-first! [(s (ptr Server)) (a (dyn Allocator)) (name (slice u8))] (-> bool)
-  (match (rt/fix-of name)
+;;; TEXT as a string of Coil's, owned by A.
+(defn quoted-text [(a (dyn Allocator)) (text (slice u8))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (push-quoted! (mut out) text)
+    (finish! (mut out))))
+
+;;; The edit may say several ways for NAME to go on: what it puts back with
+;;; NAME's definition, that alone, and every function it gives another meaning.
+;;; The first that compiles, and leaves NAME paused no longer, lands (`Landed`).
+;;; When none does, the edit is refused if it defines NAME itself (`Refused`,
+;;; with why in `old-code`; ruling 3); else it waits for the thread as for any
+;;; other (`Waits`): another client's edit may let it go on.
+;;; WHOLE: the edit lands whole or not at all, and no other of its functions
+;;; lands before it.
+(defsum First (Landed) (Refused) (Waits))
+
+(defn land-first! [(s (ptr Server)) (a (dyn Allocator)) (name (slice u8)) (whole bool)] (-> First)
+  (let [(mut n) 0
+        (mut landed) false
+        (mut own) false]
+    (loop
+      (match (rt/fix-at name (load n))
+        (None [] (break))
+        (Some [fix]
+          (do
+            ; the edit's own say of it goes when an ordinary edit is compiled
+            (let [last (.ordinary fix)]
+              (when (.own fix) (set! own true) 0)
+              (unless (and last whole)
+                (when (> (len (.old-code s)) 0) (alloc/free a (.old-code s)) 0)
+                (set! (.old-code s) "")
+                (set! landed (land-fix! s a name (load n)))
+                0)
+              (set! n (+ (load n) 1))
+              (when (or (load landed) (.interrupted s) last) (break)))))))
+    (when (load landed) (set! (.ahead s) true) 0)
+    (cond (load landed) (Landed)
+          (or (load own) (.interrupted s)) (Refused)
+          :else (do
+                  (when (> (len (.old-code s)) 0) (alloc/free a (.old-code s)) 0)
+                  (set! (.old-code s) "")
+                  (Waits)))))
+
+(defn land-fix! [(s (ptr Server)) (a (dyn Allocator)) (name (slice u8)) (n i64)] (-> bool)
+  (match (rt/fix-at name n)
     (None []
           (do
             (set! (.old-code s)
@@ -1185,7 +1230,11 @@
           (let [module (copy (.module fix))
                 code (copy (.source fix))
                 holder (copy (rt/holder-of name))
-                source (text3 a (text3 a "(module " module ")\n(import \"live\")\n") code "\n")
+                ordinary (.ordinary fix)
+                source (text3 a
+                              (text3 a "(module " module ")\n(import \"live\")\n")
+                              (text3 a "(live/frees " (quoted-text a name) ")\n")
+                              (text3 a code "\n" ""))
                 ; written by live, not where the edit is: its diagnostic names
                 ; the submission
                 (mut none) (ArrayList::new [Place] a)
@@ -1195,7 +1244,7 @@
                     ; it lands ahead of the edit that waits, which goes on
                     ; saying what it replaces
                     (let [first (do (submitting! s)
-                                    (let [status (edit/compile-fix! (field s session) a source)]
+                                    (let [status (if ordinary (edit/compile! (field s session) a source) (edit/compile-fix! (field s session) a source))]
                                       (submitted! s false)
                                       status))]
                       (if (and (!= first 0) (rt/stood-aside?))
@@ -1209,7 +1258,7 @@
                             (let [again (if (rt/gave-up?)
                                             (do (given-up! s) first)
                                             (do (submitting! s)
-                                            (let [status (edit/compile-fix! (field s session) a source)]
+                                            (let [status (if ordinary (edit/compile! (field s session) a source) (edit/compile-fix! (field s session) a source))]
                                               (submitted! s false)
                                               status)))]
                               (when (!= again 0) (rt/release-reserved!) 0)
@@ -1243,6 +1292,11 @@
                      (whole bool)]
   (-> i64)
   (set! (.old-code s) "")
+  ; one tried ahead of an edit that waits leaves what that one has found
+  (unless (.fixing s)
+    (set! (.ahead s) false)
+    (rt/no-split! false)
+    0)
   (let [(mut status) (submit-once! s a source places whole)
         ; the paused function a thread parked on it waits for, which this edit
         ; defines again, while the thread holds what the edit lays out anew
@@ -1254,12 +1308,15 @@
             ; region, and the edit is sent again (ruling 3); one that does not
             ; compile alone refuses the edit (`old-code`)
             (> (len (load split)) 0)
-              (if (land-first! s a (load split))
-                  (do
-                    (set! status (submit-once! s a source places whole))
-                    (set! split (if (and (!= (load status) 0) (rt/stood-aside?)) (copy (rt/split-wanted)) ""))
-                    0)
-                  (break))
+              (do
+                (match (land-first! s a (load split) whole)
+                  (Landed [] 0)
+                  (Refused [] (break))
+                  ; nothing of it lets the thread go on: it waits
+                  (Waits [] (rt/no-split! true)))
+                (set! status (submit-once! s a source places whole))
+                (set! split (if (and (!= (load status) 0) (rt/stood-aside?)) (copy (rt/split-wanted)) ""))
+                0)
             (not (rt/stood-aside?)) (break)
             :else
               (do

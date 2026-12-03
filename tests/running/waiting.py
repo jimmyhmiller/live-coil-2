@@ -14,7 +14,8 @@ the loop waits there.
 - A function holds it that got it from another, and never names its type: a
   value, a pointer, an argument not passed yet, through a method, a generic, a
   trait object or a function value; also when the edit defines that function
-  again. One that has only a number from it does not.
+  again. So does one that got a pointer into it, whatever that points at
+  (round 60). One that has only a number from it does not.
 - Laid out alone it waits: its client is told what for, a sync's as an eval's;
   `od` put back by another client lands ahead of it, and then it lands.
 - Interrupted, by its id or by none, an eval or a sync, it is answered
@@ -67,6 +68,11 @@ GIVERS = """(defn got [] (-> Dog) (load (.cell dog)))
 (impl Kennel (gives [(s (ptr Kennel))] (-> (ptr Dog)) (.cell dog)))
 (def kennel (var-static Kennel (Kennel :n 1)))
 (def giver (var-static (fnptr (cc/C) [] (ptr Dog)) (primitive/fnptr-of give)))
+(defn age-cell [] (-> (ptr i64)) (primitive/field (.cell dog) age))
+(defn write-cell [(to (ptr (ptr i64)))] (-> i64) (do (primitive/store! to (age-cell)) 0))
+(defstruct Pen [(n i64) (d Dog) (m i64)])
+(def pen (var-static Pen (Pen :n 1 :d (Dog :age 9) :m 3)))
+(defn pen-cell [] (-> (ptr i64)) (primitive/field (.cell pen) m))
 (defn low [] (-> i64) (ev 4))
 (defn mid [] (-> i64) (low))
 """
@@ -82,6 +88,9 @@ HOLDERS = {
     "in a trait's method": "(any (give))",
     "in a trait object's method": "(has (primitive/make-dyn Has (give)))",
     "from a function value": "(let [d (primitive/call-ptr (primitive/load (.cell giver)))] (ev 4) (age-at d))",
+    "a function's pointer to a field": "(let [q (age-cell)] (ev 4) (primitive/load q))",
+    "a pointer a function wrote": "(let [q (primitive/alloc-stack (ptr i64))] (write-cell q) (ev 4) (primitive/load (primitive/load q)))",
+    "a pointer past it in another struct": "(let [q (pen-cell)] (ev 4) (primitive/load q))",
     "two calls up": "(let [d (give)] (mid) (age-at d))",
 }
 
@@ -255,6 +264,28 @@ def main() -> int:
         said = p.ask(op="sync").wait(30)
         p.check("and so does one after it", "(changed Dog)" in (said or {}).get("value", ""), said)
 
+    # ev was given other types, with a body that read the struct, and that was
+    # undone: the thread is in a function that counts as one that holds it, so
+    # what it lacks lands first, and ev calls what is put back (research round 62)
+    ev = "(defn ev [(n i64)] (-> i64) (if (= n 0) 100 (od (- n 1))))"
+    with Program("two saves, after a version that read it", FREE) as p:
+        for text in (p.text.replace(ev, "(defn ev [(n i64) (k i64)] (-> i64) (+ n k (.age (.cell dog))))"), p.text):
+            p.app.write_text(text)
+            said = p.ask(op="sync").wait(30)
+            p.check("ev is given other types, or its own back", "(retyped ev)" in (said or {}).get("value", ""), said)
+        p.turning(True)
+        p.save((OD, ""))
+        said = p.ask(op="sync").wait(30)
+        p.check("the first pauses ev", "(paused ev" in (said or {}).get("value", ""), said)
+        p.turning(False)
+        p.save((DOG, DOG2), ("(= n 0) 100", "(= n 0) 101"))
+        said = p.ask(op="sync").wait(30)
+        p.check("the second lands whole", "(changed Dog)" in (said or {}).get("value", "")
+                and "pending" not in said["value"] and "rejected" not in said["value"], said)
+        p.turning(True)
+        said = p.ask(op="sync").wait(30)
+        p.check("and leaves nothing to send", (said or {}).get("value") == "()", said)
+
     with Program("the loop holds the struct", HOLDS) as p:
         p.parks()
         said = p.value(OD + "\n" + DOG2)
@@ -262,6 +293,50 @@ def main() -> int:
         p.turning(True)
         got = p.value("(primitive/load (.cell last))")
         p.check("and the loop reads what it held", got == "3", got)
+
+    # a function given its types back is another to what runs it, so it waits
+    # for threads inside their regions, and lands before the struct
+    with Program("od given its types back", HOLDS) as p:
+        said = p.value("(defn od [(n i64) (k i64)] (-> i64) (+ n k))")
+        p.check("od given other types pauses ev", "(paused ev" in said, said)
+        p.turning(False)
+        p.save((DOG, DOG2))
+        # the file says od as it was built, so the sync's tracker has nothing to
+        # send for it: it is given the other types by a save too
+        p.app.write_text(p.text.replace(OD, "(defn od [(n i64) (k i64)] (-> i64) (+ n k))"))
+        p.ask(op="sync").wait(30)
+        p.save((DOG, DOG2))
+        said = p.ask(op="sync").wait(30)
+        p.check("a save that gives them back and lays out the struct lands",
+                "(changed Dog)" in (said or {}).get("value", "") and "pending" not in said["value"], said)
+        p.turning(True)
+        got = p.value("(primitive/load (.cell last))")
+        p.check("and the loop reads what it held", got == "3", got)
+
+    with Program("a part landed first, then interrupted", HOLDS) as p:
+        p.parks()
+        p.value("(do (primitive/store! (.cell stay) 1) 0)")
+        waiting = p.ask(op="eval", ns="app", code=OD + "\n" + DOG2)
+        p.check("the rest waits for the loop, in its region", waiting.waits() and "inside (live/steady)" in waiting.told[0],
+                (waiting.reply, waiting.told))
+        waiting.interrupt(True)
+        said = waiting.wait(10) or {}
+        p.check("and what it is answered says what landed", "interrupted" in said.get("status", [])
+                and "what a paused function lacked had landed first" in said.get("err", "")
+                and "nothing else of it landed" in said["err"], said)
+
+    # nothing in the edit lets the loop go on: it waits, and lands nothing first
+    with Program("an edit that does not help", HOLDS) as p:
+        p.parks()
+        p.save((OD, "(defn new-one [] (-> i64) 1)"), (DOG, DOG2))
+        waiting = p.ask(op="sync")
+        p.check("waits, and its client is told", waiting.waits(), (waiting.reply, waiting.told))
+        got = p.value("(new-one)")
+        p.check("and no part of it has landed", got.startswith("ERR does-not-compile"), got)
+        p.value(OD)
+        said = waiting.wait(20)
+        p.check("od put back, all of it lands", "(changed Dog)" in (said or {}).get("value", "")
+                and "(defined new-one)" in said["value"], said)
 
     with Program("od put back ahead", HOLDS) as p:
         p.parks()

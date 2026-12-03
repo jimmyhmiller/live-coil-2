@@ -127,6 +127,8 @@
         fixes!
         Fix
         fix-of
+        fix-at
+        no-split!
         split-wanted
         forget-aside!
         waiting-thread
@@ -656,9 +658,14 @@
             0
             (primitive/load (compile-time-why-length))))
 
-;;; An edit that waited for the program was interrupted (`give-up!`).
-(defn say-given-up! [] (-> i64)
-  (say-compile-time-why! "live: it was interrupted as it waited for the program: nothing of it landed\n" "" "" "" ""))
+;;; An edit that waited for the program was interrupted (`give-up!`). AHEAD:
+;;; a part of it had landed first, for a thread parked on a paused function.
+(defn say-given-up! [(ahead bool)] (-> i64)
+  (say-compile-time-why!
+    (if ahead
+        "live: it was interrupted as it waited for the program: what a paused function lacked had landed first, for the thread that waited on it, and nothing else of it landed\n"
+        "live: it was interrupted as it waited for the program: nothing of it landed\n")
+    "" "" "" ""))
 
 ;;; Whether the last submission was stopped as it was about to land
 ;;; (`publish-allowed!`), or as it waited for the program (`give-up!`): it
@@ -836,8 +843,12 @@
 ;;; How many functions deep a thread's stack is read.
 (const FRAMES-READ 64)
 
-;;; A paused function an edit defines again (`Edit`'s `fixes`).
-(defstruct Fix [(name (slice u8)) (module (slice u8)) (source (slice u8))])
+;;; What of an edit may land first for a thread parked on the paused function
+;;; NAME (`Edit`'s `fixes`): SOURCE, sent to MODULE. OWN: it is NAME's own
+;;; definition, which the edit has, alone. ORDINARY: it lands as an edit does,
+;;; waiting for threads inside their regions, and not ahead of them.
+(defstruct Fix
+  [(name (slice u8)) (module (slice u8)) (source (slice u8)) (own bool) (ordinary bool)])
 
 ;;; What the edit whose entry ran last compiles again: the code its cells
 ;;; held, by address; functions that are no cell's, by name; and the types it
@@ -931,11 +942,12 @@
     (unlock-gate! g)))
 
 ;;; The edit defines again NAME, a paused function of MODULE, as SOURCE.
-(defn fixes! [(name (slice u8)) (module (slice u8)) (source (slice u8))] (-> i64)
+(defn fixes! [(name (slice u8)) (module (slice u8)) (source (slice u8)) (own bool) (ordinary bool)] (-> i64)
   (let [g (gate)]
     (lock-gate! g)
     (push! (field (edit) fixes)
-           (Fix :name (kept-text name) :module (kept-text module) :source (kept-text source)))
+           (Fix :name (kept-text name) :module (kept-text module) :source (kept-text source)
+                :own own :ordinary ordinary))
     (unlock-gate! g)))
 
 ;;; From now until `(survey! false)`, the entry's cell writes say what they
@@ -1053,6 +1065,7 @@
         ; not defined again by it: the edit waits for it as for any other
         ; (research round 22)
         (when (and (= (len found) 0)
+                   (not (.no-split (aside)))
                    (.parked m)
                    ; what it is inside is read first (`resolve-frames!`): it may
                    ; hold nothing the edit lays out anew
@@ -1066,14 +1079,32 @@
           0)))
     found))
 
-;;; The definition the landing edit gives NAME, a paused function, and its
-;;; module: `(Some FIX)`, or `(None)`.
+;;; What the landing edit gives NAME, a paused function, to go on with, and its
+;;; module: `(Some FIX)`, or `(None)`. There may be several, to be tried in turn
+;;; (`fix-at`).
 (defn fix-of [(name (slice u8))] (-> (Option Fix))
+  (fix-at name 0))
+
+;;; The one of them after the first N. One that waits for threads inside their
+;;; regions comes after the others.
+(defn fix-at [(name (slice u8)) (n i64)] (-> (Option Fix))
   (let [e (edit)
-        (mut found) (None [Fix])]
-    (for [i 0 (len (.fixes e))]
-      (when (= (.name (get (.fixes e) i)) name) (set! found (Some (get (.fixes e) i))) 0))
+        (mut found) (None [Fix])
+        (mut left) n]
+    (for [pass 0 2]
+      (for [i 0 (len (.fixes e))]
+        (let [f (get (.fixes e) i)]
+          (when (and (= (.name f) name) (= (.ordinary f) (= pass 1)))
+            (when (= (load left) 0) (set! found (Some f)) 0)
+            (set! left (- (load left) 1))
+            0))))
     (load found)))
+
+;;; Nothing of the edit can land first for the threads parked on paused
+;;; functions (ON): it waits for them as for any other (`split-for`).
+(defn no-split! [(on bool)] (-> i64)
+  (set! (.no-split (aside)) on)
+  0)
 
 ;;; The function a thread parked on NAME is inside that holds what the edit
 ;;; lays out anew, as it is written; "" when no such thread holds anything.
@@ -1449,7 +1480,7 @@
 ;;; thread that waits for the program for it (`reserve!`), and whether an
 ;;; interrupt gave the wait up (`give-up!`).
 (defstruct Aside
-  [(stood bool) (reshapes bool) (split (slice u8)) (waiting i64) (gave-up bool)])
+  [(stood bool) (reshapes bool) (split (slice u8)) (waiting i64) (gave-up bool) (no-split bool)])
 
 (defn aside [] (-> (ptr Aside))
   (primitive/alloc-static Aside))

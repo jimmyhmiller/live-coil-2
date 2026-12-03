@@ -292,6 +292,18 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# A function an edit pauses goes on once an edit undoes that one.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/undo.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
+# A program whose modules have (export …) lists is edited as any other.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/exports.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # A struct with a trait impl, laid out anew in a program of two files.
 if [ $# = 0 ]; then
   out=$(COIL="$COIL" python3 tests/running/trait_files.py 2>&1); rc=$?
