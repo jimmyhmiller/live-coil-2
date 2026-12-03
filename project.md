@@ -901,21 +901,19 @@ Jimmy, 2026-11-29): no thread runs what it replaces, and a thread may be held
 in its region by a lock that a thread waiting on the function holds, which it
 lets go once the function is defined again. It waits only for an edit or an
 expression that has the program, and what earlier edits retired is not given
-back after it.
+back after it, but with a later one.
 
-What edits retire is not given back at all for now (`RECLAIMS` in
-`live.nrepl`; research round 48, live-coil-2-bugs c6nixijn9qz). Coil frees a
-retired function's constant data with its code, and the program may still
-point at it: a string literal the function stored in a global read as whatever
-was there next, or faulted, once the function was defined again. No thread is
-in the code, so the gate cannot tell. Kept, a program grows by about 60 KB an
-edit (measured over 100 edits), which breaks the rule that memory is bounded;
-a wrong value with no error is worse. Code can outlive its function as data
-does, where live cannot see it: a pointer to an anonymous function or to a
-generic's instance, a trait object's table, a thread started on an anonymous
-function. So a Coil that keeps a session's constant data is not enough to give
-code back again: it has to say which retired code nothing can point at.
-tests/running/kept_data.py holds both to that.
+Code that is retired is given back (`jit-reclaim-retired!`) after each edit that
+lands and each expression that compiles, once no thread can be running it
+(`live.rt/retired-clear?`; research round 52): no thread was parked or in a
+blocking call as the last edit took the program, no live function has been seen
+to run outside every region, and no edit's migrations run still. What cannot go
+then goes with a later one. The rest of what a program can go on pointing at is
+Coil's to keep: a session's constant data and static cells, one copy of each
+constant, and code whose address was taken other than by a name live retired (an
+anonymous function, a generic's instance, a trait object's table). From round 48
+to 52 nothing was given back, as Coil freed those too and the program read freed
+memory. tests/running/kept_data.py and reclaim_running.py hold both to it.
 
 Not done: a library's functions that run outside its callbacks (Veneer's
 event loop itself) run outside every region.

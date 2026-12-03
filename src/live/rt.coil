@@ -78,8 +78,7 @@
         relay-from!
         refill!
         stood-aside?
-        forget-landing!
-        landed-clear?
+        retired-clear?
         edit-begin!
         affects!
         lays-out?
@@ -1447,10 +1446,10 @@
         (set! (.reshapes a) reshapes)
         0)
       (when had
-        (primitive/store! (landing-cell)
-                          (and (= (.blocked g) 0)
-                               (= (.parked g) 0)
-                               (= (atomic/read (field g strays)) 0)))
+        (primitive/store! (inside-cell)
+                          (not (and (= (.blocked g) 0)
+                                    (= (.parked g) 0)
+                                    (= (atomic/read (field g strays)) 0))))
         0)
       (unlock-gate! g)
       had)))
@@ -1476,29 +1475,29 @@
                 0)))
     (let [reserved (= (.owner g) self)]
       (unless reserved (own! g self false) 0)
-      (primitive/store! (landing-cell) false)
+      (primitive/store! (inside-cell) true)
       (let [lands (publish-allowed! g reserved)]
         (unlock-gate! g)
         lands))))
 
-;;; Whether, when the edit that landed last took the program, no thread could
-;;; be running code an edit retires: none was in a blocking call or waiting on
-;;; a paused function (each is inside the functions that led there, and goes on
-;;; in their code), and no live function had run outside a region (where an
-;;; edit lands under it). Then what earlier edits retired is no thread's, and
-;;; can be given back (`jit-reclaim-retired!`). A function value is a stub,
-;;; which calls what its cell holds; an edit retires only an implementation no
-;;; cell holds any longer (one a retype or a deletion leaves in its cell stays).
-(defn landing-cell [] (-> (ptr bool))
+;;; Whether a thread may be in code an edit retired: as the last one took the
+;;; program, a thread was parked or in a blocking call, inside functions it may
+;;; have replaced, or a function had been seen to run outside every region; or
+;;; it landed without waiting for threads inside theirs (`publish-fix-begin!`).
+;;; A function value is a stub, which calls what its cell holds; an edit retires
+;;; only an implementation no cell holds any longer (one a retype or a deletion
+;;; leaves in its cell stays).
+(defn inside-cell [] (-> (ptr bool))
   (primitive/alloc-static bool))
 
-(defn landed-clear? [] (-> bool)
-  (primitive/load (landing-cell)))
-
-;;; Before an edit is submitted: what the last one found is not this one's.
-(defn forget-landing! [] (-> i64)
-  (primitive/store! (landing-cell) false)
-  0)
+;;; Whether no thread can be running code that is retired, so it can be given
+;;; back (`jit-reclaim-retired!`): what edits replaced, and the code of an
+;;; edit's migrations, which the submission after it retires while they may be
+;;; running still, or waiting on a paused function.
+(defn retired-clear? [] (-> bool)
+  (and (not (primitive/load (inside-cell)))
+       (= (.count (migrations)) 0)
+       (= (atomic/read (field (migrations) running)) 0)))
 
 ;;; Whether the edit just submitted stood aside (`publish-begin!`).
 (defn stood-aside? [] (-> bool)
@@ -1547,7 +1546,10 @@
 ;;; The migrations of the edit being published, which run once the session has
 ;;; accepted it (`land!`): how many, and each.
 (defstruct Migrations
-  [(count i64) (each (array (fnptr (cc/C) [] i64) 64))])
+  [(count i64)
+   (each (array (fnptr (cc/C) [] i64) 64))
+   ; how many edits' are running, or waiting on a paused function, atomically
+   (running i64)])
 
 (defn migrations [] (-> (ptr Migrations))
   (primitive/alloc-static Migrations))
@@ -1816,12 +1818,16 @@
         count (.count m)]
     (if (or (= count 0) (not (.ready g)) (!= (.owner g) (thread/current-id)))
         0
-        (do
+        ; its own: one that waits on a paused function lets the program go, and
+        ; the edit that defines the function may have some too
+        (let [each (primitive/load (field m each))]
+          (atomic/add (field m running) 1)
           (set! (.count m) 0)
           (when accepted
             (for [i 0 count]
-              (primitive/call-ptr (get (.each m) i)))
+              (primitive/call-ptr (get each i)))
             (keys-checked!))
+          (atomic/sub (field m running) 1)
           (clear! (field (key-checks) each))
           (release-gate! g)))))
 

@@ -208,6 +208,12 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# Code a thread may be running is not given back.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/reclaim_running.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # What code stored in the program outlives the code: a string literal reads as
 # it was stored after its function is defined again or deleted.
 if [ $# = 0 ]; then
