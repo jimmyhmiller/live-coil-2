@@ -36,12 +36,18 @@ reaches it over nREPL while it runs.
 The build of a program replies nothing, so a report step that follows a
 scenario's first edit has nothing to check and is passed over.
 
+`LIVE_NAP_TIMES=N` makes the long naps of the scenarios' programs, `(nap MS)` of a
+second or more, N times as long: an edit that is to land while a thread naps has that
+long, which a compiler that checks itself as it goes may need. Without it, they are as
+they are written.
+
 Exit 0 when every step of every scenario held.
 """
 from __future__ import annotations
 
 import concurrent.futures
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -58,10 +64,20 @@ import nrepl  # noqa: E402
 COIL = os.environ.get("COIL") or shutil.which("coil")
 
 
+NAP_TIMES = int(os.environ.get("LIVE_NAP_TIMES", "1"))
+
+
+def with_naps(text: str) -> str:
+    """TEXT, a scenario file's, with its long naps NAP_TIMES as long."""
+    if NAP_TIMES == 1:
+        return text
+    return re.sub(r"\(nap (\d{4,})\)", lambda m: f"(nap {int(m.group(1)) * NAP_TIMES})", text)
+
+
 def scenarios(path: Path):
     """Each scenario of PATH: its name and its steps (line, directive, source)."""
     name, steps, current = None, [], None
-    for number, line in enumerate(path.read_text().splitlines(), 1):
+    for number, line in enumerate(with_naps(path.read_text()).splitlines(), 1):
         if line.startswith(";;@ "):
             directive = line[4:].strip()
             if directive.startswith("scenario"):
