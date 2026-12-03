@@ -234,6 +234,61 @@
           (None [] (text3 a (self-path a) ".state" ""))))
     (Err [_] (text3 a (self-path a) ".state" ""))))
 
+;;; off_t is 64 bits on every target live serves
+(extern lseek :as "lseek" :cc (cc/C) [i32 i64 i32] (-> i64))
+(extern mmap :as "mmap" :cc (cc/C) [(ptr i8) i64 i32 i32 i32 i64] (-> (ptr i8)))
+(extern munmap :as "munmap" :cc (cc/C) [(ptr i8) i64] (-> i32))
+
+;;; MAP_PRIVATE | MAP_ANONYMOUS
+(const PRIVATE-PAGES (os/os-pick 34 4098 4098))
+
+;;; The state file at PATH, in pages of its own, which `unmap-state!` gives back
+;;; to the system whole. It is as large as the checked program (150 MB for a
+;;; small one), and needed only while the session adopts it; memory that malloc
+;;; is given back stays the process's. None when it cannot be read.
+;;;
+;;; The file is read, not mapped: a build that writes it again meanwhile would
+;;; take the pages of a mapping away from under the session, and a read of them
+;;; ends the program (SIGBUS).
+(defn map-state [(a (dyn Allocator)) (path (slice u8))] (-> (Option (slice u8)))
+  (match (fs/open-file a path fs/O_RDONLY 0)
+    (Err [_] (None))
+    (Ok [opened]
+      (let [(mut file) opened
+            fd (primitive/cast i32 (fs/File::fd (mut file)))
+            ; SEEK_END, then SEEK_SET
+            size (lseek fd 0 (: 2 i32))
+            start (lseek fd 0 (: 0 i32))
+            found
+              (cond (or (< size 0) (!= start 0)) (None [(slice u8)])
+                    (= size 0) (Some "")
+                    :else
+                      ; PROT_READ | PROT_WRITE
+                      (let [pages (mmap (primitive/cast (ptr i8) 0) size (: 3 i32)
+                                        (primitive/cast i32 PRIVATE-PAGES) (: -1 i32) 0)]
+                        (if (= (primitive/cast i64 pages) -1)
+                            (None [(slice u8)])
+                            (match (read-fill (fs/File::reader (primitive/alloc-stack Reader) (mut file)) pages size)
+                              ; all of it, or it is not the file it was
+                              (Ok [n]
+                                (if (= n size)
+                                    (Some (slice::new (primitive/cast (ptr u8) pages) size))
+                                    (do (unmap-state! (slice::new (primitive/cast (ptr u8) pages) size))
+                                        (None [(slice u8)]))))
+                              (Err [_]
+                                (do (unmap-state! (slice::new (primitive/cast (ptr u8) pages) size))
+                                    (None [(slice u8)])))))))]
+        (match (fs/File::close (mut file)) (Ok [_] 0) (Err [_] 0))
+        found))))
+
+;;; Give back the pages of STATE, which `map-state` made.
+(defn unmap-state! [(state (slice u8))] (-> i64)
+  (when (> (len state) 0)
+    (when (!= (munmap (primitive/cast (ptr i8) (data state)) (len state)) (: 0 i32))
+      (panic "live.nrepl: the pages of the program's state could not be given back"))
+    0)
+  0)
+
 ;;; Take the session's lock: this thread holds the session, and the request
 ;;; it serves, if any, is what an interrupt that names no id cancels
 ;;; (`interrupt-op!`).
@@ -258,8 +313,8 @@
         :else
           (let [a (alloc/malloc-allocator)
                 path (state-path a)]
-            (match (fs/read-file a path)
-              (Err [_]
+            (match (map-state a path)
+              (None []
                    (do
                      (set! (.unavailable s)
                            (text3 a
@@ -267,12 +322,14 @@
                                      path
                                      "; build the program with `coil build --emit-state` (or set LIVE_STATE)"))
                      false))
-              (Ok [bytes]
+              (Some [bytes]
                   (do
                     (set! (.session s) (jit/jit-session-new a))
                     (jit/jit-session-set-quiet! (field s session) true)
                     (if (= (jit/jit-session-adopt! (field s session) bytes) 0)
-                        (do (set! (.adopted s) true) (know-files! s) true)
+                        ; the session has what it keeps of the state in memory
+                        ; of its own
+                        (do (unmap-state! bytes) (set! (.adopted s) true) (know-files! s) true)
                         (do
                           (set! (.unavailable s)
                                 (text3 a
@@ -283,6 +340,7 @@
                                                  (jit/jit-diagnostic (field s
                                                                             session))
                                                  "")))
+                          (unmap-state! bytes)
                           false))))))))
 
 ; ---- replies -----------------------------------------------------------------------

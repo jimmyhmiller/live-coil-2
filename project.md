@@ -38,7 +38,9 @@ COIL_NAMESPACE_ROOTS=path/to/live-coil-2/src:. \
 ```
 
 The state file is found at `<executable>.state`, or where `LIVE_STATE` says. It
-belongs to that build: a session refuses one written by another. A build
+belongs to that build: a session refuses one written by another. It is read when
+the first request comes, and what was read is given back once the session has
+adopted it: the session has its own copy (150 MB for a small program). A build
 without `--emit-state` (`coil build`, `coil run`, `coil test`) is the program
 compiled as written; its server answers every `eval` `state-unavailable`.
 
