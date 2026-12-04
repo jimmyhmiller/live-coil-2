@@ -501,7 +501,11 @@ What live cannot see by type it does not find, and the edit lands (Jimmy,
 2026-11-28): a pointer in bytes (a `(ptr u8)` buffer, an integer, a cast), of
 which an edit that lays out anew a struct some pointer cast of the program
 converts to or from says `(cast-reaches app.Inner)` (`coil.meta/cast-structs`)
-and lands; a pointer of a type the edit does not change kept in the program's
+and lands, as does one whose values a function takes or answers when the program
+casts that function's address, or casts to such a function's type (research round
+73: `casts-function?` reads the functions' own code for it, as the compiler notes
+only casts of pointers to structs; `say-casts!` does it before any of the edit is
+lowered, when the program's functions are still as they were); a pointer of a type the edit does not change kept in the program's
 own memory behind another pointer (live does not follow a pointer into memory
 it did not build: one the program still holds to freed memory would fault the
 walk); the pointers inside a library's types other than those above (a
