@@ -554,6 +554,9 @@
    ; an impl's header -> the first position of a method of it, chained likewise
    (by-impl (HashMap (slice u8) i64))
    (same-impl (ArrayList i64))
+   ; a method's name -> the first position of one called so, chained likewise
+   (by-method (HashMap (slice u8) i64))
+   (same-method (ArrayList i64))
    ; what the program computes anything from, as far as it has been looked for
    ; (`look-further!`): each definition found, by how it is spelled, and those whose
    ; own dependencies are still to be looked at, from LOOKED-AT on
@@ -596,9 +599,14 @@
     (push! (mut (.items t)) e)
     (push! (mut (.same-spelling t)) -1)
     (push! (mut (.same-impl t)) -1)
+    (push! (mut (.same-method t)) -1)
     (set! (mut (.by-key t)) key position)
     (chain! (field t by-spelling) (field t same-spelling) (spelling-of e) position)
     (when (> (len impl) 0)
+      (chain! (field t by-method)
+              (field t same-method)
+              (subslice (primitive/code-source (entry-name e)) 0 (- (len (primitive/code-source (entry-name e))) (+ (len impl) 4)))
+              position)
       (chain! (field t by-impl)
               (field t same-impl)
               (primitive/code-str (primitive/code-source (entry-module e)) " " impl)
@@ -617,6 +625,8 @@
             :same-spelling (ArrayList::new [i64] a)
             :by-impl (HashMap::new [(slice u8) i64] a (keyops))
             :same-impl (ArrayList::new [i64] a)
+            :by-method (HashMap::new [(slice u8) i64] a (keyops))
+            :same-method (ArrayList::new [i64] a)
             :found (HashMap::new [(slice u8) i64] a (keyops))
             :looked (ArrayList::new [Code] a)
             :looked-at 0
@@ -633,9 +643,11 @@
   (free! (mut (.by-spelling t)))
   (free! (mut (.same-spelling t)))
   (free! (mut (.by-impl t)))
+  (free! (mut (.by-method t)))
   (free! (mut (.found t)))
   (free! (mut (.looked t)))
   (free! (mut (.same-impl t)))
+  (free! (mut (.same-method t)))
   0)
 
 ;;; The table's entries as a state lists them.
@@ -2119,18 +2131,30 @@
       (note-holder! l entries (primitive/code-nth dependents i)))
     (recheck-entries! l entries dependents self names)))
 
+;;; Say which functions may hold what this edit lays out anew, once in an edit and before
+;;; any of it is lowered: ENTRIES then has what the program's functions were compiled as,
+;;; which the compiler's answers name, also of those the edit compiles again or defines
+;;; before it changes the type.
+(defn note-holders! [(l (ptr Lowering)) (entries (ptr Table))] (-> i64)
+  (when (and (> (len (load (.changed l))) 0) (first-time? l "holders said"))
+    (let [(mut names) (ArrayList::new [(slice u8)] (malloc-allocator))]
+      (for [i 0 (len (load (.changed l)))] (push! (mut names) (get (load (.changed l)) i)))
+      (add-holders! l (mut names))
+      (for [i 0 (len names)]
+        (let [users (dependent-entries entries (qualified-symbol (.module l) (get names i)))]
+          (for [k 0 (primitive/code-count users)] (note-holder! l entries (primitive/code-nth users k)))))
+      (free! (mut names)))
+    0)
+  0)
+
 ;;; Say, for the edit's entry to pass on, that a thread inside E, a live
 ;;; function or method, may hold what the edit lays out anew
 ;;; (`live.rt/touched?`).
 (defn note-holder! [(l (ptr Lowering)) (entries (ptr Table)) (e Code)] (-> i64)
-  (let [text (spelling-of e)
-        said (primitive/code-str "fixed " text)
-        looked (primitive/code-str "holder " (key-of (entry-module e) (entry-name e)))]
-    (when (match (get (load (.handled l)) said) (Some [_] false) (None [] true))
-      (set! (.handled l) said 1)
-      (primitive/code-list-push! (.notes l)
-                                 `(rt/replaces-named! ~(primitive/code-nth `(~text) 0)))
-      0)
+  (let [looked (primitive/code-str "holder " (key-of (entry-module e) (entry-name e)))]
+    (note-text! l (spelling-of e))
+    ; what it gives a pointer may be all there is of it on a stack
+    (note-given! l entries e)
     ; what calls it may hold a pointer into such a value, whatever its type
     ; says it points at (research round 60)
     (when (match (get (load (.handled l)) looked) (Some [_] false) (None [] true))
@@ -2166,6 +2190,139 @@
                 (set! found (method-target form name))
                 0)))
           (load found))))))
+
+;;; Say that a thread inside what E, a live function that holds such a value, calls may hold
+;;; a pointer into it as well, when it is given what may be one (`takes-in?`), and so on
+;;; from there. A call in tail position leaves nothing of its caller on the stack: what was
+;;; called is then all a thread shows of E, and its own types need not say what it points
+;;; into, as `(ptr i64)` for a field's address doesn't (research round 73). The compiler
+;;; doesn't say which calls are such, so each counts.
+(defn note-given! [(l (ptr Lowering)) (entries (ptr Table)) (e Code)] (-> i64)
+  (when (first-time? l (primitive/code-str "gives " (key-of (entry-module e) (entry-name e))))
+    (let [source (entry-source e)
+          records (dependencies-of (qualified-implementation e))]
+      (for [i 0 (primitive/code-count records)]
+        (let [record (primitive/code-nth records i)
+              kind (primitive/code-source (primitive/code-nth record 0))
+              target (primitive/code-nth record 1)]
+          (cond (= kind "function") (note-called! l entries target)
+                ; through a trait object: whichever impl's it is
+                (and (= kind "trait") (not (calls-impl? records (primitive/code-source target))))
+                  (note-implementors! l entries (last-part (primitive/code-source target)))
+                :else 0)))
+      ; a generic's call of a method of its type parameter's trait leaves no record
+      (when (generic? source)
+        (let [bounds (primitive/code-nth source (header-end source))]
+          (for [i 0 (primitive/code-count bounds)]
+            (let [b (primitive/code-nth bounds i)]
+              (when (primitive/code-list? b)
+                (for [k 1 (primitive/code-count b)]
+                  (note-implementors! l entries (last-part (primitive/code-source (primitive/code-nth b k)))))
+                0))))
+        0))
+    0)
+  0)
+
+;;; Whether RECORDS, a definition's dependencies, name a method of the trait Q.
+(defn calls-impl? [(records Code) (q (slice u8))] (-> bool)
+  (let [start (primitive/code-str q "$")
+        (mut found) false]
+    (for [i 0 (primitive/code-count records)]
+      (when (starts-with (primitive/code-source (primitive/code-nth (primitive/code-nth records i) 1)) start)
+        (set! found true)
+        0))
+    (load found)))
+
+;;; `note-given!` of TARGET, a function or a method as the compiler names it: a live one,
+;;; or one of the program's that live leaves as it is, which has the pointer too.
+(defn note-called! [(l (ptr Lowering)) (entries (ptr Table)) (target Code)] (-> i64)
+  (let [q (primitive/code-source target)
+        module (primitive/datum->syntax (.module l) (module-of-name q))
+        (mut dollar) -1]
+    (for [i 0 (len q)] (when (= (primitive/cast i64 (get q i)) 36) (set! dollar i) 0))
+    (if (>= (load dollar) 0)
+        (let [(mut at) (match (get (.by-method entries) (subslice q (+ (load dollar) 1) (len q)))
+                         (Some [position] position)
+                         (None [] -1))]
+          (loop (if (< (load at) 0)
+                    (break)
+                    (let [e (get (.items entries) (load at))]
+                      (when (entry? e)
+                        (let [named (target-of l e)]
+                          (when (and (> (primitive/code-count named) 0)
+                                     (= (primitive/code-source (primitive/code-nth named 0)) q))
+                            (note-taker! l entries e)
+                            0))
+                        0)
+                      (set! at (get (.same-method entries) (load at)))))))
+        (let [e (entry-of entries module (primitive/datum->syntax (.module l) (last-part q)))]
+          (cond (entry? e) (note-taker! l entries e)
+                (and (live-module? module) (fixed-function? l entries target)) (note-fixed-taker! l entries target)
+                :else 0)))
+    0))
+
+;;; `note-called!` of each live method of an impl of a trait called TRAIT, in whatever
+;;; module: a header that names another trait so is taken for it.
+(defn note-implementors! [(l (ptr Lowering)) (entries (ptr Table)) (trait (slice u8))] (-> i64)
+  (for [i 0 (len (.items entries))]
+    (let [e (get (.items entries) i)]
+      (when (and (entry? e)
+                 (let [header (impl-of-key (primitive/code-source (entry-name e)))]
+                   (match (find header " ")
+                     (Some [at] (= (last-part (subslice header 0 at)) trait))
+                     (None [] false))))
+        (note-taker! l entries e)
+        0)))
+  0)
+
+;;; What a holder calls is one when it takes what may be a pointer.
+(defn note-taker! [(l (ptr Lowering)) (entries (ptr Table)) (e Code)] (-> i64)
+  (when (takes-in? (entry-source e))
+    (note-text! l (spelling-of e))
+    (note-given! l entries e)
+    0)
+  0)
+
+(defn note-fixed-taker! [(l (ptr Lowering)) (entries (ptr Table)) (target Code)] (-> i64)
+  (when (first-time? l (primitive/code-str "gives " (primitive/code-source target)))
+    (note-text! l (primitive/code-source target))
+    (let [records (dependencies-of target)]
+      (for [i 0 (primitive/code-count records)]
+        (let [record (primitive/code-nth records i)]
+          (when (= (primitive/code-source (primitive/code-nth record 0)) "function")
+            (note-called! l entries (primitive/code-nth record 1))
+            0))))
+    0)
+  0)
+
+;;; Say, for the edit's entry to pass on, that a thread inside what is spelled TEXT may
+;;; hold what the edit lays out anew.
+(defn note-text! [(l (ptr Lowering)) (text (slice u8))] (-> i64)
+  (when (first-time? l (primitive/code-str "fixed " text))
+    (primitive/code-list-push! (.notes l) `(rt/replaces-named! ~(primitive/code-nth `(~text) 0)))
+    0)
+  0)
+
+;;; Whether MODULE, a symbol, is one live has made live.
+(defn live-module? [(module Code)] (-> bool)
+  (match (primitive/definition-kind (qualified module (primitive/syntax->datum (primitive/code-symbol (module-namer)))))
+    (primitive/KindIs [_] true)
+    (primitive/KindNotInProgram [] false)
+    (primitive/KindNoProgram [] false)))
+
+;;; Whether a call of F may give it a pointer: a parameter that is anything but a number
+;;; or a truth.
+(defn takes-in? [(f Code)] (-> bool)
+  (let [params (primitive/code-nth f (params-at f))
+        (mut found) false]
+    (for [i 0 (primitive/code-count params)]
+      (let [p (primitive/code-nth params i)]
+        (when (or (not (primitive/code-list? p))
+                  (not (= (primitive/code-count p) 2))
+                  (may-point? (primitive/code-nth p 1)))
+          (set! found true)
+          0)))
+    (load found)))
 
 ;;; Whether a call of F may leave its caller with a pointer: F returns one, or
 ;;; what may have one in it, or is given somewhere to write one.
@@ -3537,21 +3694,10 @@
 (defn type-body [(source Code)] (-> Code)
   `(~@(reload/rr-body source 2 (primitive/code-count source))))
 
-;;; The types this edit lays out anew because NAME of L's module changes, as
-;;; qualified names: NAME first, then each struct or sum of the program, in
-;;; any module, that names one of them. One that holds a changed type through
-;;; a name this does not follow, as an alias, is refused.
-(defn affected-types [(l (ptr Lowering)) (name Code)] (-> (ArrayList (slice u8)))
-  (let [(mut out) (ArrayList::new [(slice u8)] (malloc-allocator))
-        all (records-list (.types l))]
-    (push! (mut out) (primitive/code-source (qualified (.module l) name)))
-    ; Every type the edit changes is in this, whichever of them NAME is: a
-    ; type that holds another the edit changes is built from that one as it
-    ; was.
-    (for [i 0 (len (load (.changed l)))]
-      (unless (named? (mut out) (get (load (.changed l)) i))
-        (push! (mut out) (get (load (.changed l)) i))
-        0))
+;;; Add to OUT, qualified names of types, each struct or sum of the program, in any
+;;; module, that names one of them, and the traits trait objects of one are of.
+(defn add-holders! [(l (ptr Lowering)) (out (ptr (ArrayList (slice u8))))] (-> i64)
+  (let [all (records-list (.types l))]
     (loop
       (let [(mut grew) false]
         (for [i 0 (primitive/code-count all)]
@@ -3559,13 +3705,13 @@
                 other
                   (primitive/code-source (qualified (primitive/code-nth record 0)
                                                     (primitive/code-nth record 1)))]
-            (when (and (not (named? (mut out) other))
+            (when (and (not (named? out other))
                        (not (trait-form? (primitive/code-nth record 2)))
                        (mentions-types? l
                                         (type-body (primitive/code-nth record 2))
                                         (primitive/code-nth record 0)
-                                        (mut out)))
-              (push! (mut out) other)
+                                        out))
+              (push! out other)
               (set! grew true)
               0)))
         ; A trait object may be of any type that has an impl of its trait: the
@@ -3582,21 +3728,38 @@
                          (>= (denoted l
                                       module
                                       (primitive/code-source (primitive/code-nth form 2))
-                                      (mut out))
+                                      out)
                              0))
                 (let [record (trait-of-impl l module form)]
                   (when (and (entry? record) (again-trait? (primitive/code-nth record 2)))
                     (let [trait
                             (primitive/code-source (qualified (primitive/code-nth record 0)
                                                               (primitive/code-nth record 1)))]
-                      (unless (named? (mut out) trait)
-                        (push! (mut out) trait)
+                      (unless (named? out trait)
+                        (push! out trait)
                         (set! grew true)
                         0)
                       0))
                   0))
               0)))
         (unless (load grew) (break))))
+    0))
+
+;;; The types this edit lays out anew because NAME of L's module changes, as
+;;; qualified names: NAME first, then each struct or sum of the program, in
+;;; any module, that names one of them. One that holds a changed type through
+;;; a name this does not follow, as an alias, is refused.
+(defn affected-types [(l (ptr Lowering)) (name Code)] (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] (malloc-allocator))]
+    (push! (mut out) (primitive/code-source (qualified (.module l) name)))
+    ; Every type the edit changes is in this, whichever of them NAME is: a
+    ; type that holds another the edit changes is built from that one as it
+    ; was.
+    (for [i 0 (len (load (.changed l)))]
+      (unless (named? (mut out) (get (load (.changed l)) i))
+        (push! (mut out) (get (load (.changed l)) i))
+        0))
+    (add-holders! l (mut out))
     (for [i 0 (len out)]
       (let [owners
               (match (meta/dependents (qualified-symbol name (get out i)))
@@ -4945,6 +5108,12 @@
         0))
     0)
   0)
+
+;;; Whether this submission has not done KEY (`Lowering.handled`) yet; it has now.
+(defn first-time? [(l (ptr Lowering)) (key (slice u8))] (-> bool)
+  (if (done? l key)
+      false
+      (do (set! (.handled l) key 1) true)))
 
 ;;; Whether this submission has done KEY (`Lowering.handled`).
 (defn done? [(l (ptr Lowering)) (key (slice u8))] (-> bool)
@@ -7715,6 +7884,7 @@
     (when (primitive/code-session-active?) (defined-once! m) 0)
     (for [i 1 (primitive/code-count m)]
       (when (migrate-form? (primitive/code-nth m i)) (set! migrates true) 0))
+    (note-holders! (mut l) entries)
     (for [i 1 (primitive/code-count m)]
       (let [f (primitive/code-nth m i)]
         (cond (commit-entry? f) 0
