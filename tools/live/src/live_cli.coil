@@ -89,6 +89,9 @@
    ; that did not land with the rest of a submission that did not compile
    (pendings i64)
    (rest StrBuf)
+   ; the diagnostics of forms found wrong only once others had been left out, with
+   ; nothing landed: said with the rest of the submission, and not as mistakes apart
+   (others StrBuf)
    ; how many things the program keeps as they were until it restarts: a
    ; changed definition live does not give it again, one the files no longer
    ; have. The program lacks what its files say until then.
@@ -126,7 +129,39 @@
   (free! (field v held))
   (free! (field v held-asked))
   (free! (field v rest))
+  (free! (field v others))
   0)
+
+;;; Whether the record R of VALUE, of kind HEAD, is of a form found wrong only once others
+;;; had been left out, with nothing landed.
+(defn with-others-left-out? [(value (slice u8)) (r (ptr reader/Sexp)) (head (slice u8))] (-> bool)
+  (and (= head "pending") (= (arg value r 5) "with others left out")))
+
+;;; Say what V has of the rest of a submission that did not compile, refused as KIND for
+;;; WHY: what was wrong once others had been left out, WHY, and the forms it was.
+(defn say-rest! [(a (dyn Allocator)) (v (ptr Verdict)) (kind (slice u8)) (why (slice u8))] (-> i64)
+  (let [(mut b) (StrBuf::new a)
+        after (> (.pendings v) 0)]
+    (push-str! (mut b) (cond (and after (.holding v))
+                               "with those left out, the rest of the held change does not compile either, so none of it would land yet ("
+                             after
+                               "with those left out, the rest of the edit does not compile either, so none of it landed ("
+                             (.holding v)
+                               "the held change would not land yet, so none of it lands ("
+                             :else "nothing of this edit landed ("))
+    (push-str! (mut b) kind)
+    (push-str! (mut b) "):")
+    (problem! v (str (load b)))
+    (when (> (len (str (.others v))) 0) (problem-detail! v (str (.others v))) 0)
+    (when (> (len why) 0) (problem-detail! v why) 0)
+    (when (> (len (str (.rest v))) 0)
+      (let [(mut w) (StrBuf::new a)]
+        (push-str! (mut w) (if (.holding v) "  waiting with it: " "  not landed with it: "))
+        (push-str! (mut w) (str (.rest v)))
+        (problem-detail! v (str (load w)))
+        (free! (mut w))))
+    (free! (mut b))
+    0))
 
 ;;; Read the reply VALUE of a sync, a list of records, into a verdict.
 (defn verdict-of [(a (dyn Allocator)) (value (slice u8))] (-> Verdict)
@@ -137,7 +172,7 @@
                          :earlier false
                          :holding false :held (StrBuf::new a) :helds 0
                          :held-path "" :held-asked (StrBuf::new a) :helds-asked 0 :asked ""
-                         :pendings 0 :rest (StrBuf::new a)
+                         :pendings 0 :rest (StrBuf::new a) :others (StrBuf::new a)
                          :restarts 0)]
     (match (reader/read-all a value 0)
       (Err [_] (let [(mut b) (StrBuf::new a)]
@@ -146,7 +181,8 @@
                  (problem! (mut v) (str (load b)))))
       (Ok [forms]
         (when (> (len (load forms)) 0)
-          (let [top (elem forms 0)]
+          (let [top (elem forms 0)
+                (mut rejected) false]
             ; held, wherever it says so: a land that did not land says it last;
             ; and the forms that went with a rejection, said with it
             (for [i 0 (reader/sexp-count top)]
@@ -157,8 +193,12 @@
                              "")]
                 (cond (= head "holding") (do (set! (.holding v) true) 0)
                       (= head "asked") (do (set! (.asked v) (shown-path a (arg value r 1))) 0)
-                      (= head "with-rest")
+                      (or (= head "with-rest") (with-others-left-out? value r head))
                         (do
+                          (when (!= head "with-rest")
+                            (push-str! (mut (.others v)) (arg value r 4))
+                            (push-str! (mut (.others v)) "\n")
+                            0)
                           (when (> (len (str (.rest v))) 0) (push-str! (mut (.rest v)) ", ") 0)
                           (push-str! (mut (.rest v)) "`")
                           (push-str! (mut (.rest v)) (arg value r 3))
@@ -175,7 +215,8 @@
                                   (reader/sexp-sym? (reader/sexp-nth r 0)))
                              (reader/sexp-sym (reader/sexp-nth r 0))
                              "")]
-                (cond (= head "pending")
+                (cond (with-others-left-out? value r head) 0
+                      (= head "pending")
                         (let [(mut b) (StrBuf::new a)]
                           (set! (.pendings v) (+ (.pendings v) 1))
                           (push-str! (mut b) "`") (push-str! (mut b) (arg value r 3))
@@ -240,26 +281,9 @@
                           (problem-detail! (mut v) (arg value r 2))
                           (free! (mut b)))
                       (= head "rejected")
-                        (let [(mut b) (StrBuf::new a)
-                              after (> (.pendings v) 0)]
-                          (push-str! (mut b) (cond (and after (.holding v))
-                                                     "with those left out, the rest of the held change does not compile either, so none of it would land yet ("
-                                                   after
-                                                     "with those left out, the rest of the edit does not compile either, so none of it landed ("
-                                                   (.holding v)
-                                                     "the held change would not land yet, so none of it lands ("
-                                                   :else "nothing of this edit landed ("))
-                          (push-str! (mut b) (arg value r 1))
-                          (push-str! (mut b) "):")
-                          (problem! (mut v) (str (load b)))
-                          (problem-detail! (mut v) (arg value r 2))
-                          (when (> (len (str (.rest v))) 0)
-                            (let [(mut w) (StrBuf::new a)]
-                              (push-str! (mut w) (if (.holding v) "  waiting with it: " "  not landed with it: "))
-                              (push-str! (mut w) (str (.rest v)))
-                              (problem-detail! (mut v) (str (load w)))
-                              (free! (mut w))))
-                          (free! (mut b)))
+                        (do
+                          (set! rejected true)
+                          (say-rest! a (mut v) (arg value r 1) (arg value r 2)))
                       (= head "with-rest") 0
                       (= head "asked") 0
                       (= head "unreadable")
@@ -375,7 +399,11 @@
                         (do
                           (when (> (len (str (.landed v))) 0) (push-str! (mut (.landed v)) " ") 0)
                           (push-str! (mut (.landed v)) (text-of value r))
-                          0))))))))
+                          0))))
+            (when (and (not (load rejected)) (> (len (str (.others v))) 0))
+              (say-rest! a (mut v) "does-not-compile" "")
+              0)
+            0))))
     (load v)))
 
 ;;; PATH, a file the program names whole, as it is from the current directory
