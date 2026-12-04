@@ -2292,40 +2292,50 @@
 (defn note-called! [(l (ptr Lowering)) (entries (ptr Table)) (target Code)] (-> i64)
   (let [q (primitive/code-source target)
         module (primitive/datum->syntax (.module l) (module-of-name q))
-        (mut dollar) -1
-        (mut before) -1]
-    ; `TRAIT$TYPE$NAME`, `inherent$TYPE$NAME`
-    (for [i 0 (len q)]
-      (when (= (primitive/cast i64 (get q i)) 36)
-        (set! before (load dollar))
-        (set! dollar i)
-        0))
+        (mut dollar) -1]
+    (for [i 0 (len q)] (when (= (primitive/cast i64 (get q i)) 36) (set! dollar i) 0))
     (if (>= (load dollar) 0)
-        (let [(mut at) (match (get (.by-method entries) (subslice q (+ (load dollar) 1) (len q)))
-                         (Some [position] position)
-                         (None [] -1))]
-          (loop (if (< (load at) 0)
-                    (break)
-                    (let [e (get (.items entries) (load at))]
-                      (when (entry? e)
-                        (let [named (target-of l e)
-                              type (subslice q (+ (load before) 1) (load dollar))]
-                          ; by its impl's type, as a number's, and a trait's whose name
-                          ; nothing in scope here resolves, are not answered; two types
-                          ; of one name in two modules are then taken for one
-                          (when (or (= (last-part type)
-                                       (last-part (header-type (impl-of-key (primitive/code-source (entry-name e))))))
-                                    (and (> (primitive/code-count named) 0)
-                                         (= (primitive/code-source (primitive/code-nth named 0)) q)))
-                            (note-taker! l entries e)
-                            0))
-                        0)
-                      (set! at (get (.same-method entries) (load at)))))))
+        (let [name (subslice q (+ (load dollar) 1) (len q))]
+          ; what the impl is for is spelled in many ways (`ptr<i32>`, `*`, an instance's
+          ; arguments), and live answers some of them: where it answers none, it may be any
+          ; method of the name
+          (when (= (note-methods! l entries name q) 0) (note-methods! l entries name "") 0)
+          0)
         (let [e (entry-of entries module (primitive/datum->syntax (.module l) (last-part q)))]
           (cond (entry? e) (note-taker! l entries e)
                 (left-as-written? target) (note-fixed-taker! l entries target)
                 :else 0)))
     0))
+
+;;; `note-taker!` of the live methods called NAME that the compiler names Q, or of all of
+;;; them when Q is "": how many there are.
+(defn note-methods! [(l (ptr Lowering)) (entries (ptr Table)) (name (slice u8)) (q (slice u8))] (-> i64)
+  (let [(mut at) (method-position entries name)
+        (mut n) 0]
+    (loop (if (< (load at) 0)
+              (break)
+              (let [e (get (.items entries) (load at))]
+                (when (and (entry? e)
+                           (or (= (len q) 0)
+                               (let [named (target-of l e)]
+                                 (and (> (primitive/code-count named) 0)
+                                      (= (primitive/code-source (primitive/code-nth named 0)) q)))))
+                  (note-taker! l entries e)
+                  (set! n (+ (load n) 1))
+                  0)
+                (set! at (get (.same-method entries) (load at))))))
+    (load n)))
+
+;;; The first position of a method called NAME, what follows the last `$` of how the
+;;; compiler names it; -1 when there is none. A blanket impl's has the type it is at after
+;;; its name (`put__app.Sq`).
+(defn method-position [(entries (ptr Table)) (name (slice u8))] (-> i64)
+  (match (get (.by-method entries) name)
+    (Some [position] position)
+    (None []
+          (match (find name "__")
+            (Some [at] (match (get (.by-method entries) (subslice name 0 at)) (Some [position] position) (None [] -1)))
+            (None [] -1)))))
 
 ;;; `note-called!` of each live method of an impl of a trait called TRAIT, in whatever
 ;;; module: a header that names another trait so is taken for it.
@@ -2354,18 +2364,6 @@
     (match (find rest " ")
       (Some [at] (if (starts-with rest "(") "" (subslice rest 0 at)))
       (None [] ""))))
-
-;;; The type of HEADER, without its arguments.
-(defn header-type [(header (slice u8))] (-> (slice u8))
-  (let [rest (header-rest header)
-        trait (header-trait header)
-        type (if (> (len trait) 0) (subslice rest (+ (len trait) 1) (len rest)) rest)
-        from (if (starts-with type "(") 1 0)
-        (mut upto) (len type)]
-    (for [i from (len type)]
-      (let [c (primitive/cast i64 (get type i))]
-        (when (and (= (load upto) (len type)) (or (= c 32) (= c 41))) (set! upto i) 0)))
-    (subslice type from (load upto))))
 
 ;;; Whether TARGET, a function of a live module as what calls it names it, is one live
 ;;; leaves as it is, as a `defn*`.
