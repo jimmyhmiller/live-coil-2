@@ -740,10 +740,10 @@ and a type of one name apart (it refuses a module with both), and, with a
 compiler older than the one after db86d380, run a tail recursion to any depth. A
 module that registers a checker or a transform is the program's as any other is.
 A module may declare an extern twice, as it is. A lint that goes through
-`coil.meta/user-forms` sees what an edit sends, and in a live build no live function:
-a compiler up to 3d147d07 takes what a transform writes before expansion for generated
-code (`bugs/author_of_rewritten`). With one that does not, `implementation-of` is to
-make an implementation with `code-list-like`, which hides an edit's until then. What does not build with `--emit-state` does not build
+`coil.meta/user-forms` sees the program's functions in a live build and in an edit: an
+implementation is made like its author's form (`implementation-of`), which a compiler
+from 3ba907583 on counts as the author's (`bugs/author_of_rewritten`). With an older one
+such a lint sees neither. What does not build with `--emit-state` does not build
 live (`bugs/state_macro_trait`).
 
 Storage a function owns that starts with a function's address is a global as any

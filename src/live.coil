@@ -1159,9 +1159,10 @@
                                  (primitive/code-nth (primitive/code-nth params i) 0)))
     (primitive/code-list-done out)))
 
-;;; `(defn IMPLEMENTATION …)`: F under the name its cell holds it by.
+;;; `(defn IMPLEMENTATION …)`: F under the name its cell holds it by. It is made like F, so
+;;; that it is its author's and the program's lints see it (`coil.meta/user-forms`).
 (defn implementation-of [(implementation Code) (f Code)] (-> Code)
-  `(defn ~implementation ~@(reload/rr-body f 2 (primitive/code-count f))))
+  (primitive/code-list-like f `(defn ~implementation ~@(reload/rr-body f 2 (primitive/code-count f)))))
 
 ;;; The address of IMPLEMENTATION, an implementation of F, as a cell holds it.
 (defn code-of [(implementation Code) (f Code)] (-> Code)

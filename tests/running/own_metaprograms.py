@@ -101,6 +101,16 @@ def main() -> int:
             check(f"{name}: it builds live", build.returncode == 0, build.stdout + build.stderr)
             if build.returncode:
                 continue
+            if checks:
+                # and what a build has: a live function is its author's still, and is said once
+                home = work / ("src/app/parts.coil" if parts else "src/app.coil")
+                right = home.read_text()
+                home.write_text(right + "(defn wrong [] (-> i64) (let [forbidden 1] forbidden))\n")
+                refused = subprocess.run([COIL, "build", "--profile", "live", "-o", "wrong.bin", "--emit-state", "wrong.state"], cwd=work,
+                                         env=dict(env, LIVE_STATE=str(work / "wrong.state")), capture_output=True, text=True, timeout=900)
+                home.write_text(right)
+                said = refused.stdout + refused.stderr
+                check(f"{name}: what a live build has is checked", refused.returncode != 0 and said.count("house: forbidden") == 1, said)
             program = subprocess.Popen([str(work / "app.bin")], cwd=work, env=dict(env, LIVE_STATE=str(work / "app.state")),
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
