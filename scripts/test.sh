@@ -336,6 +336,10 @@ if [ $# = 0 ]; then
   out=$(COIL="$COIL" python3 tests/running/tail_held.py 2>&1); rc=$?
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
+  # and as a release, where LLVM makes a jump of more calls
+  out=$(COIL="$COIL" python3 tests/running/tail_held.py --release "a pointer to a field" "with something after it that comes to nothing" 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1 | sed 's/^/release: /'
+  [ "$rc" = 0 ] || fail=1
 fi
 # Edits of several clients at once: in turn, and what one waits for is its own.
 if [ $# = 0 ]; then
@@ -454,6 +458,12 @@ fi
 # A struct with a trait impl, laid out anew in a program of two files.
 if [ $# = 0 ]; then
   out=$(COIL="$COIL" python3 tests/running/trait_files.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
+# A trait in one module, and what takes its trait objects in another.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/trait_far.py 2>&1); rc=$?
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi

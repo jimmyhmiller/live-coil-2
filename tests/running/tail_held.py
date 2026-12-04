@@ -4,7 +4,7 @@ called in tail position, so nothing of that is on its stack (research round 73,
 c93we5xnhss): the edit waits for it, and what the thread writes is kept. A thread that can
 hold nothing of it is not waited for, whoever else calls the function it is in.
 
-    tests/running/tail_held.py [NAME…]     (compiler from $COIL, else `coil`)
+    tests/running/tail_held.py [--release] [NAME…]     (compiler from $COIL, else `coil`)
 
 Exit 0 when each holds.
 """
@@ -36,6 +36,8 @@ APP = """(module app)
 (defstruct R [(fd i64) (pos i64)])
 (def p (var-static P (P :x 1 :y 2)))
 (def n (var-static i64 7))
+(const TWICE 2)
+(const FOUR (* TWICE 2))
 (def r (var-static R (R :fd 1 :pos 0)))
 (def buf (Var :cell (primitive/alloc-static (array u8 64))))
 (def go (var-static i64 0))
@@ -70,6 +72,15 @@ CASES = [
     ("to a method of an option", f"(deftrait Put [Self] (put [(self Self) (q (ptr i64))] (-> i64)))\n(impl Put (Option i32) (put [(self (Option i32)) (q (ptr i64))] (-> i64) {WRITE}))\n(defn work [] (-> i64) (put (Some (: 1 i32)) (yp)))", "(work)", ANEW, "(y-now)"),
     ("to a method of a pointer, its name with __ in it", f"(deftrait Put [Self] (put__it [(self Self) (q (ptr i64))] (-> i64)))\n(impl Put (ptr i32) (put__it [(self (ptr i32)) (q (ptr i64))] (-> i64) {WRITE}))\n(defn work [] (-> i64) (put__it (primitive/cast (ptr i32) (bytes)) (yp)))", "(work)", ANEW, "(y-now)"),
     ("to a blanket impl's method", f"(deftrait Sh [Self] (sh [(self Self)] (-> i64)))\n(defstruct Sq [(k i32)])\n(impl Sh Sq (sh [(self Sq)] (-> i64) 1))\n(deftrait Put [Self] (put [(self Self) (q (ptr i64))] (-> i64)))\n(impl [(T Sh)] Put T (put [(self T) (q (ptr i64))] (-> i64) {WRITE}))\n(defn work [] (-> i64) (put (Sq :k (: 1 i32)) (yp)))", "(work)", ANEW, "(y-now)"),
+    ("through a function pointer a global keeps", f"(defn g [(q (ptr i64))] (-> i64) {WRITE})\n(def kept (var-static (fnptr (cc/C) [(ptr i64)] i64) (primitive/fnptr-of g)))\n(defn work [] (-> i64) (primitive/call-ptr (get kept) (yp)))", "(work)", ANEW, "(y-now)"),
+    ("through a pointer to a defn* a global keeps", f"(defn* g :cc (cc/C) [(q (ptr i64))] (-> i64) {WRITE})\n(def kept (var-static (fnptr (cc/C) [(ptr i64)] i64) (primitive/fnptr-of g)))\n(defn work [] (-> i64) (primitive/call-ptr (get kept) (yp)))", "(work)", ANEW, "(y-now)"),
+    ("in a match's arm", f"(defsum S (A [(k i64)]) (B))\n(defn g [(q (ptr i64))] (-> i64) {WRITE})\n(defn at [(s S)] (-> i64) (match s (A [_] (g (yp))) (B [] 0)))\n(defn work [] (-> i64) (at (A :k 1)))", "(work)", ANEW, "(y-now)"),
+    ("in a loop's break", f"(defn g [(q (ptr i64))] (-> i64) {WRITE})\n(defn work [] (-> i64) (loop (break (g (yp)))))", "(work)", ANEW, "(y-now)"),
+    ("to an owner's drop, which runs last", f"(defstruct G [(q (ptr i64))])\n(impl Drop G (drop [(self (mut G))] (-> void) (do (held) (primitive/store! (.q self) 50) (do))))\n(defn over [(g G)] (-> void) (do))\n(defn give [] (-> void) (over (G :q (yp))))\n(defn work [] (-> i64) (do (give) (y-now)))", "(work)", ANEW, "(y-now)"),
+    ("to the drop of what an Rc has, which runs last", f"(import \"coil.rc\" :use *)\n(defstruct G [(q (ptr i64))])\n(impl Drop G (drop [(self (mut G))] (-> void) (do (held) (primitive/store! (.q self) 50) (do))))\n(defn over [(r (Option (Rc G)))] (-> void) (do))\n(defn give [] (-> void) (over (Rc::new (G :q (yp)))))\n(defn work [] (-> i64) (do (give) (y-now)))", "(work)", ANEW, "(y-now)"),
+    ("in a defer", f"(defn g [(q (ptr i64))] (-> void) (do (held) (primitive/store! q 50) (do)))\n(defn give [] (-> void) (do (defer (g (yp))) (do)))\n(defn work [] (-> i64) (do (give) (y-now)))", "(work)", ANEW, "(y-now)"),
+    ("under a condition, with another after it", f"(defn g [(q (ptr i64))] (-> void) (do (held) (primitive/store! q 50) (do)))\n(defn give [(c bool)] (-> void) (do (when c (g (yp))) (when (not c) (g (.cell n)))))\n(defn work [] (-> i64) (do (give true) (y-now)))", "(work)", ANEW, "(y-now)"),
+    ("with something after it that comes to nothing", f"(defn g [(q (ptr i64))] (-> i64) {WRITE})\n(defn work [] (-> i64) (- (+ (g (yp)) 5) 5))", "(work)", ANEW, "(y-now)"),
     ("in structs that point at each other", f"(defstruct A [(b (ptr B)) (q (ptr i64))])\n(defstruct B [(a (ptr A)) (n i32)])\n(def a (Var :cell (primitive/alloc-static A)))\n(def b (Var :cell (primitive/alloc-static B)))\n(defn first [(x (ptr A))] (-> i64) 0)\n(defn link [] (-> (ptr B)) (do (set! (.q (.cell a)) (yp)) (set! (.a (.cell b)) (.cell a)) (.cell b)))\n(defn g [(x (ptr B))] (-> i64) (let [q (.q (.a x))] {WRITE}))\n(defn work [] (-> i64) (do (first (.cell a)) (g (link))))", "(work)", ANEW, "(y-now)"),
     ("to a generic, as its type argument", f"(defn g [T] [(v T) (k (fnptr (cc/C) [T] i64))] (-> i64) (do (held) (primitive/call-ptr k v)))\n(defn put [(q (ptr i64))] (-> i64) (do (primitive/store! q 50) (primitive/load q)))\n(defn work [] (-> i64) (g (yp) (primitive/fnptr-of put)))", "(work)", ANEW, "(y-now)"),
     ("to a function live leaves as it is", f"(defn* g [(q (ptr i64))] (-> i64) {WRITE})\n(defn work [] (-> i64) (g (yp)))", "(work)", ANEW, "(y-now)"),
@@ -84,6 +95,11 @@ CASES = [
 ]
 
 
+# `--release` builds each case so: LLVM then makes a jump of more calls than are in tail position
+RELEASE = ["--release"] if "--release" in sys.argv[1:] else []
+NAMES = [a for a in sys.argv[1:] if a != "--release"]
+
+
 def main() -> int:
     failures = []
 
@@ -94,14 +110,14 @@ def main() -> int:
             failures.append(what)
 
     for name, more, work, edit, asked in CASES:
-        if sys.argv[1:] and name not in sys.argv[1:]:
+        if NAMES and name not in NAMES:
             continue
         with tempfile.TemporaryDirectory() as tmp:
             at = Path(tmp).resolve()
             nap = 3000 if asked else 20000
             (at / "app.coil").write_text(APP.replace("MORE", more).replace("WORK", work).replace("NAP", str(nap)))
             env = dict(os.environ, COIL_NAMESPACE_ROOTS=f"{ROOT / 'src'}:.", LIVE_WATCH="0")
-            build = subprocess.run([COIL, "build", "app.coil", "-o", "app", "--emit-state", "app.state"], cwd=at, env=env,
+            build = subprocess.run([COIL, "build", *RELEASE, "app.coil", "-o", "app", "--emit-state", "app.state"], cwd=at, env=env,
                                    capture_output=True, text=True, timeout=900)
             check(f"{name}: it builds", build.returncode == 0, build.stdout + build.stderr)
             if build.returncode:
@@ -120,6 +136,15 @@ def main() -> int:
                     return r.get("value", "") or ("ERR " + r.get("ex", "") + " " + r.get("err", ""))
 
                 value("(+ 1 2)")
+                if asked:
+                    # with no edit it is written: there is something to lose
+                    value("(do (primitive/store! (.cell go) 1) 0)")
+                    for _ in range(120):
+                        if value(asked) == "50":
+                            break
+                        time.sleep(0.1)
+                    check(f"{name}: with no edit, what it writes is there", value(asked) == "50", value(asked))
+                    value("(do (set! (.y (.cell p)) 2) (primitive/store! (.cell n) 7) (primitive/store! (.cell seen) 0) 0)")
                 value("(do (primitive/store! (.cell go) 1) 0)")
                 time.sleep(0.4)
                 started = time.time()

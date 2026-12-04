@@ -501,7 +501,12 @@ What live cannot see by type it does not find, and the edit lands (Jimmy,
 2026-11-28): a pointer in bytes (a `(ptr u8)` buffer, an integer, a cast), of
 which an edit that lays out anew a struct some pointer cast of the program
 converts to or from says `(cast-reaches app.Inner)` (`coil.meta/cast-structs`)
-and lands; a pointer of a type the edit does not change kept in the program's
+and lands, as does one whose values a function takes or answers when a definition of
+the program casts that function's address, or to its type (research round 73:
+`cast` in a record of `coil.meta/dependents`, `cast-by-program?`; live's own casts,
+of each function's address into its cell, are left out by who owns them, and a
+record that says `cast` alone is no use of the type, `dependents-of`);
+a pointer of a type the edit does not change kept in the program's
 own memory behind another pointer (live does not follow a pointer into memory
 it did not build: one the program still holds to freed memory would fault the
 walk); the pointers inside a library's types other than those above (a
@@ -735,10 +740,10 @@ and a type of one name apart (it refuses a module with both), and, with a
 compiler older than the one after db86d380, run a tail recursion to any depth. A
 module that registers a checker or a transform is the program's as any other is.
 A module may declare an extern twice, as it is. A lint that goes through
-`coil.meta/user-forms` sees what an edit sends, and in a live build no live function:
-a compiler up to 3d147d07 takes what a transform writes before expansion for generated
-code (`bugs/author_of_rewritten`). With one that does not, `implementation-of` is to
-make an implementation with `code-list-like`, which hides an edit's until then. What does not build with `--emit-state` does not build
+`coil.meta/user-forms` sees the program's functions in a live build and in an edit: an
+implementation is made like its author's form (`implementation-of`), which a compiler
+from 3ba907583 on counts as the author's (`bugs/author_of_rewritten`). With an older one
+such a lint sees neither. What does not build with `--emit-state` does not build
 live (`bugs/state_macro_trait`).
 
 Storage a function owns that starts with a function's address is a global as any
@@ -947,15 +952,20 @@ to a field of it (`(ptr i64)`; research round 60). And so does what a holder cal
 what that calls, when it takes a pointer to something such a value has in it, at any
 depth, as `(ptr i64)` is for a struct with an `i64` (`note-given!`, `points-inside?`;
 research round 73): a call in tail position leaves no frame of the holder, and what was
-called is all a thread shows of it. The compiler of 3d147d07 makes such calls real ones,
-and does not tell which: each call counts, so that a thread inside a function that takes
-a `(ptr i64)` of its own is waited for when a holder calls that function too. Raw bytes
-count when the value has a byte in it, and otherwise not: a read buffer would be taken
-for a pointer cast from one, and an edit would wait for each thread that reads. A
+called is all a thread shows of it. The compiler says which those are
+(`coil.meta/tail-calls`), and it is all the native backend makes such; but LLVM, in a
+release, makes one of any call it finds nothing left to do after. So each call counts,
+and a thread inside a function that takes a `(ptr i64)` of its own is waited for when a
+holder calls that function too. What `tail-calls` says besides is an owner's drop, and
+`_` for a call through a pointer: that is any function whose address the program takes
+(`note-addressed!`). Through a pointer LLVM alone makes a jump of, none is found. Raw
+bytes count when the value has a byte in it, and otherwise not: a read buffer would be
+taken for a pointer cast from one, and an edit would wait for each thread that reads. A
 global's definition again moves what it holds to another cell, and is looked at alike.
 All of it is said before any of the edit is lowered (`note-holders!`), when the state
-still has what the compiler's answers name. What is called through a pointer the
-program keeps elsewhere is not found. One the edit compiles again for
+still has what the compiler's answers name. A `defn*` whose address only another `defn*`
+takes is not found, nor is a `(fn …)`, which the compiler has no name for that says whose
+it is (`bugs/fn_unnamed`). One the edit compiles again for
 another reason holds nothing of it, and is not waited for: a paused function
 whose missing callee the edit puts back, or one the edit's forms define again
 (research round 59). Before that a save that put back a deleted function, and
@@ -1089,6 +1099,13 @@ it submits; research rounds 40 and 44). Once its edit has landed and it has
 no more to send, or it is answered, nothing of a request can be stopped: an
 interrupt of it is a mismatch, though its migrations may run still (research
 round 49).
+
+A form found wrong only once another had been left out may have nothing wrong but that
+the other is missing. When nothing lands, its `pending` record says so after its own
+diagnostic (`"with others left out"`), and the `live` command gathers those under "with
+those left out, the rest of the edit does not compile either". Each keeps its diagnostic,
+as it may be a mistake of its own. Compilers after 3d147d07 give a place to diagnostics
+that had none, which is when such a form is blamed at all (round 73).
 
 What an interrupt is answered is true, whenever it comes (research round 50;
 tests/running/interrupt_truth.py). A compile asked to stop may end all the same,

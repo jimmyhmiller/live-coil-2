@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """What Coil builds, live builds, and it runs as it does plainly (research round 72,
 live-research's r72/cases, from Coil's own test programs): labelled loops, and the
-regexes whose macro writes one, `out` parameters, packs, `nonnull` fields, methods with
-a calling convention or `:inline`, storage that starts with a function's address,
+regexes whose macro writes one, tail calls as deep as a loop is long, `out` parameters,
+packs, `nonnull` fields, methods with a calling convention or `:inline`, storage that starts with a function's address,
 functions given to C, an impl of an alias of a trait, and what follows a struct's
 fields. Each program is built plainly and live, run, and its output compared; then it is
 edited as it runs.
@@ -37,11 +37,27 @@ HEAD = """(module app)
 (import "coil.var" :use *)
 """
 
+MANY = " ".join(f"v{i} (<< (primitive/load (primitive/index q {i})) {i + 1})" for i in range(14))
+
 # name, the program but for its `main`, what is printed, then the edits: each what is sent, what its
 # answer has in it, what is asked after it, and what that is
 CASES = [
     ("a labelled loop", """(defn f [(n i64)] (-> i64) (let [(mut i) 0] (loop :outer (set! i (+ i 1)) (loop (if (> i n) (break :outer) (continue :outer)))) i))""",
      "(f 5)", [("(defn f [(n i64)] (-> i64) (let [(mut i) 0] (loop :a (loop :b (set! i (+ i 2)) (if (> i n) (break :a) (continue :b)))) i))", "(redefined f)", "(f 9)", "10")]),
+    ("a deep tail recursion", """(defn down [(n i64) (acc i64)] (-> i64) (if (= n 0) acc (down (- n 1) (+ acc 1))))
+(defn odd [(n i64)] (-> i64) (if (= n 0) 0 (even (- n 1))))
+(defn even [(n i64)] (-> i64) (if (= n 0) 1 (odd (- n 1))))
+(defn deep [] (-> i64) (+ (* 10 (down 3000000 0)) (even 3000000)))""", "(deep)",
+     [("(defn down [(n i64) (acc i64)] (-> i64) (if (= n 0) acc (down (- n 1) (+ acc 2))))", "(redefined down)", "(deep)", "60000001"),
+      ("(defn odd [(n i64)] (-> i64) (if (= n 0) 5 (even (- n 1))))", "(redefined odd)", "(even 3000001)", "5")]),
+    # more values at once than there are registers, in a function that calls nothing: as built, and as
+    # an edit compiles it (cn7br8rb7hz: an edit's gave others, without a word, up to 3d147d07)
+    ("many values at once", """(def cells (Var :cell (primitive/alloc-static (array i64 32))))
+(defn at [] (-> (ptr i64)) (primitive/cast (ptr i64) (.cell cells)))
+(defn all [(q (ptr i64))] (-> i64) (let [MANY] (| (| (| (| (| (| (| (| (| (| (| (| (| v0 v1) v2) v3) v4) v5) v6) v7) v8) v9) v10) v11) v12) v13)))
+(defn ones [] (-> i64) (for [i 0 32] (primitive/store! (primitive/index (at) i) 1)) (all (at)))""".replace("MANY", MANY), "(ones)",
+     [("(defn all [(q (ptr i64))] (-> i64) (let [" + MANY + "] (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ v0 v1) v2) v3) v4) v5) v6) v7) v8) v9) v10) v11) v12) v13)))", "(redefined all)", "(ones)", "32766"),
+      ("(defn all [(q (ptr i64))] (-> i64) (let [" + MANY + "] (+ 1 (| (| (| (| (| (| (| (| (| (| (| (| (| v0 v1) v2) v3) v4) v5) v6) v7) v8) v9) v10) v11) v12) v13))))", "(redefined all)", "(ones)", "32767")]),
     ("a regex", """(import "coil.regex" :as regex)
 (defn bot? [(agent (slice u8))] (-> bool) (regex/is-match? "bot|crawl" agent))""", '(bot? "a crawler")',
      [('(defn bot? [(agent (slice u8))] (-> bool) (regex/is-match? "spider" agent))', "(redefined bot?)", '(bot? "a spider")', "true")]),

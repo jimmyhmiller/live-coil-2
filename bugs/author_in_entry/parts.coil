@@ -1,0 +1,2 @@
+(module parts)
+(defn badp [] (-> i64) (let [shunned 1] shunned))

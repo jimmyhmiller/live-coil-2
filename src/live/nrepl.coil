@@ -2644,6 +2644,9 @@
    ; for each touched form left out, whether it was left out with the rest of
    ; a submission that did not compile, with no diagnostic of its own
    (with-rest (ArrayList bool))
+   ; whether each was blamed once another form had been left out, so that it may have
+   ; nothing wrong but that the other is missing
+   (after-others (ArrayList bool))
    ; for each touched form left out, whether it is left out because its
    ; compile was cancelled, by an interrupt of this sync or of an earlier one,
    ; and whether it was cancelled with the rest of its sync (`batch`)
@@ -2676,6 +2679,7 @@
     (when (> (len (get (.delete-whys p) i)) 0) (alloc/free a (get (.delete-whys p) i)) 0))
   (free! (field p delete-whys))
   (free! (field p with-rest))
+  (free! (field p after-others))
   (free! (field p cancelled))
   (free! (field p batch))
   (free! (field p late))
@@ -3021,6 +3025,7 @@
                                                  :cancelled (falses a (len (.touched p)))
                                                  :batch (falses a (len (.touched p)))
                                                  :late (falses a (len (.touched p)))
+                                                 :after-others (falses a (len (.touched p)))
                                                  :after (falses a (len (.touched p)))
                                                  :landed (falses a (len (.touched p)))
                                                  :landed-deletes (falses a (len (.deletes p)))))
@@ -3363,6 +3368,10 @@
         ; after the forms left out for diagnostics of their own
         (mut rejected-kind) ""
         (mut rejected-why) ""
+        ; whether a form or a deletion has been left out for what was wrong with it, and
+        ; whether what was left to send then compiled
+        (mut left-out) false
+        (mut fits) false
         (mut wanted) -1
         ; whether this sync sent an edit, where the records of the one that
         ; landed begin in REPORT, and the parts (indexes) it took something of
@@ -3466,6 +3475,7 @@
                                                :cancelled (load cancelled)
                                                :batch (load batch)
                                                :late (falses a (len (.touched plan)))
+                                               :after-others (falses a (len (.touched plan)))
                                                :after (falses a (len (.touched plan)))
                                                :landed (falses a (len (.touched plan)))
                                                :landed-deletes (falses a (len (.deletes plan)))))
@@ -3586,7 +3596,9 @@
                     cancel (and (!= status 0) (.interrupted s))
                     ; it would have ended: no form is to blame, none of them
                     ; lands, and the next sync sends them all again
-                    early (and cancel (or (rt/interrupted-landing?) (not (ran-on? s))))]
+                    early (and cancel (or (rt/interrupted-landing?) (not (ran-on? s))))
+                    others (load left-out)]
+                (when (= status 0) (set! fits true) 0)
                 (cond (and (= status 0) (.held s))
                     ; it checks: what it would send is said, and the program
                     ; and what it has of its files are as they were
@@ -3752,6 +3764,8 @@
                                         (do
                                           (when (not (get (.out part) (.form item)))
                                             (set! blamed (+ (load blamed) 1))
+                                            (set! (field part after-others) (.form item) (and others (not cancel)))
+                                            (unless cancel (set! left-out true) 0)
                                             0)
                                           (set! (field part out) (.form item) true)
                                           (when cancel (set! (field part cancelled) (.form item) true) 0)
@@ -3770,6 +3784,7 @@
                                         (do
                                           (when (not (get (.out-deletes part) (.delete item)))
                                             (set! blamed (+ (load blamed) 1))
+                                            (unless cancel (set! left-out true) 0)
                                             0)
                                           (set! (field part out-deletes) (.delete item) true)
                                           (let [old (get (.delete-whys part) (.delete item))]
@@ -3965,6 +3980,10 @@
                     (when (get (.late part) i)
                       (push-str! (mut report) " \"sent again by the next sync\"")
                       0)
+                    ; it has its own diagnostic, which may be only that another is missing
+                    (when (and (get (.after-others part) i) (not (get (.cancelled part) i)) (not (load fits)))
+                      (push-str! (mut report) " \"with others left out\"")
+                      0)
                     (push-str! (mut report) ")")
                     0)))
             0))
@@ -4105,7 +4124,9 @@
 ;;; the file `file` names, or from every file of the program when the request
 ;;; names none. The reply's `value` is what was done, as a list of records: the
 ;;; edit's own (`(redefined f)`, `(deleted g)`, …), then `(pending FILE LINE
-;;; NAME DIAGNOSTIC)` for each form that did not land, with Coil's diagnostic;
+;;; NAME DIAGNOSTIC)` for each form that did not land, with Coil's diagnostic, and with
+;;; `"with others left out"` after it when nothing landed and the form was found wrong only
+;;; once another had been left out: that the other is missing may be all that's wrong with it;
 ;;; `(kept FILE FORM)` for what the program keeps that the file no longer has
 ;;; and no edit takes away; `(restart FILE LINE NAME)` for a changed `defn*`,
 ;;; macro or other definition Coil holds static, which the program keeps as it

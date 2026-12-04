@@ -1,0 +1,33 @@
+;;; Which definitions rely on a type's layout through a cast. `keeps` casts the address of
+;;; a function that answers a P by value, `calls` casts to such a function's type, `views`
+;;; casts to a pointer to P, `views-sum` to a pointer to S, and `plain` casts nothing.
+;;; Wanted: the word `cast` in the first four's records, as `keeps` has `address` in its
+;;; record of `make`. There is none, and `keeps` isn't among the dependents of P.
+;;; casts_functions.scn is what live then says of it, for tests/scenarios.
+;;; Run: coil run cast_dependents.coil
+(module castdeps)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.jit" :use *)
+(import "coil.io" :use *)
+(defn main [] (-> i64)
+  (let [a (malloc-allocator)
+        (mut session) (jit-session-new a)]
+    (println "status {}" (jit-compile! (mut session)
+      "(module app)
+       (import \"coil.primitive\" :as primitive)
+       (import \"coil.cc\" :as cc)
+       (defstruct P [(x i64) (y i64)])
+       (defsum S (A [(n i64)]) (B []))
+       (defn* make :cc (cc/C) [(k i64)] (-> P) (P :x k :y 1))
+       (defn keeps [] (-> (ptr i8)) (primitive/cast (ptr i8) (primitive/fnptr-of make)))
+       (defn calls [(f (ptr i8))] (-> i64) (.y (primitive/call-ptr (primitive/cast (fnptr (cc/C) [i64] P) f) 1)))
+       (defn views [(b (ptr i8))] (-> i64) (.y (primitive/cast (ptr P) b)))
+       (defn views-sum [(b (ptr i8))] (-> bool) (match (primitive/load (primitive/cast (ptr S) b)) (A [_] true) (B [] false)))
+       (defn plain [] (-> i64) (.y (P :x 1 :y 2)))"))
+    (let [state (jit-env-current (mut session))]
+      (println "app.P {}" (jit-env-dependents (mut session) state "app.P" a))
+      (println "app.S {}" (jit-env-dependents (mut session) state "app.S" a))
+      (println "app.make {}" (jit-env-dependents (mut session) state "app.make" a))
+      (jit-env-release! (mut session) state))
+    (jit-reset! (mut session))
+    0))

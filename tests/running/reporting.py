@@ -189,6 +189,30 @@ def main() -> int:
             check("the files as they were are what the program has",
                   done.returncode == 0 and "already has the files" in done.stdout, done.stdout)
 
+            # ---- with a form that does land, each that does not is said with its own diagnostic
+            state.write_text(STATE_CHANGED + "\n(defn apart [] (-> i64) 41)\n")
+            said = run("sync").stdout
+            check("a form that needs none of those left out lands",
+                  client.eval("(apart)", ns="state").get("value") == "41", said)
+            check("and each that did not is said with its own diagnostic",
+                  "with those left out" not in said and "(live/becomes Filter Finished" in said
+                  and "`Status` (state.coil:7)" in said and "declared in two sum types" in said
+                  and "`showing` (state.coil:16)" in said, said)
+            state.write_text(STATE)
+            done = run("sync")
+            check("put back, the program has the files again", done.returncode == 0, done.stdout)
+
+            # ---- a mistake the compiler comes to only once others are left out is said as well
+            state.write_text(STATE_CHANGED + "\n(defn wrong [(t (ptr Todo))] (-> i64) (nowhere-defined t))\n")
+            said = run("sync").stdout
+            check("a mistake found only in a later round is said, though nothing lands",
+                  "nowhere-defined" in said and "(live/becomes Filter Finished" in said, said)
+            check("and what the rest fails of is still said once",
+                  said.count("declared in two sum types") == 1, said)
+            state.write_text(STATE)
+            done = run("sync")
+            check("put back once more, the program has the files", done.returncode == 0, done.stdout)
+
             # ---- held: a save says what of its file waits, not all of it
             check("live hold holds the files", run("hold").returncode == 0, None)
             edit(lib, "(defn scale [(x i64)] (-> i64) (* x 2))",

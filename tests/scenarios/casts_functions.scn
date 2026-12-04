@@ -1,0 +1,87 @@
+;;@ scenario casts.function-address: a struct a function answers by value is laid out anew, and the function's address is kept cast to another type: the edit says a cast reaches it
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var])
+(defstruct P [(x i64) (y i64)])
+(defn make [(k i64)] (-> P) (P :x k :y (+ k 1)))
+(def g (Var :cell (primitive/alloc-static (ptr i8))))
+(defn fill [] (-> i64) (primitive/store! (.cell g) (primitive/cast (ptr i8) (primitive/fnptr-of make))) 0)
+;;@ expect (fill) = 0
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 100) (x i64) (y i64)])
+;;@ reports (changed P)
+;;@ reports (cast-reaches app.P)
+
+;;@ scenario casts.function-type: so does a cast to the type of a function that takes one
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.var" :use [Var])
+(defstruct P [(x i64) (y i64)])
+(def g (Var :cell (primitive/alloc-static (ptr i8))))
+(defn use [(p P)] (-> i64) (primitive/call-ptr (primitive/cast (fnptr (cc/C) [P] i64) (primitive/load (.cell g))) p))
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 100) (x i64) (y i64)])
+;;@ reports (changed P)
+;;@ reports (cast-reaches app.P)
+
+;;@ scenario casts.own-storage: so does storage of a function's own that starts with such an address
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(defstruct P [(x i64) (y i64)])
+(defn make [(k i64)] (-> P) (P :x k :y (+ k 1)))
+(defn g [] (-> (ptr (ptr i8))) (primitive/alloc-static (ptr i8) (primitive/cast (ptr i8) (primitive/fnptr-of make))))
+(defn there [] (-> i64) (if (= (primitive/cast i64 (primitive/load (g))) 0) 0 1))
+;;@ expect (there) = 1
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 100) (x i64) (y i64)])
+;;@ reports (changed P)
+;;@ reports (cast-reaches app.P)
+
+;;@ scenario casts.another-function: a cast address of a function that takes a pointer to the struct, and one of a function that has nothing of it, reach none
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var])
+(defstruct P [(x i64) (y i64)])
+(defn at [(p (ptr P))] (-> i64) (.y p))
+(defn other [(k i64)] (-> i64) (+ k 1))
+(defn make [(k i64)] (-> P) (P :x k :y (+ k 1)))
+(defn total [] (-> i64) (let [p (make 1)] (+ (.x p) (.y p))))
+(def g (Var :cell (primitive/alloc-static (ptr i8))))
+(defn fill [] (-> i64)
+  (do (primitive/store! (.cell g) (primitive/cast (ptr i8) (primitive/fnptr-of at)))
+      (primitive/store! (.cell g) (primitive/cast (ptr i8) (primitive/fnptr-of other)))
+      (total)))
+;;@ expect (fill) = 3
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 100) (x i64) (y i64)])
+;;@ report ((changed P) (recompiled at) (recompiled fill) (recompiled make) (recompiled total))
+;;@ expect (fill) = 3
+
+;;@ scenario casts.sent-together: the edit that lays the struct out anew defines the function that casts again, without the cast, and changes another struct first: what was kept before is still said
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var])
+(defstruct Other [(n i64)])
+(defstruct P [(x i64) (y i64)])
+(defn make [(o Other)] (-> P) (P :x (.n o) :y 1))
+(def g (Var :cell (primitive/alloc-static (ptr i8))))
+(defn fill [] (-> i64) (primitive/store! (.cell g) (primitive/cast (ptr i8) (primitive/fnptr-of make))) 0)
+;;@ expect (fill) = 0
+;;@ edit
+(module app)
+(defn fill [] (-> i64) 1)
+(defstruct Other [(m i64 :default 2) (n i64)])
+(defstruct P [(z i64 :default 100) (x i64) (y i64)])
+;;@ reports (cast-reaches app.P)
+;;@ reports (cast-reaches app.Other)
+;;@ expect (fill) = 1
