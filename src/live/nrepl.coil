@@ -3386,7 +3386,7 @@
         (mut rejected-kind) ""
         (mut rejected-why) ""
         ; the forms, and the definitions taken out, blamed once others had been left out, as
-        ; (file, which) pairs, and why the first of them were: when nothing lands without
+        ; (file, which) pairs, and why each round of them was: when nothing lands without
         ; them, they are the rest of the sync, which does not compile with those left out
         (mut later-forms) (ArrayList::new [i64] a)
         (mut later-deletes) (ArrayList::new [i64] a)
@@ -3820,9 +3820,17 @@
                                           0))))
                                   0))))))
                       (when (and (> (load blamed) 0) (not cancel))
-                        (when (and again (= (len (load later-kind)) 0))
-                          (set! later-kind (rejection-kind s kind))
-                          (set! later-why (copy (rejection-why s)))
+                        ; each round's reason is kept: a mistake the compiler comes to only
+                        ; in a later one is said too
+                        (when again
+                          (if (= (len (load later-kind)) 0)
+                              (do (set! later-kind (rejection-kind s kind))
+                                  (set! later-why (copy (rejection-why s)))
+                                  0)
+                              (let [both (on-two-lines a (load later-why) (rejection-why s))]
+                                (alloc/free a (load later-why))
+                                (set! later-why both)
+                                0))
                           0)
                         (set! left-out true)
                         0)

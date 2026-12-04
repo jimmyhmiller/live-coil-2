@@ -202,6 +202,17 @@ def main() -> int:
             done = run("sync")
             check("put back, the program has the files again", done.returncode == 0, done.stdout)
 
+            # ---- a mistake the compiler comes to only once others are left out is said as well
+            state.write_text(STATE_CHANGED + "\n(defn wrong [(t (ptr Todo))] (-> i64) (nowhere-defined t))\n")
+            said = run("sync").stdout
+            check("a mistake found only in a later round is said, though nothing lands",
+                  "nowhere-defined" in said and "(live/becomes Filter Finished" in said, said)
+            check("and what the rest fails of is still said once",
+                  said.count("declared in two sum types") == 1, said)
+            state.write_text(STATE)
+            done = run("sync")
+            check("put back once more, the program has the files", done.returncode == 0, done.stdout)
+
             # ---- held: a save says what of its file waits, not all of it
             check("live hold holds the files", run("hold").returncode == 0, None)
             edit(lib, "(defn scale [(x i64)] (-> i64) (* x 2))",
