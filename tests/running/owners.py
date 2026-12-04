@@ -170,9 +170,9 @@ def main() -> int:
         # a map keyed by one: its entries are not built again, so the edit is refused with
         # live's reason, and an empty one is laid out anew; neither drops the program's key
         run("an owner as a map's key", [
-            ("(key!)", "0"), ("(keyed-sum)", "77"), *none, (d_more, ["ERR"]), *none, ("(keyed-sum)", "77"),
+            ("(key!)", "0"), ("(keyed-sum)", "77"), *none, (d_more, ["whose keys are of app.D, which the edit lays out anew"]), *none, ("(keyed-sum)", "77"),
             ("(do (clear! (.cell keyed)) 0)", "0"), ("(get drops)", "1"), (d_more, ["(changed D)"]), ("(get drops)", "1"),
-            ("(key!)", "0"), ("(keyed-sum)", "77") ])
+            ("(key!)", "0"), ("(keyed-sum)", "77")])
         run("shown through a pointer, and a list of them", start + [
             ("(.cell cell)", ["1"]), *none, ("(.cell wrap)", ["50"]), *none, ("(.cell many)", ["14"]), *none, ("(.cell maybe)", ["40"]), *none,
             ("(.cell four)", ["(ptr (array app.D 4))"]), *none, ("many", []), ("named", []), *none, *asks])
