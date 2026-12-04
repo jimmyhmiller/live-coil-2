@@ -501,9 +501,12 @@ What live cannot see by type it does not find, and the edit lands (Jimmy,
 2026-11-28): a pointer in bytes (a `(ptr u8)` buffer, an integer, a cast), of
 which an edit that lays out anew a struct some pointer cast of the program
 converts to or from says `(cast-reaches app.Inner)` (`coil.meta/cast-structs`)
-and lands (a cast of the type or the address of a function that takes or answers
-the struct by value reaches it as well, and nothing is said of that: the compiler
-doesn't tell it yet, `bugs/cast_dependents`, and live reads no source for it); a pointer of a type the edit does not change kept in the program's
+and lands, as does one whose values a function takes or answers when a definition of
+the program casts that function's address, or to its type (research round 73:
+`cast` in a record of `coil.meta/dependents`, `cast-by-program?`; live's own casts,
+of each function's address into its cell, are left out by who owns them, and a
+record that says `cast` alone is no use of the type, `dependents-of`);
+a pointer of a type the edit does not change kept in the program's
 own memory behind another pointer (live does not follow a pointer into memory
 it did not build: one the program still holds to freed memory would fault the
 walk); the pointers inside a library's types other than those above (a

@@ -1224,6 +1224,46 @@
                                                                                                                            ".")
                                                                                                     name)))))
 
+;;; What the compiler says depends on TARGET, `(OWNER KIND WHERE…)` of each, and what
+;;; NAME depends on, `(KIND TARGET WHERE…)`: none when it has no answer. A record that says
+;;; `cast` alone isn't in them: its owner casts what reaches a type and has nothing of the
+;;; type itself, no value, no name of it, so that it stays as it is when the type is laid
+;;; out anew (`cast-by-program?` asks for those).
+(defn dependents-of [(target Code)] (-> Code)
+  (match (meta/dependents target)
+    (primitive/Answer [records] (but-casts records))
+    (primitive/NotInProgram [] `())
+    (primitive/NoProgram [] `())))
+
+(defn dependencies-of [(name Code)] (-> Code)
+  (match (meta/dependencies name)
+    (primitive/Answer [records] (but-casts records))
+    (primitive/NotInProgram [] `())
+    (primitive/NoProgram [] `())))
+
+(defn but-casts [(records Code)] (-> Code)
+  (let [(mut some) false]
+    (for [i 0 (primitive/code-count records)]
+      (when (cast-alone? (primitive/code-nth records i)) (set! some true) 0))
+    (if (load some)
+        (let [out (primitive/code-list-new)]
+          (for [i 0 (primitive/code-count records)]
+            (unless (cast-alone? (primitive/code-nth records i))
+              (primitive/code-list-push! out (primitive/code-nth records i))
+              0))
+          (primitive/code-list-done out))
+        records)))
+
+(defn cast-alone? [(record Code)] (-> bool)
+  (and (= (primitive/code-count record) 3) (record-says? record "cast")))
+
+;;; Whether RECORD, of `dependents` or `dependencies`, has WORD among what it says of where.
+(defn record-says? [(record Code) (word (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (for [k 2 (primitive/code-count record)]
+      (when (= (primitive/code-source (primitive/code-nth record k)) word) (set! found true) 0))
+    (load found)))
+
 ;;; The live functions and methods whose current implementation depends on
 ;;; TARGET, a definition as the compiler names it, as their entries: the
 ;;; compiler's dependents, of which the ones that are current implementations
@@ -1231,10 +1271,7 @@
 (defn dependent-entries [(t (ptr Table)) (target Code)] (-> Code)
   (let [out (primitive/code-list-new)
         owners
-          (match (meta/dependents target)
-            (primitive/Answer [records] records)
-            (primitive/NotInProgram [] `())
-            (primitive/NoProgram [] `()))]
+          (dependents-of target)]
     (for [i 0 (primitive/code-count owners)]
       (let [owner (primitive/code-nth (primitive/code-nth owners i) 0)
             (mut at)
@@ -2300,10 +2337,7 @@
   (let [out (primitive/code-list-new)
         dependents (dependent-entries entries target)
         owners
-          (match (meta/dependents target)
-            (primitive/Answer [records] records)
-            (primitive/NotInProgram [] `())
-            (primitive/NoProgram [] `()))]
+          (dependents-of target)]
     (for [i 0 (primitive/code-count dependents)]
       (let [e (primitive/code-nth dependents i)]
         (cond (version? e)
@@ -2686,10 +2720,7 @@
   (let [name (primitive/code-nth f 1)
         target (qualified (.module l) name)
         known (records-get (.roots l) key)
-        owners (match (meta/dependents target)
-                 (primitive/Answer [records] records)
-                 (primitive/NotInProgram [] `())
-                 (primitive/NoProgram [] `()))
+        owners (dependents-of target)
         (mut refused) false]
     (for [i 0 (primitive/code-count owners)]
       (let [record (primitive/code-nth owners i)
@@ -3537,21 +3568,10 @@
 (defn type-body [(source Code)] (-> Code)
   `(~@(reload/rr-body source 2 (primitive/code-count source))))
 
-;;; The types this edit lays out anew because NAME of L's module changes, as
-;;; qualified names: NAME first, then each struct or sum of the program, in
-;;; any module, that names one of them. One that holds a changed type through
-;;; a name this does not follow, as an alias, is refused.
-(defn affected-types [(l (ptr Lowering)) (name Code)] (-> (ArrayList (slice u8)))
-  (let [(mut out) (ArrayList::new [(slice u8)] (malloc-allocator))
-        all (records-list (.types l))]
-    (push! (mut out) (primitive/code-source (qualified (.module l) name)))
-    ; Every type the edit changes is in this, whichever of them NAME is: a
-    ; type that holds another the edit changes is built from that one as it
-    ; was.
-    (for [i 0 (len (load (.changed l)))]
-      (unless (named? (mut out) (get (load (.changed l)) i))
-        (push! (mut out) (get (load (.changed l)) i))
-        0))
+;;; Add to OUT, qualified names of types, each struct or sum of the program, in any
+;;; module, that names one of them, and the traits trait objects of one are of.
+(defn add-holders! [(l (ptr Lowering)) (out (ptr (ArrayList (slice u8))))] (-> i64)
+  (let [all (records-list (.types l))]
     (loop
       (let [(mut grew) false]
         (for [i 0 (primitive/code-count all)]
@@ -3559,13 +3579,13 @@
                 other
                   (primitive/code-source (qualified (primitive/code-nth record 0)
                                                     (primitive/code-nth record 1)))]
-            (when (and (not (named? (mut out) other))
+            (when (and (not (named? out other))
                        (not (trait-form? (primitive/code-nth record 2)))
                        (mentions-types? l
                                         (type-body (primitive/code-nth record 2))
                                         (primitive/code-nth record 0)
-                                        (mut out)))
-              (push! (mut out) other)
+                                        out))
+              (push! out other)
               (set! grew true)
               0)))
         ; A trait object may be of any type that has an impl of its trait: the
@@ -3582,27 +3602,41 @@
                          (>= (denoted l
                                       module
                                       (primitive/code-source (primitive/code-nth form 2))
-                                      (mut out))
+                                      out)
                              0))
                 (let [record (trait-of-impl l module form)]
                   (when (and (entry? record) (again-trait? (primitive/code-nth record 2)))
                     (let [trait
                             (primitive/code-source (qualified (primitive/code-nth record 0)
                                                               (primitive/code-nth record 1)))]
-                      (unless (named? (mut out) trait)
-                        (push! (mut out) trait)
+                      (unless (named? out trait)
+                        (push! out trait)
                         (set! grew true)
                         0)
                       0))
                   0))
               0)))
         (unless (load grew) (break))))
+    0))
+
+;;; The types this edit lays out anew because NAME of L's module changes, as
+;;; qualified names: NAME first, then each struct or sum of the program, in
+;;; any module, that names one of them. One that holds a changed type through
+;;; a name this does not follow, as an alias, is refused.
+(defn affected-types [(l (ptr Lowering)) (name Code)] (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] (malloc-allocator))]
+    (push! (mut out) (primitive/code-source (qualified (.module l) name)))
+    ; Every type the edit changes is in this, whichever of them NAME is: a
+    ; type that holds another the edit changes is built from that one as it
+    ; was.
+    (for [i 0 (len (load (.changed l)))]
+      (unless (named? (mut out) (get (load (.changed l)) i))
+        (push! (mut out) (get (load (.changed l)) i))
+        0))
+    (add-holders! l (mut out))
     (for [i 0 (len out)]
       (let [owners
-              (match (meta/dependents (qualified-symbol name (get out i)))
-                (primitive/Answer [records] records)
-                (primitive/NotInProgram [] `())
-                (primitive/NoProgram [] `()))]
+              (dependents-of (qualified-symbol name (get out i)))]
         (for [k 0 (primitive/code-count owners)]
           (let [owner (primitive/code-nth (primitive/code-nth owners k) 0)
                 spelled (primitive/code-source owner)
@@ -4590,10 +4624,7 @@
                         (target Code)
                         (names (ptr (ArrayList (slice u8))))] (-> i64)
   (let [owners
-          (match (meta/dependents target)
-            (primitive/Answer [records] records)
-            (primitive/NotInProgram [] `())
-            (primitive/NoProgram [] `()))]
+          (dependents-of target)]
     (for [i 0 (primitive/code-count owners)]
       (let [owner (primitive/code-nth (primitive/code-nth owners i) 0)
             spelled (primitive/code-source owner)
@@ -4747,11 +4778,6 @@
     (free! (mut seen))
     (load found)))
 
-(defn dependencies-of [(name Code)] (-> Code)
-  (match (meta/dependencies name)
-    (primitive/Answer [records] records)
-    (primitive/NotInProgram [] `())
-    (primitive/NoProgram [] `())))
 
 ;;; Whether Q, a qualified name, is how a live function is spelled: nothing else of its
 ;;; module is.
@@ -5159,10 +5185,7 @@
               (do (set! at (+ (load at) 1)) 0)
           (let [here (get queue (load at))
                 computed (starts-with (last-part (primitive/code-source here)) "hoisted$")
-                records (match (meta/dependents here)
-                          (primitive/Answer [records] records)
-                          (primitive/NotInProgram [] `())
-                          (primitive/NoProgram [] `()))]
+                records (dependents-of here)]
             (set! at (+ (load at) 1))
             (for [i 0 (primitive/code-count records)]
               (let [r (primitive/code-nth records i)
@@ -5353,10 +5376,7 @@
 ;;; when none does.
 (defn type-reader [(owner Code)] (-> (slice u8))
   (let [(mut found) ""
-        owners (match (meta/dependents owner)
-                 (primitive/Answer [records] records)
-                 (primitive/NotInProgram [] `())
-                 (primitive/NoProgram [] `()))]
+        owners (dependents-of owner)]
     (for [i 0 (primitive/code-count owners)]
       (let [o (primitive/code-nth (primitive/code-nth owners i) 0)
             kind (made-from-constant (primitive/code-nth owners i))]
@@ -5653,10 +5673,7 @@
 ;;; inside one of them holds a value as it was laid out (`live.rt/touched?`).
 (defn note-fixed! [(l (ptr Lowering)) (name (slice u8))] (-> i64)
   (let [owners
-          (match (meta/dependents (primitive/syntax->datum (primitive/code-symbol name)))
-            (primitive/Answer [records] records)
-            (primitive/NotInProgram [] `())
-            (primitive/NoProgram [] `()))]
+          (dependents-of (primitive/syntax->datum (primitive/code-symbol name)))]
     (for [i 0 (primitive/code-count owners)]
       (let [text (primitive/code-source (primitive/code-nth (primitive/code-nth owners i) 0))
             key (primitive/code-str "fixed " text)]
@@ -5726,10 +5743,7 @@
                               (self Code)
                               (names (ptr (ArrayList (slice u8))))] (-> i64)
   (let [owners
-          (match (meta/dependents target)
-            (primitive/Answer [records] records)
-            (primitive/NotInProgram [] `())
-            (primitive/NoProgram [] `()))]
+          (dependents-of target)]
     (for [i 0 (primitive/code-count owners)]
       (let [owner (primitive/code-nth (primitive/code-nth owners i) 0)
             text (primitive/code-source owner)
@@ -5861,10 +5875,7 @@
 ;;; Whether the definition TARGET depends on the type Q, a qualified name, as
 ;;; the compiler says.
 (defn depends-on? [(target Code) (q (slice u8))] (-> bool)
-  (let [records (match (meta/dependencies target)
-                  (primitive/Answer [records] records)
-                  (primitive/NotInProgram [] `())
-                  (primitive/NoProgram [] `()))
+  (let [records (dependencies-of target)
         (mut found) false]
     (for [i 0 (primitive/code-count records)]
       (when (= (primitive/code-source (primitive/code-nth (primitive/code-nth records i) 1)) q) (set! found true) 0))
@@ -5945,7 +5956,6 @@
                             (mut names))
           0))
       (set! (.relays l) first))
-    (report-casts! l (mut names))
     (refuse-generic-statics! l entries f (mut names))
     (affected! l (mut names))
     (primitive/code-list-push! (.report l) `(changed ~name))
@@ -7107,12 +7117,33 @@
           0))))
   0)
 
+;;; Say which of the types this edit lays out anew a cast reaches (`report-casts!`), once
+;;; in an edit and before any of it is lowered: ENTRIES then has what the program's
+;;; functions were written and compiled as, also those the edit defines again.
+(defn say-casts! [(l (ptr Lowering)) (entries (ptr Table))] (-> i64)
+  (when (and (lays-types? l)
+             (match (get (load (.handled l)) "casts said") (Some [_] false) (None [] true)))
+    (set! (.handled l) "casts said" 1)
+    (let [(mut names) (ArrayList::new [(slice u8)] (malloc-allocator))]
+      (for [i 0 (len (load (.changed l)))] (push! (mut names) (get (load (.changed l)) i)))
+      (add-holders! l (mut names))
+      (report-casts! l entries (.module l) (mut names))
+      (free! (mut names)))
+    0)
+  0)
+
 ;;; Each type NAMES says this edit lays out anew that a pointer cast of the
 ;;; program converts to or from (`coil.meta/cast-structs`) is reported
 ;;; `(cast-reaches NAME)`, once in an edit: a value the program reaches only
 ;;; through such a cast is not found, so it is not built again. One the program
-;;; also holds where live finds it (a global, a list, a field) is.
-(defn report-casts! [(l (ptr Lowering)) (names (ptr (ArrayList (slice u8))))] (-> i64)
+;;; also holds where live finds it (a global, a list, a field) is. So is one whose
+;;; layout a cast of a function's address or type relies on (`cast-by-program?`): what is
+;;; called through it is the function as it was (research round 73). A compiler before
+;;; 91b52d8f4 doesn't say who casts, and only the first is said with one.
+(defn report-casts! [(l (ptr Lowering))
+                     (entries (ptr Table))
+                     (name Code)
+                     (names (ptr (ArrayList (slice u8))))] (-> i64)
   (let [cast
           (match (meta/cast-structs)
             (primitive/Answer [records] records)
@@ -7126,6 +7157,9 @@
           (when (= (primitive/code-source (primitive/code-nth cast k)) q)
             (set! found true)
             0))
+        (when (and (not (load found)) (not (trait-name? l q)) (cast-by-program? l entries name q))
+          (set! found true)
+          0)
         (when (and (load found)
                    (match (get (load (.handled l)) key) (Some [_] false) (None [] true)))
           (set! (.handled l) key 1)
@@ -7133,6 +7167,40 @@
                                      `(cast-reaches ~(primitive/datum->syntax (.module l) q)))
           0)))
     0))
+
+;;; Whether a definition of the program casts what reaches a Q: converts to or from a
+;;; pointer to one, or the type of a function that takes or answers one by value, as the
+;;; compiler says (`cast` in a record). What live writes isn't the program's: it casts
+;;; each live function's address into its cell, and back in its stub.
+(defn cast-by-program? [(l (ptr Lowering)) (entries (ptr Table)) (name Code) (q (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (match (meta/dependents (qualified-symbol name q))
+      (primitive/Answer [records]
+                        (for [i 0 (primitive/code-count records)]
+                          (let [record (primitive/code-nth records i)
+                                owner (primitive/code-nth record 0)]
+                            (when (and (not (load found))
+                                       (record-says? record "cast")
+                                       (or (implementation? entries owner)
+                                           (code-storage? owner)
+                                           (fixed-function? l entries owner)))
+                              (set! found true)
+                              0))))
+      (primitive/NotInProgram [] 0)
+      (primitive/NoProgram [] 0))
+    (load found)))
+
+;;; Whether OWNER, as the compiler answers it, is what a live function or method is
+;;; compiled as.
+(defn implementation? [(t (ptr Table)) (owner Code)] (-> bool)
+  (let [(mut found) false
+        (mut at) (match (get (.by-spelling t) (primitive/code-source owner)) (Some [position] position) (None [] -1))]
+    (loop (if (or (load found) (< (load at) 0))
+              (break)
+              (let [e (get (.items t) (load at))]
+                (when (and (entry? e) (names? owner (entry-module e) (entry-implementation e))) (set! found true) 0)
+                (set! at (get (.same-spelling t) (load at))))))
+    (load found)))
 
 ;;; Lower F, an edit to the trait KNOWN is the program's record of.
 (defn change-trait! [(l (ptr Lowering)) (entries (ptr Table)) (f Code) (known Code)]
@@ -7348,10 +7416,7 @@
           (and (entry? known) (same-text? (primitive/code-nth known 3) f)) 0
           :else
             (let [owners
-                    (match (meta/dependents target)
-                      (primitive/Answer [records] records)
-                      (primitive/NotInProgram [] `())
-                      (primitive/NoProgram [] `()))
+                    (dependents-of target)
                   (mut refused) false]
               (for [i 0 (primitive/code-count owners)]
                 (let [owner (primitive/code-nth (primitive/code-nth owners i) 0)
@@ -7715,6 +7780,7 @@
     (when (primitive/code-session-active?) (defined-once! m) 0)
     (for [i 1 (primitive/code-count m)]
       (when (migrate-form? (primitive/code-nth m i)) (set! migrates true) 0))
+    (say-casts! (mut l) entries)
     (for [i 1 (primitive/code-count m)]
       (let [f (primitive/code-nth m i)]
         (cond (commit-entry? f) 0
@@ -8467,10 +8533,7 @@
     (loop
       (if (>= (load at) (len queue))
           (break)
-          (let [owners (match (meta/dependents (qualified-symbol anchor (get queue (load at))))
-                         (primitive/Answer [records] records)
-                         (primitive/NotInProgram [] `())
-                         (primitive/NoProgram [] `()))]
+          (let [owners (dependents-of (qualified-symbol anchor (get queue (load at))))]
             (set! at (+ (load at) 1))
             (for [i 0 (primitive/code-count owners)]
               (let [owner (primitive/code-nth (primitive/code-nth owners i) 0)
@@ -8869,10 +8932,7 @@
   (let [own `(~(suffixed name "-new") ~(suffixed name "-call") ~(suffixed name "-set-code!"))
         out (primitive/code-list-new)
         owners
-          (match (meta/dependents `(~(qualified module name) code))
-            (primitive/Answer [records] records)
-            (primitive/NotInProgram [] `())
-            (primitive/NoProgram [] `()))]
+          (dependents-of `(~(qualified module name) code))]
     (for [i 0 (primitive/code-count owners)]
       (let [owner (primitive/code-nth (primitive/code-nth owners i) 0)
             spelled (last-part (primitive/code-source owner))
@@ -8910,10 +8970,7 @@
   (let [env (primitive/code-source (qualified module (suffixed name "-env")))
         (mut found) false
         records
-          (match (meta/dependencies (qualified module (suffixed name "--code")))
-            (primitive/Answer [records] records)
-            (primitive/NotInProgram [] `())
-            (primitive/NoProgram [] `()))]
+          (dependencies-of (qualified module (suffixed name "--code")))]
     (for [i 0 (primitive/code-count records)]
       (let [r (primitive/code-nth records i)
             kind (primitive/code-source (primitive/code-nth r 0))
@@ -10100,10 +10157,7 @@
           (break)
           (let [callee (get queue (load at))
                 owners
-                  (match (meta/dependents (qualified-symbol anchor callee))
-                    (primitive/Answer [records] records)
-                    (primitive/NotInProgram [] `())
-                    (primitive/NoProgram [] `()))]
+                  (dependents-of (qualified-symbol anchor callee))]
             (set! at (+ (load at) 1))
             (for [k 0 (primitive/code-count owners)]
               (let [owner (primitive/code-nth (primitive/code-nth owners k) 0)
