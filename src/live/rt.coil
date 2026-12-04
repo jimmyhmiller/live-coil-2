@@ -1038,11 +1038,10 @@
     (when (and (load replaced) (= (len name) 0)) (set! found true) 0)
     (for [i 0 (len (.named e))]
       (let [fixed (get (.named e) i)]
-        (when (and (load replaced)
-                   (or (= written fixed)
-                       (and (> (len written) (+ (len fixed) 2))
-                            (= (subslice written 0 (len fixed)) fixed)
-                            (= (subslice written (len fixed) (+ (len fixed) 2)) "__"))))
+        (when (or (= written fixed)
+                  (and (> (len written) (+ (len fixed) 2))
+                       (= (subslice written 0 (len fixed)) fixed)
+                       (= (subslice written (len fixed) (+ (len fixed) 2)) "__")))
           (set! found true)
           0)))
     (when (> (len written) 0) (alloc/free a written) 0)
@@ -4065,6 +4064,17 @@
     (if (and (= offset 0) (= whole (tag-of [(ptr T)]))) 0 -2))
   (ends [(of (Of (ptr T)))] (-> i64) (tag-of [(ptr T)]))
   (named [(of (Of (ptr T)))] (-> (slice u8)) "a pointer"))
+
+;;; A `(nonnull T)` is a pointer, and what it points at is followed as a `(ptr T)`'s is.
+(impl [(T Repoint)] Repoint (nonnull T)
+  (repoint! [(of (Of (nonnull T))) (at (ptr u8))] (-> i64)
+    (visit! [T] (primitive/cast (ptr (ptr u8)) at)))
+  (repoint-was! [(of (Of (nonnull T))) (was (ptr u8))] (-> i64)
+    (visit! [T] (primitive/cast (ptr (ptr u8)) was)))
+  (moved-offset [(of (Of (nonnull T))) (offset i64) (whole i64)] (-> i64)
+    (if (and (= offset 0) (= whole (tag-of [(ptr T)]))) 0 -2))
+  (ends [(of (Of (nonnull T)))] (-> i64) (tag-of [(ptr T)]))
+  (named [(of (Of (nonnull T)))] (-> (slice u8)) "a pointer"))
 
 (impl [(T Repoint)] Repoint (slice T)
   (repoint! [(of (Of (slice T))) (at (ptr u8))] (-> i64)

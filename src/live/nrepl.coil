@@ -4134,7 +4134,7 @@
           (give-turn! s)
           (refuse! c (.id request) (.session request) "state-unavailable" (.unavailable s)))
         ; `converge!` lets go of the turn
-        (let [report (converge! s a (.file request) false (= (.retry request) "1"))]
+        (let [report (converge! s a (.file request) false (asks-retry? request))]
           (answer! c (.id request) (.session request) (.module s) report)
           (alloc/free a report)
           0))
@@ -4182,7 +4182,7 @@
           (set! (.held s) false)
           ; `converge!` lets go of the turn; it holds the files again when
           ; what they say does not land whole
-          (let [report (converge! s a "" true (= (.retry request) "1"))]
+          (let [report (converge! s a "" true (asks-retry? request))]
             (answer! c (.id request) (.session request) (.module s) report)
             (alloc/free a report)
             0)))
@@ -4649,9 +4649,27 @@
       (alloc/free a bytes)
       0)))
 
+;;; Whether REQUEST, a sync or a land, asks for what was cancelled again: `retry` "1" or
+;;; "true".
+(defn asks-retry? [(request (ptr Request))] (-> bool)
+  (or (= (.retry request) "1") (= (.retry request) "true")))
+
+;;; Whether what REQUEST says of `retry` is neither yes nor no: it is refused, as its
+;;; client asked for something and would be told of something else.
+(defn unknown-retry? [(request (ptr Request))] (-> bool)
+  (not (or (asks-retry? request)
+           (or (= (len (.retry request)) 0)
+               (or (= (.retry request) "0") (= (.retry request) "false"))))))
+
 (defn dispatch! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
   (let [op (.op request)]
-    (cond (= op "eval") (eval-request! c request)
+    (cond (and (or (= op "sync") (= op "land")) (unknown-retry? request))
+            (let [a (alloc/malloc-allocator)
+                  why (text3 a "live: `retry` is \"1\" or \"true\" to send again what was cancelled, and \"0\", \"false\" or nothing not to: it is \"" (.retry request) "\" here, so nothing was done")]
+              (refuse! c (.id request) (.session request) "not-implemented" why)
+              (alloc/free a why)
+              0)
+          (= op "eval") (eval-request! c request)
           (= op "describe") (describe! c request)
           (= op "sync") (sync! c request)
           (= op "hold") (hold! c request)

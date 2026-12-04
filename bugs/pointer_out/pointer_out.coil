@@ -1,0 +1,17 @@
+;;; A function with an `(out T)` parameter passes what it refers to on to another, which gives
+;;; it its value: by name it checks, and through a pointer to that function it does not, as
+;;; "use of moved value 'slot'". `by-pointer`, taken out, leaves a program that runs.
+;;;
+;;;     cd bugs/pointer_out && coil check pointer_out.coil
+(module pointer-out)
+(defstruct Leaf [(value i64)])
+(impl Drop Leaf (drop [(self (mut Leaf))] (-> void) (do (println "drop {}" (.value self)) (do))))
+(defn* fill [(slot (out Leaf)) (v i64)] (-> void) (set! slot (Leaf :value v)))
+(defn* by-name [(slot (out Leaf)) (v i64)] (-> void) (fill (mut slot) v))
+(defn* by-pointer [(slot (out Leaf)) (v i64)] (-> void) (call-ptr (fnptr-of fill) (mut slot) v))
+(defn consume [(l Leaf)] (-> i64) (.value l))
+(defn main [] (-> i64)
+  (let [(mut l) (Leaf :value 1)]
+    (consume l) (by-name (mut l) 4) (println "{}" (.value l))
+    (consume l) (by-pointer (mut l) 5) (println "{}" (.value l))
+    0))

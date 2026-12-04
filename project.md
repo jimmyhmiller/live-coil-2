@@ -12,8 +12,7 @@ callers. Built by the `live-coil` factory in `coil-factory`.
 
 A program that loads `live` is live as a whole: every module of it, the
 toolchain's library excluded (the compiler says which files are the
-library's), and so is a module that registers a checker or a transform, which
-is code the compiler runs (a project's `[metaprograms] use`). One `(import "live")` anywhere does it, or `coil build --use live`.
+library's). A module that registers a checker or a transform is made live too. One `(import "live")` anywhere does it, or `coil build --use live`.
 The module that serves nREPL imports `live.nrepl` as well:
 
 ```coil
@@ -723,6 +722,37 @@ session, the live functions it checks for are the state's entries, because
 an edit's modules do not carry `live--live`. The `live` CLI shows a warning
 record as a note (research round 38b).
 
+What Coil builds, live builds, and it runs as it does plainly (research round
+72; `tests/running/as_coil_builds.py`). What a program may write in more than
+one way is lowered in one, before anything else (`plain-forms`): an impl of an
+alias of a trait, a method with `:inline`, what follows a struct's fields. Some
+functions live leaves as they are written, as it does a `defn*`, since a pointer
+cannot call them and live calls a function through its cell: one with a
+parameter pack or an `(out T)` parameter, a method with a `:cc`, and one given to
+C (`export-c`) with a struct or a sum by value, which C passes another way than
+Coil. An edit to one is refused, and says so. What live does not do: tell a trait
+and a type of one name apart (it refuses a module with both), and, with a
+compiler older than the one after db86d380, run a tail recursion to any depth. A
+module that registers a checker or a transform is the program's as any other is.
+A module may declare an extern twice, as it is. A lint that goes through
+`coil.meta/user-forms` sees what an edit sends, and in a live build no live function:
+a compiler up to 3d147d07 takes what a transform writes before expansion for generated
+code (`bugs/author_of_rewritten`). With one that does not, `implementation-of` is to
+make an implementation with `code-list-like`, which hides an edit's until then. What does not build with `--emit-state` does not build
+live (`bugs/state_macro_trait`).
+
+Storage a function owns that starts with a function's address is a global as any
+other is, and what it holds is looked at as a global's is. Only an address cast to
+another type cannot be in a global's definition: that storage is an accessor's, as a
+generic's is, which live does not walk or build again, so an edit that lays out anew
+its type, or one that it has a pointer to, is refused unless it says how
+(`starts-with-code?`, `tests/running/code_storage.py`).
+
+A thread that holds a pointer into what an edit lays out anew is found by the
+frames of its stack, and those by the names of implementations (`touched?`). A stub
+calls its implementation in tail position, and has no frame of its own with a
+compiler newer than 24bfd16b.
+
 Sync treats an `extern` as bound, like a `defn*` (research round 38c): a
 changed one is a `(restart …)` and is not sent, and one the file no longer
 has is `(kept …)`. Before this, a changed extern was rejected with every save
@@ -1022,7 +1052,7 @@ without it. When the diagnostic is in no one form of the sync, each form sent
 is cancelled, and its record says so (`"with the rest of its sync"` after
 the diagnostic): those are sent again once any file of that sync changes,
 since a form that was fine is not to wait on its own text (research,
-2026-11-30). `live sync --retry` (a sync request with `retry` "1") sends
+2026-11-30). `live sync --retry` (a sync request with `retry` "1" or "true") sends
 every cancelled form again. A cancelled form also goes again when a sync
 sends what it depends on: a definition its text names, or the one Coil's
 diagnostic says its compile-time code was running in when it was cancelled

@@ -249,6 +249,30 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# A program that names `live.api` as `live`, as project.md says to, is edited as any other.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/api_named_live.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
+# What Coil builds, live builds, and it runs as it does plainly.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/as_coil_builds.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
+# A program with a checker or a transform of its own is edited as any other.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/own_metaprograms.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
+# What is computed at compile time is edited as what it was computed with runs.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/computed_running.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # An expression that calls a paused function is answered `paused`, not left
 # waiting; a thread of the program still waits.
 if [ $# = 0 ]; then
@@ -328,6 +352,12 @@ fi
 # A live function's own storage is its own whatever edits it has.
 if [ $# = 0 ]; then
   out=$(COIL="$COIL" python3 tests/running/own_storage.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
+# Storage that starts with a function's address, under an edit that lays a type out anew.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/code_storage.py 2>&1); rc=$?
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi

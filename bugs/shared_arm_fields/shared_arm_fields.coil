@@ -1,0 +1,21 @@
+;; A silent wrong value: an arm of a `match` that two branches of it reach, with a
+;; pattern in an earlier field and `_` or a name in a later one, reads the fields in
+;; another order once the program is checked or transformed as a whole.
+;;
+;;   coil build shared_arm_fields.coil -o plain && ./plain                      prints 3 (right)
+;;   coil build shared_arm_fields.coil --use coil.safety -o safe && ./safe      prints 2
+;;
+;; `coil dump-expand` shows the arm's second match as (P [_ payload] …); it is to be
+;; (P [payload _] …). refutable.logic, `field_plans`: its rules give the names first
+;; and the patterns after, and not each field in its place.
+(module shared-arm-fields)
+(defsum Duo (P [(left (Option i64)) (right (Option i64))]))
+(defn duo [(p Duo)] (-> i64)
+  (match p
+    (P [_ (Some [7])] 700)
+    (P [(Some [x]) _] x)
+    (P [_ (Some [y])] (* 10 y))
+    (P [(None) (None)] -1)))
+(defn main [] (-> i64)
+  (println "{}" (duo (P (Some 3) (Some 2))))
+  0)

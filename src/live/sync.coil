@@ -109,18 +109,23 @@
 (defn text-of [(text (slice u8)) (x (ptr reader/Sexp))] (-> (slice u8))
   (subslice text (.lo x) (.hi x)))
 
-;;; Whether X is a method of an impl, `(NAME [PARAMS…] (-> RET) BODY…)`, as
-;;; live itself tells one (`live/method-form?`).
+;;; Whether X is a method of an impl, `(NAME OPTIONS… [PARAMS…] (-> RET) BODY…)`, as
+;;; live itself tells one (`live/inherent?`).
 (defn method? [(x (ptr reader/Sexp))] (-> bool)
   (and (reader/sexp-list? x)
        (>= (reader/sexp-count x) 3)
        (reader/sexp-sym? (reader/sexp-nth x 0))
-       (reader/sexp-vec? (reader/sexp-nth x 1))
-       (let [ret (reader/sexp-nth x 2)]
-         (and (reader/sexp-list? ret)
-              (> (reader/sexp-count ret) 0)
-              (reader/sexp-sym? (reader/sexp-nth ret 0))
-              (= (reader/sexp-sym (reader/sexp-nth ret 0)) "->")))))
+       (let [(mut at) 1]
+         (loop (if (and (< (+ (load at) 1) (reader/sexp-count x)) (reader/sexp-kw? (reader/sexp-nth x (load at))))
+                   (set! at (+ (load at) 2))
+                   (break)))
+         (and (< (+ (load at) 1) (reader/sexp-count x))
+              (reader/sexp-vec? (reader/sexp-nth x (load at)))
+              (let [ret (reader/sexp-nth x (+ (load at) 1))]
+                (and (reader/sexp-list? ret)
+                     (> (reader/sexp-count ret) 0)
+                     (reader/sexp-sym? (reader/sexp-nth ret 0))
+                     (= (reader/sexp-sym (reader/sexp-nth ret 0)) "->")))))))
 
 ;;; Whether X, an impl, has no trait: its type is followed by its methods.
 (defn inherent-impl? [(x (ptr reader/Sexp))] (-> bool)
@@ -245,8 +250,32 @@
                       0)
                     (set! at (+ (load at) 2)))
                   (break)))
-            (load found))
+            (or (load found)
+                ; or a pointer cannot call it (`live/fixed-parameters?`)
+                (let [at (+ (load at)
+                            (if (and (< (+ (load at) 1) (reader/sexp-count x))
+                                     (reader/sexp-vec? (reader/sexp-nth x (load at)))
+                                     (reader/sexp-vec? (reader/sexp-nth x (+ (load at) 1))))
+                                1
+                                0))]
+                  (and (< at (reader/sexp-count x)) (fixed-parameters? (reader/sexp-nth x at))))))
         :else false))
+
+;;; Whether PARAMS, a function's, have a pack among them, or an `(out T)`.
+(defn fixed-parameters? [(params (ptr reader/Sexp))] (-> bool)
+  (let [(mut found) false]
+    (when (reader/sexp-vec? params)
+      (for [i 0 (reader/sexp-count params)]
+        (let [p (reader/sexp-nth params i)]
+          (when (or (and (reader/sexp-sym? p) (suffix? (reader/sexp-sym p) "..."))
+                    (and (reader/sexp-list? p)
+                         (= (reader/sexp-count p) 2)
+                         (head-is? (reader/sexp-nth p 1) "out")
+                         (= (reader/sexp-count (reader/sexp-nth p 1)) 2)))
+            (set! found true)
+            0)))
+      0)
+    (load found)))
 
 ;;; X, a form Coil's reader read from TEXT, as the reader sees it: its atoms
 ;;; and lists, one space between, so two spellings of one form (spacing, line
@@ -516,6 +545,12 @@
   ;; the text has no `module` form
   (NoModule []))
 
+;;; Whether SHAPE, a form's (`shape-of`), is an extern's. A file may declare one again as
+;;; it is, and Coil takes the two as one: the program has both when it has either
+;;; (research round 72).
+(defn extern-shape? [(shape (slice u8))] (-> bool)
+  (starts-with shape "(extern "))
+
 (defn key-touched? [(text (slice u8)) (p (ptr Plan)) (key (slice u8))] (-> bool)
   (let [(mut found) false]
     (for [i 0 (len (.touched p))]
@@ -546,6 +581,8 @@
             (mut touched) (ArrayList::new [i64] a)
             ; for each form, the program's form it is, or -1
             (mut found-of) (ArrayList::new [i64] a)
+            ; for each form, whether it is an extern declared before it, as it is
+            (mut repeats) (ArrayList::new [bool] a)
             (mut twice) (ArrayList::new [(slice u8)] a)]
         (for [i 0 (len (.had t))] (push! (mut matched) false))
         (for [i 0 (len forms)]
@@ -563,10 +600,17 @@
                          (= (.shape (elem (mut (.had t)) k)) (.shape f)))
                 (set! found k)
                 0))
+            (push! (mut repeats) false)
+            (when (and (< (load found) 0) (extern-shape? (.shape f)))
+              (for [k 0 (len (.had t))]
+                (when (= (.shape (elem (mut (.had t)) k)) (.shape f)) (set! found k) 0))
+              (for [j 0 i]
+                (when (= (.shape (elem (mut forms) j)) (.shape f)) (set! (mut repeats) i true) 0))
+              0)
             (push! (mut found-of) (load found))
-            (if (>= (load found) 0)
-                (set! (mut matched) (load found) true)
-                (push! (mut touched) i))))
+            (cond (>= (load found) 0) (do (set! (mut matched) (load found) true) 0)
+                  (get repeats i) 0
+                  :else (do (push! (mut touched) i) 0))))
         ; a name the file defines twice, or an impl of one trait for one type
         ; it writes twice, or a method a type's inherent impls write twice: a
         ; build of the file refuses it. A copy the program does not have is
@@ -577,10 +621,12 @@
           (let [f (elem (mut forms) i)
                 (mut other) -1
                 (mut method) ""]
-            (when (and (< (get found-of i) 0) (> (len (.key f)) 0))
+            (when (and (< (get found-of i) 0) (and (> (len (.key f)) 0) (not (get repeats i))))
               (for [j 0 (len forms)]
                 (let [g (elem (mut forms) j)]
-                  (when (and (< (load other) 0) (!= i j) (= (.key f) (.key g)))
+                  (when (and (and (< (load other) 0) (!= i j))
+                             (and (= (.key f) (.key g))
+                                  (not (and (extern-shape? (.shape f)) (= (.shape f) (.shape g))))))
                     (match (.kind f)
                       (Named [] (match (.kind g) (Named [] (set! other j)) (_ 0)))
                       (Impl []
@@ -651,6 +697,7 @@
           (free! (mut touched))
           (set! touched (load with)))
         (free! (mut found-of))
+        (free! (mut repeats))
         (cond (= (len (load module)) 0)
                 (do (free! (mut matched)) (free! (mut touched)) (free-forms! a (mut forms))
                     (NoModule))
@@ -702,6 +749,8 @@
                           (Import [] 0)
                           (Named []
                                  (cond (key-touched? text (mut p) (.key h)) 0
+                                       ; declared twice, and once now
+                                       (and (extern-shape? (.shape h)) (had-besides? t (mut p) k)) 0
                                        ; no edit can take a bound definition away
                                        (.bound h) (do (push! (mut (.kept p)) k) 0)
                                        (any-delete? (mut p) (.key h)) 0
@@ -713,6 +762,16 @@
                           (Other [] (do (push! (mut (.kept p)) k) 0))))
                       0))
                   (Planned (load p))))))))
+
+;;; Whether the text has the form of T at K, another of T's that reads as it does being
+;;; matched.
+(defn had-besides? [(t (ptr Tracked)) (p (ptr Plan)) (k i64)] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (len (.had t))]
+      (when (and (get (.matched p) i) (= (.shape (elem (mut (.had t)) i)) (.shape (elem (mut (.had t)) k))))
+        (set! found true)
+        0))
+    (load found)))
 
 (defn any-delete? [(p (ptr Plan)) (name (slice u8))] (-> bool)
   (let [(mut found) false]

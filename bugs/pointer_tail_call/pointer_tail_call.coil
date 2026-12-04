@@ -1,0 +1,18 @@
+;;; A call in tail position of a function takes no stack: `direct` counts to ten million. One
+;;; through a pointer to a function is never a tail call in a function written in Coil, though
+;;; here each takes and gives an i64, which C and Coil pass alike: `through` overflows its
+;;; stack. Every call in a live program goes through such a pointer.
+;;;
+;;;     cd bugs/pointer_tail_call && coil run pointer_tail_call.coil
+(module pointer-tail-call)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(defn* direct [(n i64) (a i64)] (-> i64) (if (= n 0) a (direct (- n 1) (+ a 1))))
+(defn* cell [] (-> (ptr (ptr i8))) (primitive/alloc-static (ptr i8) (primitive/cast (ptr i8) (fnptr-of step))))
+(defn* through [(n i64) (a i64)] (-> i64)
+  (primitive/call-ptr (primitive/load (primitive/cast (ptr (fnptr (cc/C) [i64 i64] i64)) (cell))) n a))
+(defn* step [(n i64) (a i64)] (-> i64) (if (= n 0) a (through (- n 1) (+ a 1))))
+(defn main [] (-> i64)
+  (println "direct {}" (direct 10000000 0))
+  (println "through {}" (through 10000000 0))
+  0)

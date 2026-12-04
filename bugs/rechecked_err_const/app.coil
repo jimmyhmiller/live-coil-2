@@ -1,0 +1,18 @@
+;;; A `match` with a pattern in a pattern, whose last arm is `(Err 21)`, where the first
+;;; arm's type says the error is an `i32`. It checks. When a transform after the check
+;;; rewrites another function of the module (`touch`, which puts the body of `touched` in a
+;;; `(do 0 …)`), it is refused: the literal is an `i64`.
+;;;
+;;;     cd bugs/rechecked_err_const
+;;;     COIL_NAMESPACE_ROOTS=. coil check app.coil              accepted
+;;;     COIL_NAMESPACE_ROOTS=. coil check app.coil --use touch  refused, and the reference accepts it
+(module app)
+(defsum E (A [(n i64)]) (B []))
+(defn from [(n i64)] (-> (Result E i64)) (if (> n 0) (Ok (A n)) (Err n)))
+(defn touched [(n i64)] (-> i64) (+ n 1))
+(defn get-it [(n i64)] (-> i64)
+  (let [key (match (from n)
+              (Ok [(A [m])] (Ok [E i32] (A m)))
+              (_ (Err 21)))]
+    (match key (Ok [_] 0) (Err [e] (cast i64 e)))))
+(defn* main [] (-> i64) (get-it 3))

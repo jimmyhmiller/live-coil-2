@@ -307,10 +307,12 @@
                   (= head "loop")
                     ; where the count is, once, before the loop's first turn
                     (let [out (primitive/code-list-new)
-                          cell (primitive/gensym)]
-                      (primitive/code-list-push! out (primitive/code-nth f 0))
+                          cell (primitive/gensym)
+                          ; after its label, `(loop :outer …)` (research round 72)
+                          from (if (and (> (primitive/code-count f) 1) (primitive/code-keyword? (primitive/code-nth f 1))) 2 1)]
+                      (for [i 0 from] (primitive/code-list-push! out (primitive/code-nth f i)))
                       (primitive/code-list-push! out (loop-point cell (place-at f)))
-                      (for [i 1 (primitive/code-count f)]
+                      (for [i from (primitive/code-count f)]
                         (primitive/code-list-push! out (with-loop-points (primitive/code-nth f i))))
                       `(let* [~cell (rt/stopping-cell)]
                          ~(primitive/code-list-like f (primitive/code-list-done out))))
@@ -706,9 +708,30 @@
               (break)))
     (load found)))
 
+;;; Whether a pointer cannot carry a call of what has the parameters PARAMS: a pack of
+;;; them, `(args Args...) ...`, is as many as each call gives, and what an `(out T)`
+;;; refers to is given its value by a call of the function by name alone, as Coil
+;;; checks it (live-coil-factory-bugs, round 72).
+(defn fixed-parameters? [(params Code)] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (primitive/code-count params)]
+      (let [p (primitive/code-nth params i)]
+        (when (or (and (primitive/code-sym? p) (ends-with (primitive/code-source p) "..."))
+                  (and (primitive/code-list? p)
+                       (= (primitive/code-count p) 2)
+                       (let [type (primitive/code-nth p 1)]
+                         (and (primitive/code-list? type)
+                              (= (primitive/code-count type) 2)
+                              (primitive/code-sym? (primitive/code-nth type 0))
+                              (= (primitive/code-source (primitive/code-nth type 0)) "out")))))
+          (set! found true)
+          0)))
+    (load found)))
+
 ;;; A runtime function this policy makes live: a `defn` that neither takes nor
 ;;; returns Code. A `defn*` is left as it is written, a function bound for good,
-;;; and so is one with a calling convention of its own.
+;;; and so is one with a calling convention of its own, or one a pointer to it cannot
+;;; call (`fixed-parameters?`).
 (defn live-defn? [(f Code)] (-> bool)
   (and (reload/rr-defn? f)
        (primitive/code-eq (primitive/code-nth f 0) `defn)
@@ -722,7 +745,8 @@
                                                                                  1))
                                                           1)
                                       `Code))
-              (not (takes-code? (primitive/code-nth f at)))))))
+              (not (takes-code? (primitive/code-nth f at)))
+              (not (fixed-parameters? (primitive/code-nth f at)))))))
 
 ;;; Whether F is a `defn` that takes or returns Code: a macro, or a function
 ;;; macros call, which the compiler runs as it expands, not the program.
@@ -958,9 +982,7 @@
              (let [f (primitive/code-nth m i)]
                (when (and (primitive/code-list? f)
                           (> (primitive/code-count f) 0)
-                          (or (primitive/code-eq (primitive/code-nth f 0) `declare)
-                              (primitive/code-eq (primitive/code-nth f 0) `checker)
-                              (primitive/code-eq (primitive/code-nth f 0) `transform)))
+                          (primitive/code-eq (primitive/code-nth f 0) `declare))
                  (set! declares true)
                  0)))
            (not (load declares))))))
@@ -1322,6 +1344,34 @@
               (> (primitive/code-count ret) 0)
               (primitive/code-eq (primitive/code-nth ret 0) `->)))))
 
+;;; Whether M, a method of an impl, is one live leaves as it is written, as it does such
+;;; a function (`live-defn?`): it has a calling convention of its own, or a pointer
+;;; cannot call it.
+(defn fixed-method? [(m Code)] (-> bool)
+  (and (primitive/code-list? m)
+       (>= (primitive/code-count m) 3)
+       (primitive/code-sym? (primitive/code-nth m 0))
+       (let [(mut at) 1
+             (mut own) false]
+         (loop (if (and (< (+ (load at) 1) (primitive/code-count m))
+                        (primitive/code-keyword? (primitive/code-nth m (load at))))
+                   (do
+                     (when (primitive/code-eq (primitive/code-nth m (load at)) `:cc) (set! own true) 0)
+                     (set! at (+ (load at) 2)))
+                   (break)))
+         (and (< (load at) (primitive/code-count m))
+              (primitive/code-vector? (primitive/code-nth m (load at)))
+              (or (load own) (fixed-parameters? (primitive/code-nth m (load at))))))))
+
+;;; The methods of the impl F live leaves as they are written.
+(defn fixed-methods [(f Code)] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (for [k (impl-methods-at f) (primitive/code-count f)]
+      (when (fixed-method? (primitive/code-nth f k))
+        (primitive/code-list-push! out (primitive/code-nth f k))
+        0))
+    (primitive/code-list-done out)))
+
 (defn impl-form? [(f Code)] (-> bool)
   (and (primitive/code-list? f)
        (> (primitive/code-count f) 2)
@@ -1335,7 +1385,13 @@
 (defn inherent? [(f Code)] (-> bool)
   (let [at (impl-header-at f)]
     (or (>= (+ at 1) (primitive/code-count f))
-        (method-form? (primitive/code-nth f (+ at 1))))))
+        (method-form? (primitive/code-nth f (+ at 1)))
+        ; or with options, `(m :inline (Always) [self] …)`
+        (let [x (primitive/code-nth f (+ at 1))]
+          (and (primitive/code-list? x)
+               (> (primitive/code-count x) 3)
+               (primitive/code-sym? (primitive/code-nth x 0))
+               (primitive/code-keyword? (primitive/code-nth x 1)))))))
 
 ;;; Where F's methods begin.
 (defn impl-methods-at [(f Code)] (-> i64)
@@ -1390,11 +1446,33 @@
                                  (primitive/DeclUnresolved [] `())
                                  (primitive/DeclAmbiguous [] `())))))))
 
+;;; The instances of generics the session has made, as the compiler reports them
+;;; (`code-session-monomorphs`), but for those of a type as an earlier edit read its
+;;; values (`was-name`): this submission takes such a type away, and its values are
+;;; built again and gone (research round 72).
+(defn session-instances [] (-> Code)
+  (let [made (primitive/code-session-monomorphs)
+        out (primitive/code-list-new)]
+    (for [i 0 (primitive/code-count made)]
+      (let [item (primitive/code-nth made i)]
+        (unless (and (> i 0)
+                     (primitive/code-list? item)
+                     (>= (primitive/code-count item) 4)
+                     (or (and (primitive/code-string? (primitive/code-nth item 2))
+                              (was-text? (primitive/code-str (primitive/code-nth item 2))))
+                         (was-text? (primitive/code-source (primitive/code-nth item 3)))))
+          (primitive/code-list-push! out item)
+          0)))
+    (primitive/code-list-done out)))
+
+(defn was-text? [(text (slice u8))] (-> bool)
+  (match (find text "--was-") (Some [_] true) (None [] false)))
+
 ;;; The type arguments of each instance of the generic NAME the session has
 ;;; made, as vectors: the compiler's report of its specializations.
 (defn instances-of [(name Code)] (-> Code)
   (let [out (primitive/code-list-new)
-        report (primitive/code-session-monomorphs)
+        report (session-instances)
         wanted (primitive/code-source name)]
     (for [i 1 (primitive/code-count report)]
       (let [item (primitive/code-nth report i)]
@@ -2730,15 +2808,18 @@
         known (impl-entries entries module f)
         (mut bodies-only)
           (and (not again)
-               (= (primitive/code-count known) (- (primitive/code-count f) first)))
+               (> (primitive/code-count known) 0)
+               (= (primitive/code-count known)
+                  (- (- (primitive/code-count f) first) (primitive/code-count (fixed-methods f)))))
         stubs (primitive/code-list-new)]
     (for [k first (primitive/code-count f)]
       (let [m (primitive/code-nth f k)
             e (entry-of entries module (method-key f (primitive/code-nth m 0)))]
-        (unless (and (method-form? m)
-                     (entry? e)
-                     (same-text? (entry-signature e)
-                                 (signature-of (method-definition f m))))
+        (unless (or (fixed-method? m)
+                    (and (method-form? m)
+                         (entry? e)
+                         (same-text? (entry-signature e)
+                                     (signature-of (method-definition f m)))))
           (set! bodies-only false)
           0)))
     (unless (load bodies-only)
@@ -2770,10 +2851,12 @@
       0)
     (for [k first (primitive/code-count f)]
       (let [m (primitive/code-nth f k)]
-        (if (not (method-form? m))
-            (do
-              (primitive/report m "live: an impl holds methods, each a name, its parameters, its return and its body")
-              0)
+        (if (or (fixed-method? m) (not (method-form? m)))
+            (if (fixed-method? m)
+                (do (primitive/code-list-push! stubs m) 0)
+                (do
+                  (primitive/report m "live: an impl holds methods, each a name, its parameters, its return and its body")
+                  0))
             (let [name (primitive/code-nth m 0)
                   key (method-key f name)
                   definition (method-definition f m)
@@ -3022,6 +3105,21 @@
   (primitive/code-str (primitive/code-source module)
                       " "
                       (primitive/code-source (form-header f))))
+
+;;; Refuse F, an impl the program has, when it gives another of the methods live leaves
+;;; as they are written (`fixed-method?`): what calls one goes on in the one it has, as
+;;; with a `defn*`.
+(defn fixed-methods-kept! [(l (ptr Lowering)) (f Code)] (-> i64)
+  (let [known (records-get (.kept l) (form-key (.module l) f))]
+    (when (and (entry? known)
+               (not (same-text? (fixed-methods (primitive/code-nth known 1)) (fixed-methods f))))
+      (primitive/code-session-condition! (not-implemented))
+      (primitive/report f
+                        (primitive/code-str "live does not give a running program another method with a calling convention, an `out` parameter or a pack of parameters of its own: the impl `"
+                                            (impl-header-text f)
+                                            "` has one that is not as it was, and what calls it goes on in the one it has. It takes effect when the program starts again"))
+      0)
+    0))
 
 ;;; Keep F, an impl or a derive of L's module, as the program has it written.
 (defn keep-form! [(l (ptr Lowering)) (f Code)] (-> i64)
@@ -5672,7 +5770,8 @@
     (load found)))
 
 ;;; Refuse L's edit F, which lays out anew the types NAMES, when a generic live
-;;; function the program has instances of has storage of its own of one (the
+;;; function the program has instances of, or one whose storage is an accessor's all
+;;; the same (`starts-with-code?`), has storage of its own of one (the
 ;;; state's storage, `stored`): each instance's is its own, which live does not
 ;;; build again, and it would be read with the layout it no longer has (ruling
 ;;; 2), unless the edit says how. The storage is of one when its type is, which
@@ -5694,7 +5793,7 @@
           (let [item (primitive/code-nth items k)
                 name (primitive/code-nth item 0)
                 q (primitive/code-source (qualified module name))]
-            (when (and (> (len (item-parameters item)) 0)
+            (when (and (or (> (len (item-parameters item)) 0) (code-storage? name))
                        (match (get seen q) (Some [_] false) (None [] true)))
               (set! (mut seen) q 1)
               (refuse-generic-static! l entries f names record item)
@@ -5712,13 +5811,15 @@
         name (primitive/code-nth item 0)
         target (qualified module name)
         instances (instances-of name)
+        ; of a function that is not generic, whose storage is one
+        code (code-storage? name)
         (mut own) -1
         (mut refused) false]
     ; the storage's type is one, or has one in it, whatever the instance
     (for [n 0 (len (load names))]
       (when (and (< (load own) 0) (depends-on? target (get (load names) n))) (set! own n) 0))
     (when (and (>= (load own) 0)
-               (> (primitive/code-count instances) 0)
+               (or code (> (primitive/code-count instances) 0))
                (not (answered? l (get (load names) (load own)))))
       (set! refused true)
       (say-generic-static! l f record item "" (get (load names) (load own)))
@@ -5750,7 +5851,9 @@
     (when (and (>= (load own) 0) (not (load refused)))
       (set! (.handled l) (primitive/code-str "storage gone " (primitive/code-source target)) 1)
       (primitive/code-list-push! (.elsewhere l) `(~module (retire-defn ~name)))
-      (primitive/code-list-push! (.elsewhere l) `(~module (retire-defn ~(suffixed name "--first"))))
+      (unless code
+        (primitive/code-list-push! (.elsewhere l) `(~module (retire-defn ~(suffixed name "--first"))))
+        0)
       (recheck-dependents! l entries target name names)
       0)
     0))
@@ -5789,9 +5892,13 @@
                                         (primitive/code-source (primitive/code-nth record 0))
                                         "."
                                         (owner-of-key (primitive/code-str (primitive/code-nth record 1)))
-                                        "`, a generic function, has storage of its own of `"
+                                        (if (code-storage? (primitive/code-nth item 0))
+                                            "` has storage of its own of `"
+                                            "`, a generic function, has storage of its own of `")
                                         (item-shown item)
-                                        "` (primitive/alloc-static) for each of its instances"
+                                        (if (code-storage? (primitive/code-nth item 0))
+                                            "` (primitive/alloc-static) that starts with a function's address cast to another type"
+                                            "` (primitive/alloc-static) for each of its instances")
                                         (if (= (len instance) 0) "" (primitive/code-str ", one of them " instance))
                                         ", which live does not build again, and this edit lays `"
                                         q
@@ -6330,7 +6437,7 @@
                       (names (ptr (ArrayList (slice u8))))] (-> Code)
   (if (= arity 0)
       `((~name ~mirror))
-      (let [made (primitive/code-session-monomorphs)
+      (let [made (session-instances)
             text (primitive/code-source name)
             head (primitive/datum->syntax name (primitive/code-source (qualified (.module l) name)))
             out (primitive/code-list-new)
@@ -6534,7 +6641,7 @@
                           (anchor Code)
                           (names (ptr (ArrayList (slice u8))))]
   (-> i64)
-  (let [made (primitive/code-session-monomorphs)
+  (let [made (session-instances)
         qualified names
         (mut own) 0
         impls
@@ -6746,7 +6853,9 @@
   (and (primitive/code-list? x)
        (>= (primitive/code-count x) 2)
        (primitive/code-sym? (primitive/code-nth x 0))
-       (primitive/code-vector? (primitive/code-nth x 1))))
+       (or (primitive/code-vector? (primitive/code-nth x 1))
+           ; with options before its parameters
+           (and (> (primitive/code-count x) 3) (primitive/code-keyword? (primitive/code-nth x 1))))))
 
 ;;; Whether FORM, of MODULE, is an impl of the trait Q, a qualified name.
 (defn impl-of-trait? [(l (ptr Lowering)) (module Code) (form Code) (q (slice u8))] (-> bool)
@@ -6863,14 +6972,12 @@
           `(~@(reload/rr-body impl 0 first)
               (~(again-name (primitive/code-nth record 1)) [(~self (ptr ~type)) (~out (ptr u8))]
                                                            (-> i64)
+                                                           ; live's own, whatever `live` is in
+                                                           ; MODULE: `live.api`, as a program
+                                                           ; names it (research round 72)
                                                            ~(if (= at 2)
-                                                                `(~(primitive/datum->syntax trait
-                                                                                            "live.dyn-never"))
-                                                                `(~(primitive/datum->syntax trait
-                                                                                            "live.dyn-again")
-                                                                    ~trait
-                                                                    ~self
-                                                                    ~out)))
+                                                                `(dyn-never)
+                                                                `(dyn-again ~trait ~self ~out)))
               ~@(reload/rr-body impl first (primitive/code-count impl)))))))
 
 ;;; Say how a trait object of the trait NAME of L's module is made again
@@ -7436,20 +7543,31 @@
 ;;; Refuse what M, a module of a submission, defines twice, as a build of it is
 ;;; refused: a name, or an impl of one trait for one type. Each is said at the
 ;;; second (research round 38). True when M has none. An inherent method
-;;; written twice in M's impls of one header (`with-impls-merged`) too.
+;;; written twice in M's impls of one header (`with-impls-merged`) too. An extern
+;;; may be declared again as it is: Coil takes the two as one, and says itself of two
+;;; that differ (research round 72).
 (defn defined-once! [(m Code)] (-> bool)
   (let [(mut names) (ArrayList::new [(slice u8)] (malloc-allocator))
+        (mut externs) (ArrayList::new [(slice u8)] (malloc-allocator))
         (mut impls) (ArrayList::new [(slice u8)] (malloc-allocator))
         (mut ok) true]
     (for [i 1 (primitive/code-count m)]
       (let [f (primitive/code-nth m i)
             name (defined-name f)]
         (cond (> (len name) 0)
-                (if (contains-text? (mut names) name)
-                    (do
-                      (set! ok false)
-                      (primitive/report f (primitive/code-str "live: `" name "` is defined twice in this module")))
-                    (do (push! (mut names) name) 0))
+                (let [extern (= (primitive/code-source (primitive/code-nth f 0)) "extern")]
+                  (cond (and extern (contains-text? (mut externs) name)) 0
+                        (contains-text? (mut names) name)
+                          (do
+                            (set! ok false)
+                            (primitive/report f
+                                              (if (and (type-named? m name) (trait-named? m name))
+                                                  (primitive/code-str "live: `" name "` is a trait and a type of this module: live keeps what the program has of both by their name, so it cannot tell the two apart. Give one of them another name")
+                                                  (primitive/code-str "live: `" name "` is defined twice in this module"))))
+                        :else
+                          (do (push! (mut names) name)
+                              (when extern (push! (mut externs) name) 0)
+                              0)))
               (impl-form? f)
                 (if (inherent? f)
                     ; said at the second method: Coil says it of the impl
@@ -7477,8 +7595,27 @@
                           (do (push! (mut impls) header) 0))))
               :else 0)))
     (free! (mut names))
+    (free! (mut externs))
     (free! (mut impls))
     (load ok)))
+
+;;; Whether M has a struct or a sum named NAME.
+(defn type-named? [(m Code) (name (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (for [i 1 (primitive/code-count m)]
+      (let [f (primitive/code-nth m i)]
+        (when (and (or (struct-form? f) (sum-form? f)) (= (primitive/code-source (primitive/code-nth f 1)) name))
+          (set! found true)
+          0)))
+    (load found)))
+
+;;; Whether M has a trait named NAME.
+(defn trait-named? [(m Code) (name (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (for [i 1 (primitive/code-count m)]
+      (let [f (primitive/code-nth m i)]
+        (when (and (trait-form? f) (= (primitive/code-source (primitive/code-nth f 1)) name)) (set! found true) 0)))
+    (load found)))
 
 ;;; Whether XS has TEXT.
 (defn contains-text? [(xs (ptr (ArrayList (slice u8)))) (text (slice u8))] (-> bool)
@@ -7628,7 +7765,7 @@
                                         (primitive/code-str "live does not give a running program another macro, or another function macros call: `"
                                                             (primitive/code-source (primitive/code-nth f 1))
                                                             "` is already defined, and what uses it is expanded already, as it was. It takes effect when the program starts again")
-                                        (primitive/code-str "live does not give a running program another defn*, or another function with a calling convention of its own: `"
+                                        (primitive/code-str "live does not give a running program another defn*, or another function with a calling convention, an `out` parameter or a pack of parameters of its own: `"
                                                             (primitive/code-source (primitive/code-nth f 1))
                                                             "` is already defined, and live compiles such a function once and for all, so what runs it goes on in the one it has. Move what changes into a defn it calls, or it takes effect when the program starts again")))
                   0)
@@ -7675,6 +7812,7 @@
                                                                true
                                                                false))
                         0)))
+                  (fixed-methods-kept! (mut l) f)
                   (keep-form! (mut l) f)
                   (lower-impl! (mut l)
                                entries
@@ -8168,8 +8306,148 @@
                                                    (primitive/code-list-like m (primitive/code-list-done forms)))))))
               (primitive/code-list-like modules (primitive/code-list-done out))))))
 
+; What a program may write in more than one way is lowered in one (research round 72).
+
+;;; F, a struct, without what follows its fields, which Coil does not read.
+(defn plain-struct [(f Code)] (-> Code)
+  (let [at (struct-options-end f)
+        fields (if (and (< (+ at 1) (primitive/code-count f)) (primitive/code-vector? (primitive/code-nth f (+ at 1)))) (+ at 1) at)]
+    (if (>= (+ fields 1) (primitive/code-count f))
+        f
+        (primitive/code-list-like f `(~@(reload/rr-body f 0 (+ fields 1)))))))
+
+;;; M, a method of an impl, without its options (`:inline`), unless it is one live leaves as
+;;; it is written: a method is called through its cell, so what it is compiled to is
+;;; never put in its caller's place.
+(defn plain-method [(m Code)] (-> Code)
+  (if (or (not (primitive/code-list? m))
+          (< (primitive/code-count m) 4)
+          (not (primitive/code-sym? (primitive/code-nth m 0)))
+          (not (primitive/code-keyword? (primitive/code-nth m 1)))
+          (fixed-method? m))
+      m
+      (let [(mut at) 1]
+        (loop (if (and (< (+ (load at) 1) (primitive/code-count m)) (primitive/code-keyword? (primitive/code-nth m (load at))))
+                  (set! at (+ (load at) 2))
+                  (break)))
+        (primitive/code-list-like m `(~(primitive/code-nth m 0) ~@(reload/rr-body m (load at) (primitive/code-count m)))))))
+
+;;; What NAME, a symbol of M's, is an alias of there, `(defalias NAME X)`, in M or in the
+;;; program: X when that is a name, and NAME when it is none.
+(defn unaliased [(m Code) (name Code)] (-> Code)
+  (let [(mut found) name]
+    (for [i 1 (primitive/code-count m)]
+      (let [f (primitive/code-nth m i)]
+        (when (alias-form-of? f name) (set! found (primitive/code-nth f 2)) 0)))
+    (when (same-text? (load found) name)
+      (match (primitive/definition-source (qualified (primitive/code-nth m 0) name))
+        (primitive/Answer [f] (when (alias-form-of? f name) (set! found (primitive/code-nth f 2)) 0))
+        (_ 0))
+      0)
+    (if (primitive/code-sym? (load found)) (load found) name)))
+
+(defn alias-form-of? [(f Code) (name Code)] (-> bool)
+  (and (headed? f `defalias)
+       (= (primitive/code-count f) 3)
+       (same-text? (primitive/code-nth f 1) name)))
+
+;;; F, an impl of M, with its trait by its own name, when it names it by an alias of M's, and
+;;; its methods plain.
+(defn plain-impl [(m Code) (f Code)] (-> Code)
+  (let [at (impl-header-at f)
+        out (primitive/code-list-new)
+        named (and (not (inherent? f)) (primitive/code-sym? (primitive/code-nth f at)))
+        (mut trait) (primitive/code-nth f at)]
+    (when named
+      ; an alias may be of an alias, and none is of itself
+      (for [_ 0 (primitive/code-count m)] (set! trait (unaliased m (load trait))))
+      0)
+    (for [i 0 (primitive/code-count f)]
+      (primitive/code-list-push! out
+                                 (cond (and named (= i at)) (load trait)
+                                       (>= i (impl-methods-at f)) (plain-method (primitive/code-nth f i))
+                                       :else (primitive/code-nth f i))))
+    (primitive/code-list-like f (primitive/code-list-done out))))
+
+;;; Whether a value of the type written TYPE may be one C is passed, and answers, by value
+;;; and Coil by reference: any but a number, a pointer and a function's address.
+(defn by-value? [(type Code)] (-> bool)
+  (if (primitive/code-sym? type)
+      (let [text (primitive/code-source type)]
+        (not (or (= text "void")
+                 (or (= text "bool")
+                     (or (= text "never")
+                         (and (or (= (len text) 2) (= (len text) 3))
+                              (and (or (starts-with text "i") (or (starts-with text "u") (starts-with text "f")))
+                                   (and (>= (get text 1) 48) (<= (get text 1) 57)))))))))
+      (not (and (primitive/code-list? type)
+                (> (primitive/code-count type) 0)
+                (primitive/code-sym? (primitive/code-nth type 0))
+                (let [head (last-part (primitive/code-source (primitive/code-nth type 0)))]
+                  (or (= head "ptr") (or (= head "nonnull") (or (= head "fnptr") (or (= head "ref") (= head "mut"))))))))))
+
+;;; Whether F, a function of M, is given to C, `(export-c [f :as "f"])`, with a struct or a sum
+;;; by value: its own address takes that as C passes it, and the code in a cell as Coil
+;;; does.
+(defn exported-by-value? [(m Code) (f Code)] (-> bool)
+  (let [(mut exported) false
+        (mut by-value) (by-value? (primitive/code-nth (primitive/code-nth f (+ (params-at f) 1)) 1))
+        params (primitive/code-nth f (params-at f))]
+    (for [i 1 (primitive/code-count m)]
+      (let [x (primitive/code-nth m i)]
+        (when (headed? x `export-c)
+          (for [k 1 (primitive/code-count x)]
+            (let [e (primitive/code-nth x k)]
+              (when (or (and (primitive/code-sym? e) (same-text? e (primitive/code-nth f 1)))
+                        (and (or (primitive/code-list? e) (primitive/code-vector? e))
+                             (> (primitive/code-count e) 0)
+                             (same-text? (primitive/code-nth e 0) (primitive/code-nth f 1))))
+                (set! exported true)
+                0)))
+          0)))
+    (for [i 0 (primitive/code-count params)]
+      (let [p (primitive/code-nth params i)]
+        (when (and (primitive/code-list? p) (= (primitive/code-count p) 2) (by-value? (primitive/code-nth p 1)))
+          (set! by-value true)
+          0)))
+    (and (load exported) (load by-value))))
+
+;;; F, a live function of M, as a `defn*` when C is given it with a struct by value
+;;; (`exported-by-value?`), or the program has it as one, for that or as it was written
+;;; so: live has no cell for it, and says so of an edit to it.
+(defn plain-function [(entries (ptr Table)) (m Code) (f Code)] (-> Code)
+  (if (or (exported-by-value? m f)
+          (and (not (entry? (entry-of entries (primitive/code-nth m 0) (primitive/code-nth f 1))))
+               (match (primitive/definition-source (qualified (primitive/code-nth m 0) (primitive/code-nth f 1)))
+                 (primitive/Answer [had] (headed? had `defn*))
+                 (_ false))))
+      (primitive/code-list-like f `(defn* ~@(reload/rr-body f 1 (primitive/code-count f))))
+      f))
+
+(defn plain-forms [(modules Code)] (-> Code)
+  (let [out (primitive/code-list-new)
+        (mut entries) (table-of (state-entries (if (primitive/code-session-active?)
+                                                    (primitive/code-session-state (empty-state))
+                                                    (empty-state))))]
+    (for [mi 0 (primitive/code-count modules)]
+      (let [m (primitive/code-nth modules mi)]
+        (primitive/code-list-push! out
+          (if (not (and (own-module? m) (lowers? m)))
+              m
+              (let [forms (primitive/code-list-new)]
+                (primitive/code-list-push! forms (primitive/code-nth m 0))
+                (for [i 1 (primitive/code-count m)]
+                  (let [f (primitive/code-nth m i)]
+                    (primitive/code-list-push! forms
+                                               (cond (struct-form? f) (plain-struct f)
+                                                     (live-defn? f) (plain-function (mut entries) m f)
+                                                     (impl-form? f) (plain-impl m f)
+                                                     :else f))))
+                (primitive/code-list-like m (primitive/code-list-done forms)))))))
+    (primitive/code-list-like modules (primitive/code-list-done out))))
+
 (defn lower [(modules Code)] (-> Code)
-  (lower-modules (with-traits-again (live-closures (serving modules)))))
+  (lower-modules (with-traits-again (live-closures (plain-forms (serving modules))))))
 
 ; A trait whose methods name a struct or a sum in their signatures is of the type as it
 ; was once an edit lays it out anew: what its methods are passed and answer, and the
@@ -10808,7 +11086,7 @@
   (cond (static-site? x)
           (let [s (get (load sites) (primitive/load at))]
             (primitive/store! at (+ (primitive/load at) 1))
-            (if (= (primitive/code-count instance) 0)
+            (if (and (= (primitive/code-count instance) 0) (not (code-storage? (.name s))))
                 `(primitive/load (primitive/field ~(.name s) cell))
                 `(~(.name s) ~@instance)))
         (or (primitive/code-list? x) (primitive/code-vector? x))
@@ -11012,7 +11290,7 @@
 
 ;;; A name of MODULE no definition has, for storage bound to BINDER of the function
 ;;; or method OWNER: `OWNER--static-c` of storage bound to `c`. An accessor's
-;;; (GENERIC) is one no definition has had, with the submission's number: Coil
+;;; (GENERIC, and CODE, `starts-with-code?`) is one no definition has had, with the submission's number: Coil
 ;;; keeps the storage of a name, and one that goes is of a type as it was laid out
 ;;; (`refuse-generic-static!`).
 (defn storage-name [(module Code)
@@ -11020,11 +11298,12 @@
                     (owner (slice u8))
                     (binder (slice u8))
                     (generic bool)
+                    (code bool)
                     (made (ptr (ArrayList (slice u8))))]
   (-> Code)
   (let [base (primitive/code-str owner
-                                 "--static"
-                                 (if generic (primitive/int->str (primitive/code-session-submission)) "")
+                                 (if code "--staticfn" "--static")
+                                 (if (or generic code) (primitive/int->str (primitive/code-session-submission)) "")
                                  (if (= (len binder) 0) "" "-")
                                  binder)
         (mut n) 1
@@ -11097,7 +11376,8 @@
                                                          `(carried ~(primitive/code-nth source 1) ~(literal said)))
                               0)
                             0)
-                          (let [named (storage-name module (primitive/code-nth source 1) owner (.binder site) generic (field t made))]
+                          (let [named (storage-name module (primitive/code-nth source 1) owner (.binder site) generic
+                                                    (and (not generic) (starts-with-code? (.node site))) (field t made))]
                             (name-site! (mut sites) s named)
                             (when (> (len (.why site)) 0)
                               (primitive/code-list-push! (.report t)
@@ -11110,8 +11390,10 @@
                               0)
                             (if generic
                                 (make-accessor! source parameters (.node site) named forms)
-                                (make-global! t module (.node site) named forms))))
-                      (unless generic
+                                (if (code-storage? named)
+                                    (make-code-storage! (.node site) named forms)
+                                    (make-global! t module (.node site) named forms)))))
+                      (unless (or generic (code-storage? (.name (get sites s))))
                         (primitive/code-list-push! uses
                                                    (literal (primitive/code-source (qualified module (.name (get sites s))))))
                         0)))
@@ -11190,6 +11472,37 @@
     (match (find own " of ")
       (Some [at] (primitive/code-str (subslice own 0 at) "--of-" (name-text (subslice own (+ at 4) (len own)))))
       (None [] own))))
+
+;;; Whether what NODE, a site's, starts with has a function's address in it cast to another
+;;; type, which a global's definition cannot as Coil lays that out when it links the program:
+;;; the storage is an accessor's, as a generic function's is (research round 72). Any other is
+;;; a global, which live walks, and whose function values it looks at: an address that is
+;;; not cast is one that a definition can have.
+(defn starts-with-code? [(node Code)] (-> bool)
+  (and (= (primitive/code-count node) 3) (casts-address? (primitive/code-nth node 2) false)))
+
+;;; Whether X has a function's address in a cast; CAST, whether X is in one.
+(defn casts-address? [(x Code) (cast bool)] (-> bool)
+  (if (or (primitive/code-list? x) (primitive/code-vector? x))
+      (let [head (if (and (> (primitive/code-count x) 0) (primitive/code-sym? (primitive/code-nth x 0)))
+                     (last-part (primitive/code-source (primitive/code-nth x 0)))
+                     "")
+            under (or cast (= head "cast"))
+            (mut found) (and cast (= head "fnptr-of"))]
+        (for [i 0 (primitive/code-count x)]
+          (when (casts-address? (primitive/code-nth x i) under) (set! found true) 0))
+        (load found))
+      false))
+
+;;; Whether NAME, of some storage, is of an accessor's of a function that is not generic
+;;; (`starts-with-code?`).
+(defn code-storage? [(name Code)] (-> bool)
+  (match (find (primitive/code-source name) "--staticfn") (Some [_] true) (None [] false)))
+
+;;; The accessor NAME of the storage NODE asks for in a function that is not generic.
+(defn make-code-storage! [(node Code) (name Code) (forms CodeBuilder)] (-> i64)
+  (primitive/code-list-push! forms `(defn* ~name [] (-> (ptr ~(primitive/code-nth node 1))) ~node))
+  0)
 
 ;;; The global NAME of MODULE, whose storage is what NODE asks for. The session
 ;;; keeps it without what it starts with: an edit that defines it again, as its

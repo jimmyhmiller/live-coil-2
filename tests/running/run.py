@@ -36,6 +36,7 @@ reaches it over nREPL while it runs.
 The build of a program replies nothing, so a report step that follows a
 scenario's first edit has nothing to check and is passed over.
 
+`LIVE_TEST_JOBS=N` runs N programs at a time when there is no `-j N` (4 by default).
 `LIVE_NAP_TIMES=N` makes the long naps of the scenarios' programs, `(nap MS)` of a
 second or more, N times as long: an edit that is to land while a thread naps has that
 long, which a compiler that checks itself as it goes may need. Without it, they are as
@@ -296,7 +297,7 @@ def run_scenario(path: Path, name: str, steps) -> list[str]:
 
 def main() -> int:
     arguments = sys.argv[1:]
-    jobs = 4
+    jobs = int(os.environ.get("LIVE_TEST_JOBS", "4"))
     if arguments[:1] == ["-j"]:
         jobs, arguments = int(arguments[1]), arguments[2:]
     if not COIL or not arguments:

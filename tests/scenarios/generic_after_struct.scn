@@ -1,0 +1,46 @@
+; A struct is laid out anew, and the edit right after it lays out a generic that holds one, or
+; the other way round (research round 72): the generic's instance at the type as the first
+; edit read its values is gone with that type, and is not built again.
+
+;;@ scenario genafter.struct: a struct, then a generic that holds one, then each again
+;;@ edit
+(module app) (import "live")
+(defstruct P [(a i64) (b i64)])
+(defstruct Box [T] [(v T) (n i64)])
+(defn ask [] (-> i64) (let [b (Box :v (P :a 5 :b 2) :n 3)] (+ (.a (.v b)) (.n b))))
+;;@ expect (ask) = 8
+;;@ edit
+(module app)
+(defstruct P [(a i64) (b i64) (c i64 :default 5)])
+;;@ expect (ask) = 8
+;;@ edit
+(module app)
+(defstruct Box [T] [(v T) (n i64) (m i64 :default 8)])
+;;@ expect (ask) = 8
+;;@ edit
+(module app)
+(defstruct P [(c i64 :default 5) (b i64) (a i64)])
+;;@ expect (ask) = 8
+
+;;@ scenario genafter.generic: the generic, then the struct it holds, in a global
+;;@ edit
+(module app) (import "live") (import "coil.var" :use [var-static Var])
+(defstruct P [(a i64) (b i64)])
+(defstruct Box [T] [(v T) (n i64)])
+(def g (var-static (Box P) (Box :v (P :a 5 :b 2) :n 3)))
+(defn ask [] (-> i64) (+ (.a (.v (.cell g))) (.n (.cell g))))
+(defn set-it [] (-> i64) (do (set! (.n (.cell g)) 30) 0))
+;;@ expect (ask) = 8
+;;@ expect (set-it) = 0
+;;@ edit
+(module app)
+(defstruct Box [T] [(v T) (n i64) (m i64 :default 8)])
+;;@ expect (ask) = 35
+;;@ edit
+(module app)
+(defstruct P [(a i64) (b i64) (c i64 :default 5)])
+;;@ expect (ask) = 35
+;;@ edit
+(module app)
+(defstruct Box [T] [(m i64 :default 8) (n i64) (v T)])
+;;@ expect (ask) = 35

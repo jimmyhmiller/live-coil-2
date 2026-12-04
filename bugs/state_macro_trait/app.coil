@@ -1,0 +1,16 @@
+;;; A trait a macro declares, and an impl of it: the program builds, and with `--emit-state`
+;;; it does not, as "'app.Crate' does not implement 'app.Goot'". With the trait written out
+;;; it builds both ways.
+;;;
+;;;     cd bugs/state_macro_trait
+;;;     coil build app.coil -o a && ./a                                 exits with 3
+;;;     coil build app.coil --emit-state a.state -o a                   is refused
+(module app)
+(defn declare-trait [(name Code)] (-> Code)
+  `(deftrait ~name [Self] (weigh [(self (ptr Self))] (-> i64))))
+(declare-trait Goot)
+(defstruct Crate [(kg i64)])
+(impl Goot Crate (weigh [(self (ptr Crate))] (-> i64) (load (field self kg))))
+(defn main [] (-> i64)
+  (let [(mut c) (Crate :kg 3)]
+    (Goot::weigh (mut c))))

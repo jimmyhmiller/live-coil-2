@@ -236,6 +236,13 @@ def main() -> int:
             check("one is defined again", "(redefined S)" in said, said)
             said = ask("sync")
             check("and is not said to be behind, where the other is", " S2)" in said and " S)" not in said.split("(drift")[0], said)
+            # `retry` as a client may write it (research round 72)
+            said, stop = interrupted(1.5, "sync", retry="true")
+            check("`retry` \"true\" asks for it too, and runs on again", stop == ["done"] and " S2" in said, (said, stop))
+            r = c.request(op="sync", retry="false")
+            check("\"false\" does not, and is answered", " S2)" in r.get("value", ""), r)
+            r = c.request(op="sync", retry="yes please")
+            check("anything else is refused, and said to be", r.get("ex") == "not-implemented" and "yes please" in r.get("err", ""), r)
             check("the program goes on", value("(+ 1 2)") == "3" and program.poll() is None, program.poll())
         finally:
             program.kill()
