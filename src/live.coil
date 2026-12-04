@@ -2283,37 +2283,98 @@
                 0)))
           (load found))))))
 
-;;; Say that a thread inside what E, a live function that holds such a value, calls may hold
-;;; a pointer into it as well, when it is given what may be one (`takes-in?`), and so on
+;;; Say that a thread inside what E, a live function that holds such a value, calls last may
+;;; hold a pointer into it as well, when it is given what may be one (`takes-in?`), and so on
 ;;; from there. A call in tail position leaves nothing of its caller on the stack: what was
 ;;; called is then all a thread shows of E, and its own types need not say what it points
-;;; into, as `(ptr i64)` for a field's address doesn't (research round 73). The compiler
-;;; doesn't say which calls are such, so each counts.
+;;; into, as `(ptr i64)` for a field's address doesn't (research round 73). Of any other call
+;;; E is on the stack itself.
 (defn note-given! [(l (ptr Lowering)) (entries (ptr Table)) (e Code)] (-> i64)
   (when (first-time? l (primitive/code-str "gives " (key-of (entry-module e) (entry-name e))))
     (let [source (entry-source e)
-          records (dependencies-of (qualified-implementation e))]
-      (for [i 0 (primitive/code-count records)]
-        (let [record (primitive/code-nth records i)
-              kind (primitive/code-source (primitive/code-nth record 0))
-              target (primitive/code-nth record 1)]
-          (cond (= kind "function") (note-called! l entries target)
-                ; through a trait object: whichever impl's it is
-                (and (= kind "trait") (not (calls-impl? records (primitive/code-source target))))
-                  (note-implementors! l entries (last-part (primitive/code-source target)))
-                :else 0)))
-      ; a generic's call of a method of its type parameter's trait leaves no record
-      (when (generic? source)
-        (let [bounds (primitive/code-nth source (header-end source))]
-          (for [i 0 (primitive/code-count bounds)]
-            (let [b (primitive/code-nth bounds i)]
-              (when (primitive/code-list? b)
-                (for [k 1 (primitive/code-count b)]
-                  (note-implementors! l entries (last-part (primitive/code-source (primitive/code-nth b k)))))
-                0))))
+          name (qualified-implementation e)]
+      (when (note-tail-calls! l entries name)
+        ; a generic's call of a method of its type parameter's trait leaves no record
+        (when (generic? source)
+          (let [bounds (primitive/code-nth source (header-end source))]
+            (for [i 0 (primitive/code-count bounds)]
+              (let [b (primitive/code-nth bounds i)]
+                (when (primitive/code-list? b)
+                  (for [k 1 (primitive/code-count b)]
+                    (note-implementors! l entries (last-part (primitive/code-source (primitive/code-nth b k)))))
+                  0))))
+          0)
         0))
     0)
   0)
+
+;;; `note-called!` of each function the definition NAME calls in tail position: whether it
+;;; calls one there that only its pointer says.
+(defn note-tail-calls! [(l (ptr Lowering)) (entries (ptr Table)) (name Code)] (-> bool)
+  (let [calls
+          (match (meta/tail-calls name)
+            (primitive/Answer [names] names)
+            (primitive/NotInProgram [] `())
+            (primitive/NoProgram [] `()))
+        (mut any) false]
+    (for [i 0 (primitive/code-count calls)]
+      (let [target (primitive/code-nth calls i)]
+        (if (= (primitive/code-source target) "_")
+            (set! any true)
+            (do (note-called! l entries target) 0))
+        0))
+    (when (load any)
+      (let [records (dependencies-of name)]
+        ; through a trait object: whichever impl's it is
+        (for [i 0 (primitive/code-count records)]
+          (let [record (primitive/code-nth records i)
+                target (primitive/code-nth record 1)]
+            (when (and (= (primitive/code-source (primitive/code-nth record 0)) "trait")
+                       (not (calls-impl? records (primitive/code-source target))))
+              (note-implementors! l entries (last-part (primitive/code-source target)))
+              0))))
+      ; or through a pointer the program keeps: whatever it takes the address of
+      (note-addressed! l entries)
+      0)
+    (load any)))
+
+;;; `note-taker!` of each function whose address the program takes: a live one's, and of one
+;;; live leaves as it is where a live function or a global takes it.
+(defn note-addressed! [(l (ptr Lowering)) (entries (ptr Table))] (-> i64)
+  (when (first-time? l "addressed")
+    (for [i 0 (len (.items entries))]
+      (let [e (get (.items entries) i)]
+        (when (entry? e)
+          (when (and (entry-takes-in? l e) (addressed? l entries e)) (note-taker! l entries e) 0)
+          (note-addressed-in! l entries (qualified-implementation e))
+          0)))
+    (let [roots (records-list (.roots l))]
+      (for [i 0 (primitive/code-count roots)]
+        (let [r (primitive/code-nth roots i)]
+          (note-addressed-in! l entries (qualified (primitive/code-nth r 0) (primitive/code-nth r 2))))))
+    0)
+  0)
+
+;;; Whether the program takes the address of E, and not only live for E's own cell.
+(defn addressed? [(l (ptr Lowering)) (entries (ptr Table)) (e Code)] (-> bool)
+  (let [target (target-of l e)
+        (mut found) false]
+    (when (> (primitive/code-count target) 0)
+      (let [records (dependents-of (primitive/code-nth target 0))]
+        (for [i 0 (primitive/code-count records)]
+          (when (record-says? (primitive/code-nth records i) "address") (set! found true) 0)))
+      0)
+    (load found)))
+
+(defn note-addressed-in! [(l (ptr Lowering)) (entries (ptr Table)) (owner Code)] (-> i64)
+  (let [records (dependencies-of owner)]
+    (for [i 0 (primitive/code-count records)]
+      (let [record (primitive/code-nth records i)
+            target (primitive/code-nth record 1)]
+        (when (and (record-says? record "address") (left-as-written? target))
+          (note-fixed-taker! l entries target)
+          0)))
+    0))
 
 ;;; Whether RECORDS, a definition's dependencies, name a method of the trait Q.
 (defn calls-impl? [(records Code) (q (slice u8))] (-> bool)
@@ -2425,12 +2486,7 @@
 (defn note-fixed-taker! [(l (ptr Lowering)) (entries (ptr Table)) (target Code)] (-> i64)
   (when (first-time? l (primitive/code-str "gives " (primitive/code-source target)))
     (note-text! l (primitive/code-source target))
-    (let [records (dependencies-of target)]
-      (for [i 0 (primitive/code-count records)]
-        (let [record (primitive/code-nth records i)]
-          (when (= (primitive/code-source (primitive/code-nth record 0)) "function")
-            (note-called! l entries (primitive/code-nth record 1))
-            0))))
+    (note-tail-calls! l entries target)
     0)
   0)
 
