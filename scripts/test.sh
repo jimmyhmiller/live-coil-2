@@ -457,6 +457,12 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# A trait in one module, and what takes its trait objects in another.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/trait_far.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # What a file writes twice is not sent, and the program keeps what it has; a
 # type's methods in several inherent impls are one impl.
 if [ $# = 0 ]; then
