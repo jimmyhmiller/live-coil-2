@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""A thread holds a pointer into what an edit lays out anew, and what gave it the pointer
+called in tail position, so nothing of that is on its stack (research round 73,
+c93we5xnhss): the edit waits for it, and what the thread writes is kept. A thread that can
+hold nothing of it is not waited for, whoever else calls the function it is in.
+
+    tests/running/tail_held.py [NAME…]     (compiler from $COIL, else `coil`)
+
+Exit 0 when each holds.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+import nrepl  # noqa: E402
+
+COIL = os.environ.get("COIL") or shutil.which("coil")
+
+APP = """(module app)
+(import "live")
+(import "live.nrepl")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.time" :as time)
+(import "coil.var" :use *)
+(defstruct P [(x i64) (y i64)])
+(defstruct R [(fd i64) (pos i64)])
+(def p (var-static P (P :x 1 :y 2)))
+(def n (var-static i64 7))
+(def r (var-static R (R :fd 1 :pos 0)))
+(def buf (Var :cell (primitive/alloc-static (array u8 64))))
+(def go (var-static i64 0))
+(def seen (var-static i64 0))
+(defn yp [] (-> (ptr i64)) (primitive/field (.cell p) y))
+(defn bytes [] (-> (ptr u8)) (primitive/cast (ptr u8) (.cell buf)))
+(defn y-now [] (-> i64) (.y (.cell p)))
+(defn n-now [] (-> i64) (primitive/load (.cell n)))
+(defn held [] (-> i64) (live/blocking (match (time/Duration::millis NAP) (Ok [d] (do (time/sleep d) 0)) (Err [_] 0))))
+MORE
+(defn step [] (-> i64) (if (= (primitive/load (.cell go)) 1) (do (primitive/store! (.cell go) 2) (primitive/store! (.cell seen) WORK) 0) 0))
+(defn* main [] (-> i64)
+  (live/start-nrepl! "127.0.0.1" 0)
+  (loop (live/steady (step)) (match (time/Duration::millis 5) (Ok [d] (time/sleep d)) (Err [_] 0)))
+  0)
+"""
+
+ANEW = "(defstruct P [(z i64 :default 77) (x i64) (y i64)])"
+WRITE = "(do (held) (primitive/store! q 50) (primitive/load q))"
+
+# name, what is defined, what the thread runs, the edit, and what is asked after it and is to be 50;
+# None: the edit is to land while the thread is in its call
+CASES = [
+    ("a pointer to a field", f"(defn g [(q (ptr i64))] (-> i64) {WRITE})\n(defn work [] (-> i64) (g (yp)))", "(work)", ANEW, "(y-now)"),
+    ("one made where it is given", f"(defn g [(q (ptr i64))] (-> i64) {WRITE})\n(defn work [] (-> i64) (g (primitive/field (.cell p) y)))", "(work)", ANEW, "(y-now)"),
+    ("handed on by another function", f"(defn g [(q (ptr i64))] (-> i64) {WRITE})\n(defn on [(q (ptr i64))] (-> i64) (g q))\n(defn work [] (-> i64) (on (yp)))", "(work)", ANEW, "(y-now)"),
+    ("to a method", f"(defstruct M [(k i64)])\n(impl M (put [(self (ptr M)) (q (ptr i64))] (-> i64) {WRITE}))\n(def m (var-static M (M :k 1)))\n(defn work [] (-> i64) (put (.cell m) (yp)))", "(work)", ANEW, "(y-now)"),
+    ("to a method of a trait object", f"(deftrait Put [Self] (put [(self (ptr Self)) (q (ptr i64))] (-> i64)))\n(defstruct M [(k i64)])\n(impl Put M (put [(self (ptr M)) (q (ptr i64))] (-> i64) {WRITE}))\n(def m (var-static M (M :k 1)))\n(defn at [(d (dyn Put)) (q (ptr i64))] (-> i64) (put d q))\n(defn work [] (-> i64) (at (primitive/make-dyn Put (.cell m)) (yp)))", "(work)", ANEW, "(y-now)"),
+    ("to a method of a generic's type parameter", f"(deftrait Put [Self] (put [(self (ptr Self)) (q (ptr i64))] (-> i64)))\n(defstruct M [(k i64)])\n(impl Put M (put [(self (ptr M)) (q (ptr i64))] (-> i64) {WRITE}))\n(def m (var-static M (M :k 1)))\n(defn at [(T Put)] [(d (ptr T)) (q (ptr i64))] (-> i64) (put d q))\n(defn work [] (-> i64) (at (.cell m) (yp)))", "(work)", ANEW, "(y-now)"),
+    ("to a function live leaves as it is", f"(defn* g [(q (ptr i64))] (-> i64) {WRITE})\n(defn work [] (-> i64) (g (yp)))", "(work)", ANEW, "(y-now)"),
+    ("to a function it has the address of", f"(defn g [(q (ptr i64))] (-> i64) {WRITE})\n(defn work [] (-> i64) (primitive/call-ptr (primitive/fnptr-of g) (yp)))", "(work)", ANEW, "(y-now)"),
+    ("in a struct it is given", f"(defstruct At [(q (ptr i64))])\n(defn g [(a At)] (-> i64) (let [q (.q a)] {WRITE}))\n(defn work [] (-> i64) (g (At :q (yp))))", "(work)", ANEW, "(y-now)"),
+    ("the edit defines who gives it as well", f"(defn g [(q (ptr i64))] (-> i64) {WRITE})\n(defn work [] (-> i64) (g (yp)))", "(work)", "(defn work [] (-> i64) (+ 0 (g (yp))))\n" + ANEW, "(y-now)"),
+    ("a pointer to a global defined again", f"(defn g [(q (ptr i64))] (-> i64) {WRITE})\n(defn work [] (-> i64) (g (.cell n)))", "(work)", "(def n (var-static i64 9))", "(n-now)"),
+    ("a buffer a holder is given too", "(defn rd [(b (ptr u8)) (k i64)] (-> i64) (held))\n(defn also [] (-> i64) (do (set! (.y (.cell p)) 3) (rd (bytes) 3)))", "(rd (bytes) 4)", ANEW, None),
+    ("a slice a holder logs too", "(defn log [(s (slice u8))] (-> i64) (held))\n(defn also [] (-> i64) (do (set! (.y (.cell p)) 3) (log \"y\")))", '(log "hi")', ANEW, None),
+    ("a struct that isn't in it", "(defn rdr [(r (ptr R))] (-> i64) (held))\n(defn also [] (-> i64) (do (set! (.y (.cell p)) 3) (rdr (.cell r))))", "(rdr (.cell r))", ANEW, None),
+]
+
+
+def main() -> int:
+    failures = []
+
+    def check(what: str, ok: bool, seen) -> None:
+        print(("ok   " if ok else "FAIL ") + what, flush=True)
+        if not ok:
+            print(f"     got {str(seen)[-900:]!r}", flush=True)
+            failures.append(what)
+
+    for name, more, work, edit, asked in CASES:
+        if sys.argv[1:] and name not in sys.argv[1:]:
+            continue
+        with tempfile.TemporaryDirectory() as tmp:
+            at = Path(tmp).resolve()
+            nap = 3000 if asked else 20000
+            (at / "app.coil").write_text(APP.replace("MORE", more).replace("WORK", work).replace("NAP", str(nap)))
+            env = dict(os.environ, COIL_NAMESPACE_ROOTS=f"{ROOT / 'src'}:.", LIVE_WATCH="0")
+            build = subprocess.run([COIL, "build", "app.coil", "-o", "app", "--emit-state", "app.state"], cwd=at, env=env,
+                                   capture_output=True, text=True, timeout=900)
+            check(f"{name}: it builds", build.returncode == 0, build.stdout + build.stderr)
+            if build.returncode:
+                continue
+            program = subprocess.Popen([str(at / "app")], cwd=at, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                port = at / ".nrepl-port"
+                for _ in range(400):
+                    if port.exists() and port.read_text().strip():
+                        break
+                    time.sleep(0.05)
+                client = nrepl.Client(int(port.read_text().strip()), timeout=60)
+
+                def value(code: str) -> str:
+                    r = client.eval(code, ns="app")
+                    return r.get("value", "") or ("ERR " + r.get("ex", "") + " " + r.get("err", ""))
+
+                value("(+ 1 2)")
+                value("(do (primitive/store! (.cell go) 1) 0)")
+                time.sleep(0.4)
+                started = time.time()
+                said = value(edit)
+                took = time.time() - started
+                landed = "(changed P)" in said or "(redefined n)" in said
+                if asked is None:
+                    check(f"{name}: the edit lands while the thread is in its call", landed and took < 8, (said, took))
+                else:
+                    check(f"{name}: the edit waits for the thread", landed and took > 1, (said, took))
+                    deadline = time.time() + 10
+                    while value("(primitive/load (.cell seen))") == "0" and time.time() < deadline:
+                        time.sleep(0.05)
+                    seen = (value("(primitive/load (.cell seen))"), value(asked))
+                    check(f"{name}: what it wrote is there", seen == ("50", "50"), seen)
+                check(f"{name}: the program goes on", program.poll() is None, program.poll())
+                client.close()
+            finally:
+                program.kill()
+                program.wait()
+    print(f"tail held: {len(failures)} failed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

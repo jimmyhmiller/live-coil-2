@@ -1294,6 +1294,13 @@
       (when (same-text? (primitive/code-nth keys i) key) (set! found true) 0))
     (load found)))
 
+;;; The globals M, a module of a submission, defines, as it writes them.
+(defn submitted-globals [(m Code)] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (for [i 1 (primitive/code-count m)]
+      (when (global-form? (primitive/code-nth m i)) (primitive/code-list-push! out (primitive/code-nth m i)) 0))
+    (primitive/code-list-done out)))
+
 ;;; What the whole submission MODULES defines or deletes itself, module by
 ;;; module: `(MODULE KEYS CONSTANTS)` for each module it lowers. A dependent the
 ;;; submission gives anew, in whichever of its modules, is compiled from what
@@ -1305,7 +1312,7 @@
       (let [m (primitive/code-nth modules i)]
         (when (lowers? m)
           (primitive/code-list-push! out
-                                     `(~(primitive/code-nth m 0) ~(submitted-keys m) ~(submitted-constants m)))
+                                     `(~(primitive/code-nth m 0) ~(submitted-keys m) ~(submitted-constants m) ~(submitted-globals m)))
           0)))
     (primitive/code-list-done out)))
 
@@ -2136,17 +2143,63 @@
 ;;; which the compiler's answers name, also of those the edit compiles again or defines
 ;;; before it changes the type.
 (defn note-holders! [(l (ptr Lowering)) (entries (ptr Table))] (-> i64)
-  (when (and (> (len (load (.changed l))) 0) (first-time? l "holders said"))
-    (let [(mut names) (ArrayList::new [(slice u8)] (malloc-allocator))]
-      (for [i 0 (len (load (.changed l)))] (push! (mut names) (get (load (.changed l)) i)))
-      (add-holders! l (mut names))
-      (for [i 0 (len names)] (note-inside! l (get names i)))
-      (for [i 0 (len names)]
-        (let [users (dependent-entries entries (qualified-symbol (.module l) (get names i)))]
-          (for [k 0 (primitive/code-count users)] (note-holder! l entries (primitive/code-nth users k)))))
-      (free! (mut names)))
+  (when (first-time? l "holders said")
+    (when (> (len (load (.changed l))) 0)
+      (let [(mut names) (ArrayList::new [(slice u8)] (malloc-allocator))]
+        (for [i 0 (len (load (.changed l)))] (push! (mut names) (get (load (.changed l)) i)))
+        (add-holders! l (mut names))
+        (for [i 0 (len names)] (note-inside! l (get names i)))
+        (for [i 0 (len names)] (note-users! l entries (qualified-symbol (.module l) (get names i))))
+        (free! (mut names)))
+      0)
+    ; a global defined again carries what it holds into another cell
+    (for [i 0 (primitive/code-count (.submitted l))]
+      (let [r (primitive/code-nth (.submitted l) i)
+            module (primitive/code-nth r 0)
+            globals (primitive/code-nth r 3)]
+        (for [k 0 (primitive/code-count globals)]
+          (let [f (primitive/code-nth globals k)
+                name (primitive/code-nth f 1)
+                known (records-get (.roots l) (key-of module name))]
+            (when (and (entry? known) (not (same-text? (primitive/code-nth known 3) f)))
+              (note-cell-inside! l known)
+              (note-users! l entries (qualified-symbol (.module l) (primitive/code-source (qualified module name))))
+              0)))))
     0)
   0)
+
+;;; Each live function that depends on TARGET may hold what the edit lays out anew of it.
+(defn note-users! [(l (ptr Lowering)) (entries (ptr Table)) (target Code)] (-> i64)
+  (let [users (dependent-entries entries target)]
+    (for [k 0 (primitive/code-count users)] (note-holder! l entries (primitive/code-nth users k)))
+    0))
+
+;;; `note-inside!` of what the global KNOWN is the record of holds in its storage: each type
+;;; its own type, as the state keeps it, names (`with-root-types`), or whatever there is
+;;; when it keeps none.
+(defn note-cell-inside! [(l (ptr Lowering)) (known Code)] (-> i64)
+  (let [text (if (and (> (primitive/code-count known) 4)
+                      (primitive/code-list? (primitive/code-nth known 4))
+                      (= (primitive/code-count (primitive/code-nth known 4)) 2)
+                      (= (primitive/code-source (primitive/code-nth (primitive/code-nth known 4) 0)) "type"))
+                 (primitive/code-str (primitive/code-nth (primitive/code-nth known 4) 1))
+                 "")
+        (mut from) 0]
+    (when (= (len text) 0) (first-time? l "inside *") 0)
+    (for [i 0 (+ (len text) 1)]
+      (when (or (= i (len text))
+                (let [c (primitive/cast i64 (get text i))]
+                  ; a space, and what encloses: ( ) [ ]
+                  (or (= c 32) (= c 40) (= c 41) (= c 91) (= c 93))))
+        (when (> i (load from))
+          (let [word (subslice text (load from) i)]
+            (match (find word ".")
+              (Some [_] (note-inside! l word))
+              (None [] (do (first-time? l (primitive/code-str "inside " word)) 0))))
+          0)
+        (set! from (+ i 1))
+        0))
+    0))
 
 ;;; Say, for the edit's entry to pass on, that a thread inside E, a live
 ;;; function or method, may hold what the edit lays out anew
@@ -2258,7 +2311,7 @@
                       (set! at (get (.same-method entries) (load at)))))))
         (let [e (entry-of entries module (primitive/datum->syntax (.module l) (last-part q)))]
           (cond (entry? e) (note-taker! l entries e)
-                (and (live-module? module) (fixed-function? l entries target)) (note-fixed-taker! l entries target)
+                (left-as-written? target) (note-fixed-taker! l entries target)
                 :else 0)))
     0))
 
@@ -2268,13 +2321,34 @@
   (for [i 0 (len (.items entries))]
     (let [e (get (.items entries) i)]
       (when (and (entry? e)
-                 (let [header (impl-of-key (primitive/code-source (entry-name e)))]
-                   (match (find header " ")
-                     (Some [at] (= (last-part (subslice header 0 at)) trait))
-                     (None [] false))))
+                 (= (last-part (header-trait (impl-of-key (primitive/code-source (entry-name e))))) trait))
         (note-taker! l entries e)
         0)))
   0)
+
+;;; The trait HEADER, an impl's in its methods' keys (`([T] TRAIT TYPE)`, `(TRAIT TYPE)`),
+;;; names; "" when it is no trait's.
+(defn header-trait [(header (slice u8))] (-> (slice u8))
+  (let [(mut from) 0]
+    (when (starts-with header "(") (set! from 1) 0)
+    (when (starts-with (subslice header (load from) (len header)) "[")
+      (set! from (match (find header "] ") (Some [at] (+ at 2)) (None [] (load from))))
+      0)
+    (let [rest (subslice header (load from) (len header))]
+      (match (find rest " ")
+        (Some [at] (subslice rest 0 at))
+        (None [] "")))))
+
+;;; Whether TARGET, a function of a live module as what calls it names it, is one live
+;;; leaves as it is, as a `defn*`.
+(defn left-as-written? [(target Code)] (-> bool)
+  (let [text (primitive/code-source target)]
+    (and (match (find text "--") (Some [_] false) (None [] true))
+         (live-module? (primitive/datum->syntax target (module-of-name text)))
+         (match (primitive/definition-kind target)
+           (primitive/KindIs [kind] (match kind (primitive/Function [] true) (primitive/Generic [] true) (_ false)))
+           (primitive/KindNotInProgram [] false)
+           (primitive/KindNoProgram [] false)))))
 
 ;;; What a holder calls is one when it takes what may be a pointer.
 (defn note-taker! [(l (ptr Lowering)) (entries (ptr Table)) (e Code)] (-> i64)
