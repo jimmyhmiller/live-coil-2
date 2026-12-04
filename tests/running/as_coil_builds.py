@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """What Coil builds, live builds, and it runs as it does plainly (research round 72,
 live-research's r72/cases, from Coil's own test programs): labelled loops, and the
-regexes whose macro writes one, `out` parameters, packs, `nonnull` fields, methods with
-a calling convention or `:inline`, storage that starts with a function's address,
+regexes whose macro writes one, tail calls as deep as a loop is long, `out` parameters,
+packs, `nonnull` fields, methods with a calling convention or `:inline`, storage that starts with a function's address,
 functions given to C, an impl of an alias of a trait, and what follows a struct's
 fields. Each program is built plainly and live, run, and its output compared; then it is
 edited as it runs.
@@ -42,6 +42,12 @@ HEAD = """(module app)
 CASES = [
     ("a labelled loop", """(defn f [(n i64)] (-> i64) (let [(mut i) 0] (loop :outer (set! i (+ i 1)) (loop (if (> i n) (break :outer) (continue :outer)))) i))""",
      "(f 5)", [("(defn f [(n i64)] (-> i64) (let [(mut i) 0] (loop :a (loop :b (set! i (+ i 2)) (if (> i n) (break :a) (continue :b)))) i))", "(redefined f)", "(f 9)", "10")]),
+    ("a deep tail recursion", """(defn down [(n i64) (acc i64)] (-> i64) (if (= n 0) acc (down (- n 1) (+ acc 1))))
+(defn odd [(n i64)] (-> i64) (if (= n 0) 0 (even (- n 1))))
+(defn even [(n i64)] (-> i64) (if (= n 0) 1 (odd (- n 1))))
+(defn deep [] (-> i64) (+ (* 10 (down 3000000 0)) (even 3000000)))""", "(deep)",
+     [("(defn down [(n i64) (acc i64)] (-> i64) (if (= n 0) acc (down (- n 1) (+ acc 2))))", "(redefined down)", "(deep)", "60000001"),
+      ("(defn odd [(n i64)] (-> i64) (if (= n 0) 5 (even (- n 1))))", "(redefined odd)", "(even 3000001)", "5")]),
     ("a regex", """(import "coil.regex" :as regex)
 (defn bot? [(agent (slice u8))] (-> bool) (regex/is-match? "bot|crawl" agent))""", '(bot? "a crawler")',
      [('(defn bot? [(agent (slice u8))] (-> bool) (regex/is-match? "spider" agent))', "(redefined bot?)", '(bot? "a spider")', "true")]),
