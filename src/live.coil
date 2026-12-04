@@ -6892,7 +6892,7 @@
                                                                  (primitive/int->str made)))]
         (primitive/code-list-push! (.out l)
                                    `(defn* ~dropper :cc (cc/C) [(~held (ptr u8))] (-> i64)
-                                      (rt/keys-drop [~k] ~held)))
+                                      (rt/keys-drop ~held)))
         (primitive/code-list-push! (.leftovers l) `(~(.module l) defn ~dropper))
         (primitive/code-list-push! (.notes l)
                                    `(rt/keyed-behind! [~k ~now]
