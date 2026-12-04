@@ -2292,8 +2292,14 @@
 (defn note-called! [(l (ptr Lowering)) (entries (ptr Table)) (target Code)] (-> i64)
   (let [q (primitive/code-source target)
         module (primitive/datum->syntax (.module l) (module-of-name q))
-        (mut dollar) -1]
-    (for [i 0 (len q)] (when (= (primitive/cast i64 (get q i)) 36) (set! dollar i) 0))
+        (mut dollar) -1
+        (mut before) -1]
+    ; `TRAIT$TYPE$NAME`, `inherent$TYPE$NAME`
+    (for [i 0 (len q)]
+      (when (= (primitive/cast i64 (get q i)) 36)
+        (set! before (load dollar))
+        (set! dollar i)
+        0))
     (if (>= (load dollar) 0)
         (let [(mut at) (match (get (.by-method entries) (subslice q (+ (load dollar) 1) (len q)))
                          (Some [position] position)
@@ -2302,9 +2308,15 @@
                     (break)
                     (let [e (get (.items entries) (load at))]
                       (when (entry? e)
-                        (let [named (target-of l e)]
-                          (when (and (> (primitive/code-count named) 0)
-                                     (= (primitive/code-source (primitive/code-nth named 0)) q))
+                        (let [named (target-of l e)
+                              type (subslice q (+ (load before) 1) (load dollar))]
+                          ; by its impl's type, as a number's, and a trait's whose name
+                          ; nothing in scope here resolves, are not answered; two types
+                          ; of one name in two modules are then taken for one
+                          (when (or (= (last-part type)
+                                       (last-part (header-type (impl-of-key (primitive/code-source (entry-name e))))))
+                                    (and (> (primitive/code-count named) 0)
+                                         (= (primitive/code-source (primitive/code-nth named 0)) q)))
                             (note-taker! l entries e)
                             0))
                         0)
@@ -2326,18 +2338,34 @@
         0)))
   0)
 
-;;; The trait HEADER, an impl's in its methods' keys (`([T] TRAIT TYPE)`, `(TRAIT TYPE)`),
-;;; names; "" when it is no trait's.
-(defn header-trait [(header (slice u8))] (-> (slice u8))
+;;; What HEADER, an impl's in its methods' keys (`([T] TRAIT TYPE)`, `(TYPE)`), says from its
+;;; trait or type on.
+(defn header-rest [(header (slice u8))] (-> (slice u8))
   (let [(mut from) 0]
     (when (starts-with header "(") (set! from 1) 0)
     (when (starts-with (subslice header (load from) (len header)) "[")
       (set! from (match (find header "] ") (Some [at] (+ at 2)) (None [] (load from))))
       0)
-    (let [rest (subslice header (load from) (len header))]
-      (match (find rest " ")
-        (Some [at] (subslice rest 0 at))
-        (None [] "")))))
+    (subslice header (load from) (len header))))
+
+;;; The trait of HEADER; "" when it is no trait's.
+(defn header-trait [(header (slice u8))] (-> (slice u8))
+  (let [rest (header-rest header)]
+    (match (find rest " ")
+      (Some [at] (if (starts-with rest "(") "" (subslice rest 0 at)))
+      (None [] ""))))
+
+;;; The type of HEADER, without its arguments.
+(defn header-type [(header (slice u8))] (-> (slice u8))
+  (let [rest (header-rest header)
+        trait (header-trait header)
+        type (if (> (len trait) 0) (subslice rest (+ (len trait) 1) (len rest)) rest)
+        from (if (starts-with type "(") 1 0)
+        (mut upto) (len type)]
+    (for [i from (len type)]
+      (let [c (primitive/cast i64 (get type i))]
+        (when (and (= (load upto) (len type)) (or (= c 32) (= c 41))) (set! upto i) 0)))
+    (subslice type from (load upto))))
 
 ;;; Whether TARGET, a function of a live module as what calls it names it, is one live
 ;;; leaves as it is, as a `defn*`.
@@ -2352,7 +2380,7 @@
 
 ;;; What a holder calls is one when it takes what may be a pointer.
 (defn note-taker! [(l (ptr Lowering)) (entries (ptr Table)) (e Code)] (-> i64)
-  (when (takes-in? l (entry-source e))
+  (when (entry-takes-in? l e)
     (note-text! l (spelling-of e))
     (note-given! l entries e)
     0)
@@ -2385,18 +2413,61 @@
     (primitive/KindNotInProgram [] false)
     (primitive/KindNoProgram [] false)))
 
-;;; Whether a call of F may give it a pointer into a value this edit lays out anew.
-(defn takes-in? [(l (ptr Lowering)) (f Code)] (-> bool)
+;;; Whether a call of E may give it a pointer into a value this edit lays out anew: of a
+;;; generic, at the type arguments of one of its instances.
+(defn entry-takes-in? [(l (ptr Lowering)) (e Code)] (-> bool)
+  (let [f (entry-source e)
+        parameters (type-arguments f)]
+    (if (generic? f)
+        (let [instances (instances-of (entry-cell e))
+              (mut found) false]
+          (for [i 0 (primitive/code-count instances)]
+            (when (and (not (load found))
+                       (takes-in? l f parameters (primitive/code-nth instances i)))
+              (set! found true)
+              0))
+          (load found))
+        (takes-in? l f parameters `()))))
+
+;;; Whether a call of F at ARGUMENTS, for its type PARAMETERS, may.
+(defn takes-in? [(l (ptr Lowering)) (f Code) (parameters Code) (arguments Code)] (-> bool)
   (let [params (primitive/code-nth f (params-at f))
         (mut found) false]
     (for [i 0 (primitive/code-count params)]
       (let [p (primitive/code-nth params i)]
         (when (or (not (primitive/code-list? p))
                   (not (= (primitive/code-count p) 2))
-                  (points-inside? l (primitive/code-nth p 1)))
+                  (points-inside? l (at-arguments (primitive/code-nth p 1) parameters arguments)))
           (set! found true)
           0)))
     (load found)))
+
+;;; TYPE with ARGUMENTS for the type PARAMETERS.
+(defn at-arguments [(type Code) (parameters Code) (arguments Code)] (-> Code)
+  (cond (primitive/code-sym? type)
+          (let [(mut out) type]
+            (for [i 0 (primitive/code-count parameters)]
+              (when (and (< i (primitive/code-count arguments))
+                         (= (primitive/code-source (primitive/code-nth parameters i)) (primitive/code-source type)))
+                (set! out (primitive/code-nth arguments i))
+                0))
+            (load out))
+        (and (or (primitive/code-list? type) (primitive/code-vector? type)) (> (primitive/code-count parameters) 0))
+          (let [out (primitive/code-list-new)]
+            (for [i 0 (primitive/code-count type)]
+              (primitive/code-list-push! out (at-arguments (primitive/code-nth type i) parameters arguments)))
+            (primitive/code-list-like type (primitive/code-list-done out)))
+        :else type))
+
+;;; The struct or sum TYPE, a symbol, names: where it is written, or by its qualified name,
+;;; as the compiler writes a type argument; "" when it names none.
+(defn type-named [(type Code)] (-> (slice u8))
+  (match (primitive/code-type-ref type)
+    (primitive/NamesType [name] (primitive/code-source name))
+    (primitive/NamesNoType []
+                           (match (find (primitive/code-source type) ".")
+                             (Some [_] (primitive/code-source type))
+                             (None [] "")))))
 
 ;;; Note what values of the type Q, a qualified name, have in them, at any depth, as the
 ;;; program has it: `inside T` for each such type (`Lowering.handled`), and `inside *` when
@@ -2445,64 +2516,70 @@
 ;;; elsewhere.
 (defn behind? [(head Code)] (-> bool)
   (let [t (primitive/code-source head)]
-    (or (= t "ptr") (= t "mut") (= t "ref") (= t "out") (= t "slice") (= t "fnptr") (= t "dyn"))))
+    (or (= t "ptr") (= t "nonnull") (= t "mut") (= t "ref") (= t "out") (= t "slice") (= t "fnptr") (= t "dyn"))))
 
-;;; Whether a value of TYPE may have a pointer into what `note-inside!` noted. Raw bytes are
-;;; an address of nothing the types say (`What live cannot see by type`, project.md), but of
-;;; a byte in such a value.
+;;; Whether a value of TYPE may have a pointer into what `note-inside!` noted, itself or in
+;;; what it points to. Raw bytes are an address of nothing the types say (`What live cannot
+;;; see by type`, project.md), but of a byte in such a value.
 (defn points-inside? [(l (ptr Lowering)) (type Code)] (-> bool)
+  (let [(mut reached) (ArrayList::new [(slice u8)] (malloc-allocator))
+        (mut at) 0
+        (mut found) (points-directly? l type (mut reached))]
+    ; each struct and sum of the program's a value of it has or points to, once, however
+    ; they point at each other
+    (loop (if (or (load found) (>= (load at) (len reached)))
+              (break)
+              (let [q (get reached (load at))
+                    record (records-get (.types l) (primitive/code-str (module-of-name q) " " (last-part q)))]
+                (set! at (+ (load at) 1))
+                (when (and (entry? record) (not (trait-form? (primitive/code-nth record 2))))
+                  (let [form (primitive/code-nth record 2)
+                        fields (fields-of form)
+                        parameters (written-parameters form)]
+                    (for [i 0 (primitive/code-count fields)]
+                      (let [type (primitive/code-nth fields i)]
+                        ; a field of a type parameter's is as its argument is, which is
+                        ; looked at where it is given
+                        (when (and (not (load found))
+                                   (not (and (primitive/code-sym? type) (has-symbol? parameters (primitive/code-source type))))
+                                   (points-directly? l type (mut reached)))
+                          (set! found true)
+                          0))))
+                  0)
+                0)))
+    (free! (mut reached))
+    (load found)))
+
+;;; `points-inside?` by TYPE alone: the structs and sums it has or points to are put in
+;;; REACHED, to be looked at.
+(defn points-directly? [(l (ptr Lowering)) (type Code) (reached (ptr (ArrayList (slice u8))))] (-> bool)
   (cond (primitive/code-sym? type)
           (and (may-point? type)
-               (match (primitive/code-type-ref type)
-                 (primitive/NamesType [name] (struct-points-inside? l (primitive/code-source name)))
-                 ; a type parameter or an alias
-                 (primitive/NamesNoType [] true)))
+               (let [q (type-named type)]
+                 ; a type parameter or an alias may be anything
+                 (if (= (len q) 0)
+                     true
+                     (do
+                       (unless (named? reached q) (push! reached q) 0)
+                       false))))
         (and (primitive/code-list? type) (> (primitive/code-count type) 1))
           (let [head (primitive/code-nth type 0)
                 h (primitive/code-source head)]
             (cond (= h "fnptr") false
                   (= h "dyn") (program-trait? l (primitive/code-nth type 1))
                   (behind? head)
-                    (or (type-inside? l (primitive/code-nth type 1)) (points-inside? l (primitive/code-nth type 1)))
+                    (or (type-inside? l (primitive/code-nth type 1))
+                        (points-directly? l (primitive/code-nth type 1) reached))
                   :else
-                    (let [(mut found) (and (not (= h "array"))
-                                           (match (primitive/code-type-ref head)
-                                             (primitive/NamesType [name] (struct-points-inside? l (primitive/code-source name)))
-                                             (primitive/NamesNoType [] true)))]
+                    (let [(mut found) (and (not (= h "array")) (points-directly? l head reached))]
                       (for [i 1 (primitive/code-count type)]
                         (when (and (not (load found))
                                    (not (primitive/code-int? (primitive/code-nth type i)))
-                                   (points-inside? l (primitive/code-nth type i)))
+                                   (points-directly? l (primitive/code-nth type i) reached))
                           (set! found true)
                           0))
                       (load found))))
         :else false))
-
-;;; Whether a field of the program's struct or sum Q may (`points-inside?`). A library's
-;;; type says it by its arguments alone.
-(defn struct-points-inside? [(l (ptr Lowering)) (q (slice u8))] (-> bool)
-  (let [key (primitive/code-str "points inside " q)]
-    (match (get (load (.handled l)) key)
-      (Some [known] (= known 1))
-      (None []
-            (let [record (records-get (.types l) (primitive/code-str (module-of-name q) " " (last-part q)))
-                  (mut found) false]
-              ; until it is known: a type that has itself behind a pointer
-              (set! (.handled l) key 0)
-              (when (and (entry? record) (not (trait-form? (primitive/code-nth record 2))))
-                (let [form (primitive/code-nth record 2)
-                      fields (fields-of form)
-                      parameters (written-parameters form)]
-                  (for [i 0 (primitive/code-count fields)]
-                    (let [type (primitive/code-nth fields i)]
-                      (when (and (not (load found))
-                                 (not (and (primitive/code-sym? type) (has-symbol? parameters (primitive/code-source type))))
-                                 (points-inside? l type))
-                        (set! found true)
-                        0))))
-                0)
-              (set! (.handled l) key (if (load found) 1 0))
-              (load found))))))
 
 ;;; Whether a value of TYPE is in what `note-inside!` noted.
 (defn type-inside? [(l (ptr Lowering)) (type Code)] (-> bool)
@@ -2510,11 +2587,10 @@
       (let [head (if (primitive/code-list? type) (primitive/code-nth type 0) type)]
         (if (or (= (primitive/code-source head) "array") (and (primitive/code-list? type) (behind? head)))
             (done? l (primitive/code-str "inside " (primitive/code-source head)))
-            (match (primitive/code-type-ref head)
-              (primitive/NamesType [name] (done? l (primitive/code-str "inside " (primitive/code-source name))))
-              (primitive/NamesNoType []
-                                     (or (may-point? head)
-                                         (done? l (primitive/code-str "inside " (primitive/code-source head))))))))))
+            (let [q (type-named head)]
+              (cond (> (len q) 0) (done? l (primitive/code-str "inside " q))
+                    (may-point? head) true
+                    :else (done? l (primitive/code-str "inside " (primitive/code-source head)))))))))
 
 ;;; Whether TRAIT, as a type names it, is one the program defines.
 (defn program-trait? [(l (ptr Lowering)) (trait Code)] (-> bool)
