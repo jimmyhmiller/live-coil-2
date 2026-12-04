@@ -962,7 +962,8 @@ taken for a pointer cast from one, and an edit would wait for each thread that r
 global's definition again moves what it holds to another cell, and is looked at alike.
 All of it is said before any of the edit is lowered (`note-holders!`), when the state
 still has what the compiler's answers name. A `defn*` whose address only another `defn*`
-takes is not found. One the edit compiles again for
+takes is not found, nor is a `(fn …)`, which the compiler has no name for that says whose
+it is (`bugs/fn_unnamed`). One the edit compiles again for
 another reason holds nothing of it, and is not waited for: a paused function
 whose missing callee the edit puts back, or one the edit's forms define again
 (research round 59). Before that a save that put back a deleted function, and

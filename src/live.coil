@@ -2351,7 +2351,7 @@
     (let [roots (records-list (.roots l))]
       (for [i 0 (primitive/code-count roots)]
         (let [r (primitive/code-nth roots i)]
-          (note-addressed-in! l entries (qualified (primitive/code-nth r 0) (primitive/code-nth r 2))))))
+          (note-addressed-in! l entries (qualified (primitive/code-nth r 0) (primitive/code-nth r 1))))))
     0)
   0)
 
