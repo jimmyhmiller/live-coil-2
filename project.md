@@ -948,15 +948,17 @@ it may have the value from that one and never name its type (`note-holder!`,
 `live.rt/touched?`). So does what calls a function that depends on it and may
 hand out a pointer, as its signature says: it returns anything but a number or a
 truth, or is given somewhere to write one. The pointer may be into such a value,
-to a field of it (`(ptr i64)`; research round 60). And so does what a holder calls in tail
-position, and what that calls so, when it takes a pointer to something such a value has
-in it, at any depth, as `(ptr i64)` is for a struct with an `i64` (`note-given!`,
-`points-inside?`; research round 73): such a call leaves no frame of the holder, and what
-was called is all a thread shows of it. The compiler says which those are
-(`coil.meta/tail-calls`), with `_` for a call of what only its pointer says: that is an
-impl's method of a trait the holder names, or any function whose address the program
-takes (`note-addressed!`). It may say a call that leaves the holder's frame after all:
-then a thread inside a function that takes a `(ptr i64)` of its own is waited for. Raw
+to a field of it (`(ptr i64)`; research round 60). And so does what a holder calls, and
+what that calls, when it takes a pointer to something such a value has in it, at any
+depth, as `(ptr i64)` is for a struct with an `i64` (`note-given!`, `points-inside?`;
+research round 73): a call in tail position leaves no frame of the holder, and what was
+called is all a thread shows of it. The compiler says which those are
+(`coil.meta/tail-calls`), and it is all the native backend makes such; but LLVM, in a
+release, makes one of any call it finds nothing left to do after. So each call counts,
+and a thread inside a function that takes a `(ptr i64)` of its own is waited for when a
+holder calls that function too. What `tail-calls` says besides is an owner's drop, and
+`_` for a call through a pointer: that is any function whose address the program takes
+(`note-addressed!`). Through a pointer LLVM alone makes a jump of, none is found. Raw
 bytes count when the value has a byte in it, and otherwise not: a read buffer would be
 taken for a pointer cast from one, and an edit would wait for each thread that reads. A
 global's definition again moves what it holds to another cell, and is looked at alike.

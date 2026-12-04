@@ -4,7 +4,7 @@ called in tail position, so nothing of that is on its stack (research round 73,
 c93we5xnhss): the edit waits for it, and what the thread writes is kept. A thread that can
 hold nothing of it is not waited for, whoever else calls the function it is in.
 
-    tests/running/tail_held.py [NAME…]     (compiler from $COIL, else `coil`)
+    tests/running/tail_held.py [--release] [NAME…]     (compiler from $COIL, else `coil`)
 
 Exit 0 when each holds.
 """
@@ -80,6 +80,7 @@ CASES = [
     ("to the drop of what an Rc has, which runs last", f"(import \"coil.rc\" :use *)\n(defstruct G [(q (ptr i64))])\n(impl Drop G (drop [(self (mut G))] (-> void) (do (held) (primitive/store! (.q self) 50) (do))))\n(defn over [(r (Option (Rc G)))] (-> void) (do))\n(defn give [] (-> void) (over (Rc::new (G :q (yp)))))\n(defn work [] (-> i64) (do (give) (y-now)))", "(work)", ANEW, "(y-now)"),
     ("in a defer", f"(defn g [(q (ptr i64))] (-> void) (do (held) (primitive/store! q 50) (do)))\n(defn give [] (-> void) (do (defer (g (yp))) (do)))\n(defn work [] (-> i64) (do (give) (y-now)))", "(work)", ANEW, "(y-now)"),
     ("under a condition, with another after it", f"(defn g [(q (ptr i64))] (-> void) (do (held) (primitive/store! q 50) (do)))\n(defn give [(c bool)] (-> void) (do (when c (g (yp))) (when (not c) (g (.cell n)))))\n(defn work [] (-> i64) (do (give true) (y-now)))", "(work)", ANEW, "(y-now)"),
+    ("with something after it that comes to nothing", f"(defn g [(q (ptr i64))] (-> i64) {WRITE})\n(defn work [] (-> i64) (- (+ (g (yp)) 5) 5))", "(work)", ANEW, "(y-now)"),
     ("in structs that point at each other", f"(defstruct A [(b (ptr B)) (q (ptr i64))])\n(defstruct B [(a (ptr A)) (n i32)])\n(def a (Var :cell (primitive/alloc-static A)))\n(def b (Var :cell (primitive/alloc-static B)))\n(defn first [(x (ptr A))] (-> i64) 0)\n(defn link [] (-> (ptr B)) (do (set! (.q (.cell a)) (yp)) (set! (.a (.cell b)) (.cell a)) (.cell b)))\n(defn g [(x (ptr B))] (-> i64) (let [q (.q (.a x))] {WRITE}))\n(defn work [] (-> i64) (do (first (.cell a)) (g (link))))", "(work)", ANEW, "(y-now)"),
     ("to a generic, as its type argument", f"(defn g [T] [(v T) (k (fnptr (cc/C) [T] i64))] (-> i64) (do (held) (primitive/call-ptr k v)))\n(defn put [(q (ptr i64))] (-> i64) (do (primitive/store! q 50) (primitive/load q)))\n(defn work [] (-> i64) (g (yp) (primitive/fnptr-of put)))", "(work)", ANEW, "(y-now)"),
     ("to a function live leaves as it is", f"(defn* g [(q (ptr i64))] (-> i64) {WRITE})\n(defn work [] (-> i64) (g (yp)))", "(work)", ANEW, "(y-now)"),
@@ -89,10 +90,14 @@ CASES = [
     ("a pointer to a global defined again", f"(defn g [(q (ptr i64))] (-> i64) {WRITE})\n(defn work [] (-> i64) (g (.cell n)))", "(work)", "(def n (var-static i64 9))", "(n-now)"),
     ("a buffer a holder is given too", "(defn rd [(b (ptr u8)) (k i64)] (-> i64) (held))\n(defn also [] (-> i64) (do (set! (.y (.cell p)) 3) (rd (bytes) 3)))", "(rd (bytes) 4)", ANEW, None),
     ("a slice a holder logs too", "(defn log [(s (slice u8))] (-> i64) (held))\n(defn also [] (-> i64) (do (set! (.y (.cell p)) 3) (log \"y\")))", '(log "hi")', ANEW, None),
-    ("a number of its own, and a holder calls the function, not last", "(defn g [(q (ptr i64))] (-> i64) (do (held) (primitive/load q)))\n(defn also [] (-> i64) (+ 1 (g (yp))))", "(g (.cell n))", ANEW, None),
     ("a generic at a number and at text", "(defn show [T] [(v T)] (-> i64) (held))\n(defn also [] (-> i64) (do (set! (.y (.cell p)) 3) (show 3)))", '(show "hi")', ANEW, None),
     ("a struct that isn't in it", "(defn rdr [(r (ptr R))] (-> i64) (held))\n(defn also [] (-> i64) (do (set! (.y (.cell p)) 3) (rdr (.cell r))))", "(rdr (.cell r))", ANEW, None),
 ]
+
+
+# `--release` builds each case so: LLVM then makes a jump of more calls than are in tail position
+RELEASE = ["--release"] if "--release" in sys.argv[1:] else []
+NAMES = [a for a in sys.argv[1:] if a != "--release"]
 
 
 def main() -> int:
@@ -105,14 +110,14 @@ def main() -> int:
             failures.append(what)
 
     for name, more, work, edit, asked in CASES:
-        if sys.argv[1:] and name not in sys.argv[1:]:
+        if NAMES and name not in NAMES:
             continue
         with tempfile.TemporaryDirectory() as tmp:
             at = Path(tmp).resolve()
             nap = 3000 if asked else 20000
             (at / "app.coil").write_text(APP.replace("MORE", more).replace("WORK", work).replace("NAP", str(nap)))
             env = dict(os.environ, COIL_NAMESPACE_ROOTS=f"{ROOT / 'src'}:.", LIVE_WATCH="0")
-            build = subprocess.run([COIL, "build", "app.coil", "-o", "app", "--emit-state", "app.state"], cwd=at, env=env,
+            build = subprocess.run([COIL, "build", *RELEASE, "app.coil", "-o", "app", "--emit-state", "app.state"], cwd=at, env=env,
                                    capture_output=True, text=True, timeout=900)
             check(f"{name}: it builds", build.returncode == 0, build.stdout + build.stderr)
             if build.returncode:
