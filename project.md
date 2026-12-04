@@ -751,7 +751,13 @@ other is, and what it holds is looked at as a global's is. Only an address cast 
 another type cannot be in a global's definition: that storage is an accessor's, as a
 generic's is, which live does not walk or build again, so an edit that lays out anew
 its type, or one that it has a pointer to, is refused unless it says how
-(`starts-with-code?`, `tests/running/code_storage.py`).
+(`starts-with-code?`, `tests/running/code_storage.py`). So is one that lays out anew a
+type the function at that address takes or answers by value, though the storage has
+nothing of it: called through the address, the function is as it was (`casts?`, round 74,
+c9ehps5z8x4). An address put there later is behind a cast, and is said (`cast-reaches`).
+
+What live keeps of a map's keys while an edit lands is their bytes, and never a key: one
+that has `Drop` is the program's alone (`live.rt/keys-snapshot`, round 74, c9fl5ecabu7).
 
 A thread that holds a pointer into what an edit lays out anew is found by the
 frames of its stack, and those by the names of implementations (`touched?`). A stub

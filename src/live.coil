@@ -6369,6 +6369,16 @@
       (set! refused true)
       (say-generic-static! l f record item "" (get (load names) (load own)))
       0)
+    ; nor is it of one, and it starts with the address of a function that takes or answers
+    ; one by value, cast to another type: that address is of the function as it was
+    (when (and code (< (load own) 0))
+      (for [n 0 (len (load names))]
+        (let [q (get (load names) n)]
+          (when (and (not (load refused)) (not (trait-name? l q)) (casts? target q) (not (answered? l q)))
+            (set! refused true)
+            (say-code-static! f record item q)
+            0)))
+      0)
     (for [i 0 (primitive/code-count instances)]
       (let [instance (primitive/code-nth instances i)
             (mut at) -1]
@@ -6412,6 +6422,22 @@
       (when (= (primitive/code-source (primitive/code-nth (primitive/code-nth records i) 1)) q) (set! found true) 0))
     (load found)))
 
+;;; Whether the definition TARGET casts what reaches the type Q, a qualified name, as the
+;;; compiler says (`cast` in a record): a pointer to one, or the type of a function that
+;;; takes or answers one by value.
+(defn casts? [(target Code) (q (slice u8))] (-> bool)
+  (let [records (match (meta/dependencies target)
+                  (primitive/Answer [records] records)
+                  (primitive/NotInProgram [] `())
+                  (primitive/NoProgram [] `()))
+        (mut found) false]
+    (for [i 0 (primitive/code-count records)]
+      (let [record (primitive/code-nth records i)]
+        (when (and (record-says? record "cast") (= (primitive/code-source (primitive/code-nth record 1)) q))
+          (set! found true)
+          0)))
+    (load found)))
+
 ;;; Whether the storage ITEM, a generic's, has in it at INSTANCE, the type
 ;;; arguments of an instance, the type Q: an argument its type names does.
 (defn stores-argument? [(l (ptr Lowering)) (item Code) (instance Code) (q (slice u8))] (-> bool)
@@ -6425,6 +6451,26 @@
         0))
     (free! (mut one))
     (load found)))
+
+;;; Refuse the edit F, which lays Q out anew, for the storage ITEM of a function's own, one
+;;; of RECORD's: it starts with what reaches a Q, cast to another type (`casts?`).
+(defn say-code-static! [(f Code) (record Code) (item Code) (q (slice u8))] (-> i64)
+  (primitive/code-session-condition! (needs-migration))
+  (primitive/report f
+                    (primitive/code-str "live: `"
+                                        (primitive/code-source (primitive/code-nth record 0))
+                                        "."
+                                        (owner-of-key (primitive/code-str (primitive/code-nth record 1)))
+                                        "` has storage of its own of `"
+                                        (item-shown item)
+                                        "` (primitive/alloc-static) that starts with the address of a function that takes or answers `"
+                                        q
+                                        "`, or with a pointer to one, cast to another type. Live does not build it again, and this edit lays `"
+                                        q
+                                        "` out anew: what is called or read through it afterwards would be as it was. Say how in a (live/migrate …) of the edit, or say it is not used again with (live/unreached "
+                                        q
+                                        ")"))
+  0)
 
 (defn say-generic-static! [(l (ptr Lowering)) (f Code) (record Code) (item Code) (instance (slice u8)) (q (slice u8))]
   (-> i64)

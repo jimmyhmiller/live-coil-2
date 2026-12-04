@@ -61,6 +61,18 @@ CASES = [
     ("a pointer beside a cast address, what it points at laid out anew", OPS,
      [("(point!)", "0", "(pointed)", "4"), (P2, "needs-migration", "(pointed)", "4"),
       ("(defn one [(k i64)] (-> i64) (+ k 2))", "(redefined one)", "(use)", "18")]),
+    # nothing in it is of the struct, and the function is called as it was (research round 73,
+    # c9ehps5z8x4): with the function's address put there again, it is called as it is
+    ("the cast address of a function that returns the struct laid out anew",
+     "(defstruct Raw [(f (ptr i8)) (n i64)])\n(defstruct Away [(k i64)])\n"
+     + "(defn make [(k i64)] (-> P) (P :x k :y (+ k 1)))\n"
+     + "(defn raw [] (-> (ptr Raw)) (primitive/alloc-static Raw (Raw :f (primitive/cast (ptr i8) (primitive/fnptr-of make)) :n 5)))\n"
+     + f"(defn use [] (-> i64) (.y (primitive/call-ptr (primitive/cast {F} (.f (raw))) (.n (raw)))))\n"
+     + "(defn again! [] (-> i64) (do (set! (.f (raw)) (primitive/cast (ptr i8) (primitive/fnptr-of make))) 0))\n",
+     [("0", "0", "(use)", "6"), (P2, "needs-migration", "(use)", "6"), (P2, "takes or answers `app.P`", "(use)", "6"),
+      ("(defstruct Away [(j i64 :default 1) (k i64)])", "(changed Away)", "(use)", "6"),
+      (P2 + "\n(live/migrate (again!))", "(changed P)", "(use)", "6"),
+      (P1 + "\n(live/unreached P)", "(changed P)", "(do (again!) (use))", "6")]),
 ]
 
 
