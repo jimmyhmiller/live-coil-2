@@ -51,6 +51,22 @@ the server):
 
 - A definition is one edit. The reply's `value` says what it did, such as
   `((redefined greeting))` or `((retyped F) (paused G "in 'app.G': …"))`.
+- Definitions sent together are one edit: all of them land, or none. A call of a
+  macro that defines something may be among them, so a form after definitions
+  that is an expression is refused by Coil, as no definition. live adds a note
+  before Coil's diagnostic that names the form and says to send it by itself.
+  An expression with other forms after it is refused (`not-implemented`), and
+  nothing of it runs. Only comments is answered `()`, as no code is.
+  Code that does not read is refused with the reader's diagnostic, at the line
+  it was written on.
+- What uses Code (a quote, `primitive/code-count`), or calls a function that does,
+  exists only while compiling. An expression that does is refused with Coil's
+  reason, which Coil gives of what a submission's entry reaches: live submits
+  the expression again with an entry that reaches it and always rejects
+  (`live/reaching`). `(comptime …)` computes with such a function. One that the
+  program has is not given again while it runs, whatever the new one does: its
+  cell was never published, and an edit that writes it would publish it with the
+  function it starts with. The edit is refused, and a note names the function.
 - An expression runs on a thread of its own, with the program to itself: no
   thread of the program is inside a region while it runs (it waits for the
   frame to end, as an edit does), so it may read and change what the program
@@ -779,7 +795,20 @@ next sync said `()`: the program silently differed from its files
 `live/const-again` as an eval's are. A constant new to the program, in an
 edit (sync or eval) that defines again a function it names, or one that calls
 it, is computed again once the edit lands: its `comptime` ran with the cell
-as it was, and it has no value of its own to keep. A `comptime` that panics fails its submission
+as it was, and it has no value of its own to keep. The first time it runs the
+functions the program has, as a call of a live function is a load of its cell
+and nothing more: when the edit mends a function that panics or never ends, and
+the constant calls it, the eval is refused, or runs on until it is interrupted,
+and a note names the functions the edit defines again and says to send them
+first (research round 71). Which constants of an edit are computed from what it
+defines again is looked at once it has landed, by a submission that computes
+nothing (`live/const-look`), which an interrupt finds nothing in to stop. Each submission that follows an edit waits for the
+program as the edit did (`follow-edit!`): when a thread stays inside its region,
+or waits there for the compiler to make a function left for later, the request
+takes the edits' turn and waits with the compiler free. What it was to compute
+is put back in the queue meanwhile, so what others land is computed with it.
+Until round 71 such a constant was given up, with the value it had, in any
+program whose region lasts longer than 250 ms. A `comptime` that panics fails its submission
 with Coil's compile error (Coil f9fbd08d): a constant sent again with a
 function whose code panics at compile time is not computed again, the reply
 says `(not-computed-again "…")`, and it stays marked, to be computed when it

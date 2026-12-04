@@ -8,6 +8,8 @@ across each of:
 - an edit that defines a function again;
 - one that lays a struct out anew, with a value of it to build again;
 - one that waits for a thread inside its region;
+- one that defines a function again, and a constant computed with another (research
+  round 71: once it has landed, nothing is left that an interrupt could stop);
 - an expression that ends at once, and one that never does;
 - a sync, whose form is sent again when asked (`retry`).
 
@@ -53,6 +55,7 @@ APP = """(module app)
 (defn held [] (-> i64) (.n (.cell box)))
 (defn f [] (-> i64) 0)
 (defn g [] (-> i64) 0)
+(defn total [(n i64)] (-> i64) (let [(mut t) 0] (for [i 0 n] (set! t (+ (load t) i))) (load t)))
 (defn* main [] (-> i64)
   (live/start-nrepl! "127.0.0.1" 0)
   (loop (live/steady (turn)) (nap 2))
@@ -160,6 +163,20 @@ def main() -> int:
 
             lands(0)  # the first has the session adopt the program's state
             sweep("an edit", define, defined, lands)
+
+            def with_constant(i: int) -> dict:
+                return dict(op="eval", code=f"(defn f [] (-> i64) {i + 1})\n(const Q{i} (comptime (total {i % 50})))", ns="app")
+
+            def both_there(i: int) -> bool:
+                n = i % 50
+                return value("(f)") == str(i + 1) and value(f"(+ 0 Q{i})") == str(n * (n - 1) // 2)
+
+            def both_land(i: int):
+                said = value(with_constant(i)["code"])
+                return True if "(redefined f)" in said and "not-computed" not in said and both_there(i) else said
+
+            sweep("an edit with a constant computed with what it leaves as it is", with_constant, both_there, both_land)
+            value("(defn f [] (-> i64) 0)")
 
             # each lays Box out at a size of its own
             def relayout(i: int) -> dict:

@@ -50,6 +50,7 @@
 (export commit
         commit-fix
         const-again
+        const-look
         consts-waiting
         files-say
         frees
@@ -59,6 +60,7 @@
         report-length
         start-nrepl!
         expression-printer
+        reaching
         expression-into
         show-text
         show-display
@@ -253,6 +255,13 @@
        (defer (rt/alone-end! took))
        ~body
        0)))
+
+;;; `(live/reaching NAME)`: the entry of a submission made only for Coil to say why
+;;; it gave the expression NAME no code, which it does of what an entry reaches. It
+;;; reaches NAME and never calls it, and it rejects the submission: nothing of it
+;;; is accepted whatever Coil says.
+(defn reaching [(name Code)] (-> Code)
+  `(if false (~name (primitive/cast (ptr StrBuf) 0)) 1))
 
 ;;; F, checked code of the program's, with each turn of each of its loops
 ;;; beginning where nREPL's interrupt stops an expression a client sent: a load
@@ -791,6 +800,12 @@
 ;;; submission that follows an edit sends (`constants-again-of!`).
 (defn const-again [(name Code)] (-> Code)
   (primitive/error "live/const-again is a top-level form of the submission that follows an edit"))
+
+;;; `(live/const-look NAME)`: the constant NAME, sent with an edit that defined others
+;;; again, is to be computed again when it is computed from one of those, which the
+;;; compiler says once the edit has landed (`lower-const-look!`).
+(defn const-look [(name Code)] (-> Code)
+  (primitive/error "live/const-look is a top-level form of the submission that follows an edit"))
 
 ;;; `(live/consts-waiting (MODULE NAME)…)`: the constants of other modules that are
 ;;; still to be computed again once this submission has landed (`live.rt/again-source`):
@@ -4736,6 +4751,11 @@
 (defn computes-mark [(key Code)] (-> Code)
   (primitive/syntax->datum (primitive/code-symbol (primitive/code-str "live--computes " (primitive/code-source key)))))
 
+;;; Whether R, a record of the program's globals and constants, is such a mark, and
+;;; names nothing the program has.
+(defn computes-mark? [(r Code)] (-> bool)
+  (starts-with (primitive/code-source (primitive/code-nth r 1)) "live--computes "))
+
 ;;; The live function or method KEY of MODULE is compiled again once this edit has
 ;;; landed: something in its code is computed at compile time with what the edit
 ;;; changes. It is a text in the submission that follows, `(live/const-again "KEY")`, as
@@ -4745,6 +4765,15 @@
   (primitive/code-list-push! (.updates l)
                              `(rt/const-again-later! ~(literal (primitive/code-source module))
                                                      ~(literal (primitive/code-str "\"" (primitive/code-source key) "\""))))
+  0)
+
+;;; The same, if what is computed in its code is computed from what this edit defines
+;;; again, which the submission that follows looks at (`lower-const-look!`).
+(defn function-look-later! [(l (ptr Lowering)) (module Code) (key Code)] (-> i64)
+  (set! (.handled l) (computes-key module key) 1)
+  (primitive/code-list-push! (.updates l)
+                             `(rt/const-look-later! ~(literal (primitive/code-source module))
+                                                    ~(literal (primitive/code-str "\"" (primitive/code-source key) "\""))))
   0)
 
 ;;; What is computed in the code of the live functions and methods RECORDS say
@@ -4809,7 +4838,7 @@
     (let [changed (changed-with l entries key)]
       (settled-text! l (primitive/code-str "\"" (primitive/code-source key) "\""))
       (when (> (primitive/code-count changed) 0)
-        (function-later! l (.module l) key)
+        (function-look-later! l (.module l) key)
         ; kept as a constant's mark is, under a name nothing has
         (let [mark (computes-mark key)]
           (records-put! (.roots l)
@@ -4822,6 +4851,17 @@
 ;;; Whether this submission has done KEY (`Lowering.handled`).
 (defn done? [(l (ptr Lowering)) (key (slice u8))] (-> bool)
   (match (get (load (.handled l)) key) (Some [_] true) (None [] false)))
+
+;;; The constant with KEY, its record KNOWN, is computed again once this edit has landed
+;;; if it is computed from one of CHANGED then, the compiler's names for what this edit
+;;; defines again: the submission that follows looks (`lower-const-look!`).
+(defn const-look-later! [(l (ptr Lowering)) (key (slice u8)) (known Code) (changed Code)] (-> i64)
+  (set! (.handled l) (primitive/code-str "again " key) 1)
+  (records-put! (.roots l) key `(~@(reload/rr-body known 0 4) (changed ~@changed)))
+  (primitive/code-list-push! (.updates l)
+                             `(rt/const-look-later! ~(literal (primitive/code-source (primitive/code-nth known 0)))
+                                                    ~(literal (primitive/code-source (primitive/code-nth known 1)))))
+  0)
 
 ;;; The constant with KEY, its record KNOWN, is computed again once this edit has
 ;;; landed, whatever it is then.
@@ -4975,10 +5015,7 @@
         (let [changed (if (computes? f) (changed-with l entries name) `())]
           (if (= (primitive/code-count changed) 0)
               (do (records-put! (.roots l) key known) 0)
-              (do
-                (const-later! l key known)
-                (records-put! (.roots l) key `(~@known (changed ~@changed)))
-                0))))))
+              (const-look-later! l key known changed))))))
 
 ;;; Whether the edit L lowers sends the constant NAME of MODULE itself.
 (defn const-sent? [(l (ptr Lowering)) (module Code) (name (slice u8))] (-> bool)
@@ -5250,7 +5287,7 @@
       (for [i 1 (primitive/code-count (.forms l))]
         (let [g (primitive/code-nth (.forms l) i)]
           (when (headed? g `live/const-again)
-            (match (again-of l entries (.module l) (primitive/code-nth g 1))
+            (match (again-of l entries (.module l) (primitive/code-nth g 1) true)
               (Some [a] (do (push! (mut pending) a) (set! own (+ (load own) 1)) 0))
               ; a function deleted since
               (None [] 0))
@@ -5260,7 +5297,7 @@
           (when (headed? g `live/consts-waiting)
             (for [k 1 (primitive/code-count g)]
               (let [c (primitive/code-nth g k)]
-                (match (again-of l entries (primitive/code-nth c 0) (primitive/code-nth c 1))
+                (match (again-of l entries (primitive/code-nth c 0) (primitive/code-nth c 1) true)
                   (Some [a] (do (push! (mut pending) a) 0))
                   (None [] 0))))
             0)))
@@ -5285,10 +5322,7 @@
                                                `(rt/const-again-later! ~(literal (primitive/code-source (.module l)))
                                                                        ~(literal (primitive/code-source (.written a)))))
                     0)
-                (not (computed-from-changed? l entries a))
-                  (do
-                    (records-put! (.roots l) (.key a) (if (.function a) `() `(~@(reload/rr-body (.known a) 0 4))))
-                    0)
+                (not (computed-from-changed? l entries a)) (not-changed! l a)
                 (.function a)
                   (do
                     (records-put! (.roots l) (.key a) `())
@@ -5301,6 +5335,29 @@
       0))
   0)
 
+;;; A is computed from nothing an edit changed: it is as it is to be.
+(defn not-changed! [(l (ptr Lowering)) (a Again)] (-> i64)
+  (records-put! (.roots l) (.key a) (if (.function a) `() `(~@(reload/rr-body (.known a) 0 4))))
+  0)
+
+;;; Lower F, `(live/const-look NAME)`: NAME is left to the submission after this one, to
+;;; be computed again, when it is computed from what the edit it was sent with defined
+;;; again, and is as it is to be otherwise. Nothing is computed here, so there is
+;;; nothing an interrupt could stop: the edit has landed, and what is left to
+;;; compute is known once this has (c8byii8r7ug, research round 71).
+(defn lower-const-look! [(l (ptr Lowering)) (entries (ptr Table)) (f Code)] (-> i64)
+  (match (again-of l entries (.module l) (primitive/code-nth f 1) false)
+    (None [] 0)
+    (Some [a]
+      (if (computed-from-changed? l entries a)
+          (do
+            (records-put! (.roots l) (.key a) (marked-stale (.known a)))
+            (primitive/code-list-push! (.updates l)
+                                       `(rt/const-again-later! ~(literal (primitive/code-source (.module l)))
+                                                               ~(literal (primitive/code-source (.written a)))))
+            0)
+          (not-changed! l a)))))
+
 ;;; What is to be computed again: the constant, or the live function or method whose
 ;;; code something is computed in (FUNCTION), NAME of its module, TARGET as the compiler
 ;;; names it and WRITTEN as the submission does; its record, KNOWN, under KEY; what is
@@ -5309,7 +5366,9 @@
 (defstruct Again
   [(target Code) (written Code) (name Code) (function bool) (key (slice u8)) (known Code) (from Code) (uncompiled bool)])
 
-(defn again-of [(l (ptr Lowering)) (entries (ptr Table)) (module Code) (written Code)] (-> (Option Again))
+;;; What the submission writes as WRITTEN of MODULE. FROM: whether what is computed from
+;;; it is asked too, which is a walk of its own.
+(defn again-of [(l (ptr Lowering)) (entries (ptr Table)) (module Code) (written Code) (from bool)] (-> (Option Again))
   (if (primitive/code-string? written)
       (let [name (primitive/syntax->datum (primitive/code-symbol (primitive/code-str written)))
             e (entry-of entries module name)
@@ -5320,7 +5379,7 @@
               (Some (Again :target (primitive/code-nth named 0) :written written :name name :function true
                            :key key
                            :known (records-get (.roots l) key)
-                           :from (dependents-through l entries `(~(primitive/code-nth named 0)) true)
+                           :from (if from (dependents-through l entries `(~(primitive/code-nth named 0)) true) `())
                            :uncompiled false)))))
       (let [key (primitive/code-str "const " (key-of module written))
             known (records-get (.roots l) key)
@@ -5329,7 +5388,7 @@
             (Some (Again :target target :written written :name written :function false
                          :key key
                          :known known
-                         :from (dependents-through l entries `(~target) true)
+                         :from (if from (dependents-through l entries `(~target) true) `())
                          :uncompiled (uncompiled-const? known)))
             (None)))))
 
@@ -5373,8 +5432,7 @@
       (let [changed (primitive/code-list-done others)
             now (records-get (.roots l) (.key a))]
         (when (and (> (primitive/code-count changed) 0) (not (stale-const? now)))
-          (const-later! l (.key a) now)
-          (records-put! (.roots l) (.key a) `(~@(reload/rr-body now 0 4) (changed ~@changed)))
+          (const-look-later! l (.key a) now changed)
           0))
       0)
     0))
@@ -7527,6 +7585,7 @@
               (migrate-form? f) (lower-migration! (mut l) f i)
               (or (files-say-form? f) (frees-form? f)) 0
               (headed? f `live/const-again) (lower-consts-again! (mut l) entries f)
+              (headed? f `live/const-look) (lower-const-look! (mut l) entries f)
               (headed? f `live/consts-waiting) 0
               (global-form? f) (lower-global! (mut l) entries f)
               (const-form? f) (lower-const! (mut l) entries f)
@@ -7928,7 +7987,7 @@
         out (primitive/code-list-new)]
     (for [i 0 (primitive/code-count roots)]
       (let [r (primitive/code-nth roots i)]
-        (when (and (entry? r) (same-text? (primitive/code-nth r 0) module))
+        (when (and (entry? r) (same-text? (primitive/code-nth r 0) module) (not (computes-mark? r)))
           (primitive/code-list-push! steps
                                      `(rt/walking-root! ~(type-text module (primitive/code-nth r 1))))
           (primitive/code-list-push! steps `(rt/repoint-root! ~(primitive/code-nth r 1)))

@@ -23,6 +23,10 @@
 
 (export publish-begin!
         const-again-later!
+        const-look-later!
+        again-looking?
+        again-put-back!
+        stood-aside-for-itself!
         const-settled!
         owed-again!
         owed-records
@@ -1652,6 +1656,12 @@
 (defn stood-aside? [] (-> bool)
   (.stood (aside)))
 
+;;; The calling thread waits for the program for a submission that lays nothing out anew,
+;;; whatever stood aside since it did.
+(defn stood-aside-for-itself! [] (-> i64)
+  (set! (.reshapes (aside)) false)
+  0)
+
 ;;; A submission is about to be compiled, which has not stood aside: one that
 ;;; does not compile never asks for the program, and what stood aside before it
 ;;; was another edit, which may be waiting still (an edit tried ahead of it).
@@ -1778,9 +1788,13 @@
 ;;; name, as a submission that follows it does (`again-source`), and what the
 ;;; edit said, which that submission's report goes on from (research round 26).
 ;;; SENDING: the names of the constants the submission `again-source` gave last
-;;; computes, which a refusal of it says were not (`again-failed!`).
+;;; computes, which a refusal of it says were not (`again-failed!`). LOOKS: for each
+;;; of NAMES, whether it is to be looked at first, as it may not be computed from what
+;;; the edit changed at all (`const-look-later!`). LOOKING: whether the submission
+;;; `again-source` gave last only looks.
 (defstruct Agains
-  [(ready bool) (modules (ArrayList (slice u8))) (names (ArrayList (slice u8))) (source StrBuf) (carried (slice u8))
+  [(ready bool) (modules (ArrayList (slice u8))) (names (ArrayList (slice u8))) (looks (ArrayList bool))
+   (looking bool) (source StrBuf) (carried (slice u8))
    (sending (ArrayList (slice u8)))
    ; the module SENDING's are of, and the constants left behind what computes
    ; them, until they are computed, defined again or deleted
@@ -1798,6 +1812,8 @@
     (unless (.ready a)
       (set! (.modules a) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
       (set! (.names a) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
+      (set! (.looks a) (ArrayList::new [bool] (alloc/malloc-allocator)))
+      (set! (.looking a) false)
       (set! (.source a) (StrBuf::new (alloc/malloc-allocator)))
       (set! (.carried a) "")
       (set! (.sending a) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
@@ -1812,17 +1828,45 @@
 (defn const-again-later! [(module (slice u8)) (name (slice u8))] (-> i64)
   ; an edit that moves values looks at its writes before it lands, and may be
   ; refused then
-  (if (.surveying (edit)) 0 (again-now! module name)))
+  (if (.surveying (edit)) 0 (again-now! module name false)))
 
-(defn again-now! [(module (slice u8)) (name (slice u8))] (-> i64)
+;;; The constant NAME of MODULE may be computed from what the landing edit defines
+;;; again: once the edit has landed, a submission looks, and nothing of the program's
+;;; runs in it. It is computed again in the one after that, if it is.
+(defn const-look-later! [(module (slice u8)) (name (slice u8))] (-> i64)
+  (if (.surveying (edit)) 0 (again-now! module name true)))
+
+;;; Whether the submission `again-source` gave last only looks (`const-look-later!`).
+(defn again-looking? [] (-> bool)
+  (.looking (agains-of-program)))
+
+;;; What the submission `again-source` gave last would compute is left to compute still:
+;;; it is sent again later, with what else there is by then, and SAID, the report it goes
+;;; on from, is the last again. Others may have landed and said theirs meanwhile.
+(defn again-put-back! [(said (slice u8))] (-> i64)
+  (let [a (agains-of-program)
+        module (.sending-module a)
+        looking (.looking a)]
+    (for [i 0 (len (.sending a))] (again-now! module (get (.sending a) i) looking))
+    (clear! (field a sending))
+    (set! (.carried a) "")
+    (primitive/store! (report-cell) (kept-text said))
+    0))
+
+(defn again-now! [(module (slice u8)) (name (slice u8)) (look bool)] (-> i64)
   (let [a (agains-of-program)
         (mut there) false]
     (const-settled! module name)
     (for [i 0 (len (.names a))]
-      (when (and (= (get (.modules a) i) module) (= (get (.names a) i) name)) (set! there true) 0))
+      (when (and (= (get (.modules a) i) module) (= (get (.names a) i) name))
+        (set! there true)
+        ; it is computed again whatever a look would say
+        (unless look (set! (mut (.looks a)) i false) 0)
+        0))
     (unless (load there)
       (push! (field a modules) (kept-text module))
       (push! (field a names) (kept-text name))
+      (push! (field a looks) look)
       0)
     0))
 
@@ -1857,7 +1901,7 @@
       (let [o (get (.owed a) (load i))]
         (if (or all (.late o))
             (let [module (kept-text (.module o)) name (kept-text (.name o))]
-              (again-now! module name)
+              (again-now! module name false)
               (alloc/free (alloc/malloc-allocator) module)
               (alloc/free (alloc/malloc-allocator) name))
             (do (set! i (+ (load i) 1)) 0))))
@@ -1897,36 +1941,44 @@
 
 ;;; The submission that follows the last edit and computes again what it left
 ;;; to, of one module, `(live/const-again NAME)` for each: "" when nothing is
-;;; left. What the edit said is kept, for that submission's report to go on
-;;; from.
+;;; left. What is to be looked at is sent first, `(live/const-look NAME)` for each, and
+;;; nothing else with it. What the edit said is kept, for that submission's report to
+;;; go on from.
 (defn again-source [] (-> (slice u8))
   (let [a (agains-of-program)
         (mut module) ""
         (mut kept-modules) (ArrayList::new [(slice u8)] (alloc/malloc-allocator))
-        (mut kept-names) (ArrayList::new [(slice u8)] (alloc/malloc-allocator))]
+        (mut kept-names) (ArrayList::new [(slice u8)] (alloc/malloc-allocator))
+        (mut kept-looks) (ArrayList::new [bool] (alloc/malloc-allocator))
+        (mut looking) false]
+    (for [i 0 (len (.looks a))]
+      (when (get (.looks a) i) (set! looking true) 0))
+    (set! (.looking a) (load looking))
     (free! (field a source))
     (set! (.source a) (StrBuf::new (alloc/malloc-allocator)))
     (clear! (field a sending))
     (for [i 0 (len (.modules a))]
       (let [m (get (.modules a) i)
-            n (get (.names a) i)]
-        (when (= (len (load module)) 0)
+            n (get (.names a) i)
+            look (get (.looks a) i)
+            goes (= look (load looking))]
+        (when (and goes (= (len (load module)) 0))
           (set! module m)
           (set! (.sending-module a) m)
           (push-str! (field a source) "(module ")
           (push-str! (field a source) m)
           (push-str! (field a source) ")\n")
           0)
-        (if (= m (load module))
+        (if (and goes (= m (load module)))
             (do
-              (push-str! (field a source) "(live/const-again ")
+              (push-str! (field a source) (if look "(live/const-look " "(live/const-again "))
               (push-str! (field a source) n)
               (push-str! (field a source) ")\n")
               (push! (field a sending) n)
               0)
-            (do (push! (mut kept-modules) m) (push! (mut kept-names) n) 0))))
+            (do (push! (mut kept-modules) m) (push! (mut kept-names) n) (push! (mut kept-looks) look) 0))))
     ; those of other modules, which one of this module's may be computed from
-    (when (> (len kept-names) 0)
+    (when (and (not (load looking)) (> (len kept-names) 0))
       (push-str! (field a source) "(live/consts-waiting")
       (for [i 0 (len kept-names)]
         (push-str! (field a source) " (")
@@ -1938,6 +1990,8 @@
       0)
     (free! (field a modules))
     (free! (field a names))
+    (free! (field a looks))
+    (set! (.looks a) (load kept-looks))
     (set! (.modules a) (load kept-modules))
     (set! (.names a) (load kept-names))
     (when (> (len (load module)) 0)
@@ -1981,6 +2035,7 @@
     (clear! (field a sending))
     (clear! (field a modules))
     (clear! (field a names))
+    (clear! (field a looks))
     (primitive/store! (report-cell) (finish! (mut out)))
     0))
 

@@ -114,6 +114,18 @@ CASES = [
     ("in a function of another module", [UTIL, "(defn r [] (-> i64) (comptime (util/kf 5)))", "(const C (comptime (util/q)))"], {},
      {"(r)": "15", "(util/q)": "15", "C": "15"}, "save",
      KF + "\n(defn q [] (-> i64) (comptime (kf 5)))", KF2 + "\n(defn q [] (-> i64) (comptime (kf 5)))"),
+    # a function that computed something and does not, as what it was computed from is laid
+    # out anew: its mark is no global, and was visited as one (research round 71)
+    ("a function that computes something no more, with a type and a global of it",
+     ['(import "coil.var" :use [var-static])', "(defn rd [(i i64)] (-> i64) (+ i (comptime (let [(mut h) (P :a 1 :b 2)] (base (mut h))))))",
+      "(def gl (var-static P (P :a 31 :b 32)))", "(defn mix [(i i64)] (-> i64) (sum (mk2 i)))", "(const K (comptime (kf 5)))",
+      "(const C3 (comptime (mix 4)))", "(defn mk [(i i64)] (-> P) (P :a (+ i 1) :b (+ i K)))",
+      "(defn base [(p (ptr P))] (-> i64) (+ 500 (+ (* 10 (.a p)) (.b p))))", "(defstruct P [(a i64) (b i64)])",
+      "(const C1 (comptime (let [(mut h) (P :a 1 :b 2)] (base (mut h)))))", "(defn mk2 [(i i64)] (-> P) (mk (+ i 10)))", "(const C2 (+ C1 1))",
+      KF, "(defn sum [(p P)] (-> i64) (+ (* 100 (.a p)) (.b p)))"],
+     {"(const K (comptime (kf 5)))": "(const K (comptime (kf 6)))", "(defstruct P [(a i64) (b i64)])": "(defstruct P [(a i64) (b i64) (c i64 :default 5)])",
+      "(defn rd [(i i64)] (-> i64) (+ i (comptime (let [(mut h) (P :a 1 :b 2)] (base (mut h))))))": "(defn rd [(i i64)] (-> i64) (+ i (+ C2 C3)))"},
+     {"K": "12", "C3": "1526", "(rd 1)": "2040"}, "save"),
     ("a type's size through a function", ["(defstruct P [(a i64)])", "(defn size [] (-> i64) (cast i64 (sizeof P)))", "(const C (comptime (size)))"],
      {"(defstruct P [(a i64)])": "(defstruct P [(a i64) (b i64 :default 0)])"}, {"C": "16"}, "save"),
 ]

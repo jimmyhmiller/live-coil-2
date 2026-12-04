@@ -722,12 +722,26 @@
 ;;; The imports are the code before AT.
 (defstruct Leading [(at i64) (line i64) (column i64)])
 
-;;; CODE as `import` forms and then one expression to run, the imports for the
-;;; expression's own use; or none, when CODE is one form, or its forms are
-;;; anything else.
-(defn leading-imports [(a (dyn Allocator)) (code (slice u8))] (-> (Option Leading))
+;;; What the code of an eval is (SPEC.md A3): no form at all, only comments; an
+;;; edit, which is definitions, landing together; one expression to run;
+;;; `import` forms and then one expression, the imports for its own use; or
+;;; COUNT forms of which the first, from LO to HI, is no definition, which is
+;;; none of those.
+(defsum Sent
+  (Nothing [])
+  (Edit [])
+  (Expression [])
+  (After [(leading Leading)])
+  (Several [(lo i64) (hi i64) (count i64)]))
+
+;;; What CODE is. Code Coil's reader refuses is sent as an edit is, with nothing
+;;; of live's around it: Coil says what is wrong where it was written, and a `)`
+;;; too many closes nothing of live's.
+(defn sent-of [(a (dyn Allocator)) (code (slice u8))] (-> Sent)
   (match (files/read-forms a code)
-    (files/Unreadable [message line column] (do (alloc/free a message) (None)))
+    (files/Unreadable [message line column]
+      (do (alloc/free a message)
+          (Edit)))
     (files/Readable [read]
       (let [(mut forms) read
             n (len forms)
@@ -739,14 +753,158 @@
               (set! imports false)
               0)))
         (let [answer
-                (if (load imports)
-                    (let [last (get forms (- n 1))]
-                      (if (definition? (subslice code (.lo last) (.hi last)))
-                          (None)
-                          (Some (Leading :at (.lo last) :line (.line last) :column (.column last)))))
-                    (None))]
+                (if (= n 0)
+                    (Nothing)
+                    (let [first (get forms 0)
+                          last (get forms (- n 1))]
+                      (cond (and (load imports)
+                                 (not (definition? (subslice code (.lo last) (.hi last)))))
+                              (After (Leading :at (.lo last) :line (.line last) :column (.column last)))
+                            (definition? (subslice code (.lo first) (.hi first))) (Edit)
+                            (= n 1) (Expression)
+                            :else (Several (.lo first) (.hi first) n))))]
           (files/free-forms! a (mut forms))
           answer)))))
+
+;;; The first line of TEXT, a form as it was sent, as a sentence names it. Owned
+;;; by A.
+(defn named-form [(a (dyn Allocator)) (text (slice u8))] (-> (slice u8))
+  (let [(mut end) 0]
+    (loop (if (or (>= (load end) (len text))
+                  (= (cast i64 (get text (load end))) 10))
+              (break)
+              (set! end (+ (load end) 1))))
+    (text3 a "`" (subslice text 0 (load end)) (if (< (load end) (len text)) " …`" "`"))))
+
+;;; Why code that is COUNT forms, the first of them TEXT and no definition, is
+;;; refused. Owned by A.
+(defn several-why [(a (dyn Allocator)) (text (slice u8)) (count i64)] (-> (slice u8))
+  (let [(mut why) (StrBuf::new a)
+        named (named-form a text)]
+    (push-str! (mut why) "live: an eval is definitions, which land together, or one expression, which runs. This one is ")
+    (push-i64! (mut why) count)
+    (push-str! (mut why) " forms, and the first, ")
+    (push-str! (mut why) named)
+    (push-str! (mut why) ", is not a definition. Nothing of it was run or defined. Send each expression by itself, or several as one `(do …)`, and definitions in an eval of their own\n")
+    (alloc/free a named)
+    (finish! (mut why))))
+
+;;; What the client of an edit that did not compile is told besides Coil's
+;;; diagnostic, when that is about a form of CODE whose head names no kind of
+;;; definition: it may be an expression. AT is the byte of CODE the diagnostic
+;;; is at. "" when it is about anything else. Owned by A.
+(defn stray-why [(a (dyn Allocator)) (code (slice u8)) (at i64)] (-> (slice u8))
+  (match (files/read-forms a code)
+    (files/Unreadable [message line column]
+      (do (alloc/free a message)
+          (text3 a "" "" "")))
+    (files/Readable [read]
+      (let [(mut forms) read
+            (mut why) (StrBuf::new a)]
+        (for [i 0 (len forms)]
+          (let [f (get forms i)
+                text (subslice code (.lo f) (.hi f))]
+            (when (and (>= at (.lo f)) (and (< at (.hi f)) (not (definition? text))))
+              (let [named (named-form a text)]
+                (push-str! (mut why) "live: ")
+                (push-str! (mut why) named)
+                (push-str! (mut why) " was sent with definitions, so it was taken as a call of a macro that defines something. If it is an expression to run, send it by itself, after the definitions. Nothing of this eval was defined\n")
+                (alloc/free a named)
+                0)
+              0)))
+        (files/free-forms! a (mut forms))
+        (finish! (mut why))))))
+
+;;; The functions of NS that the program has and CODE defines again, as a sentence
+;;; names them: those it has code for when RUN, and those it has none for, as they
+;;; exist only while compiling, otherwise. "" when there are none, or when nothing but
+;;; them is in CODE and OTHERS asks for something else. Owned by A.
+(defn defined-again [(s (ptr Server))
+                     (a (dyn Allocator))
+                     (ns (slice u8))
+                     (code (slice u8))
+                     (run bool)
+                     (others bool)] (-> (slice u8))
+  (match (files/read-forms a code)
+    (files/Unreadable [message line column]
+      (do (alloc/free a message)
+          (text3 a "" "" "")))
+    (files/Readable [read]
+      (let [(mut forms) read
+            (mut names) (StrBuf::new a)
+            (mut count) 0
+            env (jit/jit-env-current (field s session))]
+        (for [i 0 (len forms)]
+          (let [f (get forms i)
+                name (text3 a ns "." (.key f))]
+            (when (and (= (head-of (subslice code (.lo f) (.hi f))) "defn")
+                       (and (jit/jit-env-defines? (field s session) env name)
+                            (= run (!= (primitive/cast i64 (jit/jit-symbol-address (field s session) name)) 0))))
+              (push-str! (mut names) (if (= (load count) 0) "`" ", `"))
+              (push-str! (mut names) (.key f))
+              (push-str! (mut names) "`")
+              (set! count (+ (load count) 1))
+              0)
+            (alloc/free a name)))
+        (when (and others (= (load count) (len forms)))
+          (free! (mut names))
+          (set! names (StrBuf::new a))
+          0)
+        (jit/jit-env-release! (field s session) env)
+        (files/free-forms! a (mut forms))
+        (finish! (mut names))))))
+
+;;; BEFORE, NAMES and AFTER, or "" when NAMES is, which is freed. Owned by A.
+(defn naming [(a (dyn Allocator)) (before (slice u8)) (names (slice u8)) (after (slice u8))] (-> (slice u8))
+  (let [said (if (= (len names) 0) (text3 a "" "" "") (text3 a before names after))]
+    (alloc/free a names)
+    said))
+
+;;; What the client of an edit of NS is told besides Coil's diagnostic, when Coil
+;;; refused it as it reaches what exists only while compiling, and that is a
+;;; function the program has and CODE defines again: its cell was never published,
+;;; as it holds such a function, and an edit that gives it another would publish
+;;; both (live-coil-factory-bugs, round 71). "" when it is CODE's own mistake.
+(defn only-compiled-why [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8)) (code (slice u8))] (-> (slice u8))
+  (naming a
+          "live: the program has "
+          (defined-again s a ns code false false)
+          ", which this edit defines again, only while compiling, as it uses Code or calls what does. live cannot give a running program another function in place of such a one, whatever the new one does. Give the new one another name, or start the program again with it\n"))
+
+;;; What the client of an edit of NS is told besides Coil's diagnostic, when what
+;;; CODE computes at compile time did not end: until an edit has landed, that runs
+;;; the functions the program has, and one of those CODE defines again may be what
+;;; panicked, or ran on (research round 71). "" when it defines none again, or
+;;; nothing else.
+(defn ran-as-it-was-why [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8)) (code (slice u8))] (-> (slice u8))
+  (naming a
+          "live: what an edit computes at compile time runs the functions the program has, until the edit has landed. This one defines "
+          (defined-again s a ns code true true)
+          " again, so what did not end may be that function as it was. Send it by itself first, and then the rest\n"))
+
+;;; Whether the session's last submission failed in code it ran at compile time, or
+;;; was cancelled as the program's own ran on there.
+(defn failed-computing? [(s (ptr Server))] (-> bool)
+  (let [text (jit/jit-diagnostic (field s session))]
+    (or (match (find text "error: code run at compile time ") (Some [_] true) (None [] false))
+        (ran-on? s))))
+
+;;; What the client of the edit of NS that Coil just refused is told besides its
+;;; diagnostic (`stray-why`, `only-compiled-why`, `ran-as-it-was-why`): its code, CODE, begins at
+;;; OFFSET in its submission.
+(defn stray-in-edit [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8)) (code (slice u8)) (offset i64)] (-> (slice u8))
+  (cond (failed-computing? s) (ran-as-it-was-why s a ns code)
+        (match (find (jit/jit-diagnostic (field s session)) "so it exists only while compiling and cannot run")
+          (Some [_] true)
+          (None [] false))
+          (only-compiled-why s a ns code)
+        :else
+          (let [(mut at) -1]
+            (for [d 0 (jit/jit-diagnostic-count (field s session))]
+              (when (and (< (load at) 0) (jit/jit-diagnostic-error? (field s session) d))
+                (set! at (- (jit/jit-diagnostic-offset (field s session) d) offset))
+                0))
+            (stray-why a code (load at)))))
 
 ;;; ORIGIN, where some code is written, moved on to where its byte at LINE and
 ;;; COLUMN (from 1, within the code) is.
@@ -1037,15 +1195,22 @@
 ;;; serves, if any: an interrupt of the request cancels it. Called with the
 ;;; server's lock held, on the thread that submits, right before it does.
 (defn submitting! [(s (ptr Server))] (-> i64)
+  (submitting-for! s true))
+
+;;; `submitting!`, of a submission an interrupt finds nothing in to stop unless it is
+;;; STOPPABLE: the edit it follows has landed, and it only looks at what is left to
+;;; compute (`live.rt/again-looking?`), with live's own code and none of the
+;;; program's. An interrupt then is answered as one of an edit that has landed.
+(defn submitting-for! [(s (ptr Server)) (stoppable bool)] (-> i64)
   (let [self (thread/current-id)
-        (mut k) (Compiling :active true
+        (mut k) (Compiling :active stoppable
                            :ticket (jit/jit-next-ticket (field s session))
                            :connection (primitive/cast (ptr Connection) 0)
                            :id "" :session "")]
     (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
     (for [i 0 (len (.askers s))]
       (let [asker (get (.askers s) i)]
-        (when (= (.thread asker) self)
+        (when (and stoppable (= (.thread asker) self))
           (set! (.connection k) (.connection asker))
           (set! (.id k) (.id asker))
           (set! (.session k) (.session asker))
@@ -1080,6 +1245,13 @@
 (defn goes-on! [(s (ptr Server))] (-> i64)
   (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
   (landed-locked! s false)
+  (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock))))
+
+;;; The request this thread serves is done, but for its answer: an interrupt of it finds
+;;; nothing to stop.
+(defn is-over! [(s (ptr Server))] (-> i64)
+  (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
+  (landed-locked! s true)
   (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock))))
 
 ;;; The submission `submitting!` announced has been compiled, landed or not:
@@ -1617,7 +1789,10 @@
                   refused (copy (rt/refusal))
                   stranded (copy (rt/stranded-why))
                   old-code (copy (.old-code s))
-                  :else (with-compile-time-why (alloc/malloc-allocator) (jit/jit-diagnostic (field s session))))]
+                  :else (with-compile-time-why (alloc/malloc-allocator) (jit/jit-diagnostic (field s session))))
+        stray (cond (or (= status 0) (or refused (or old-code (!= kind 0)))) (copy "")
+                    cancelled (if (failed-computing? s) (ran-as-it-was-why s a ns code) (copy ""))
+                    :else (stray-in-edit s a ns code offset))]
     ; The edit's migrations run with the session free for the next client, and
     ; the next edit's turn come: one that waits on a paused function waits for
     ; an edit only another client can send.
@@ -1629,7 +1804,7 @@
     (rt/land! (= status 0))
     (take-session! s)
     (set! (.followed s) "")
-    (when (= status 0) (follow-edit! s a) 0)
+    (when (= status 0) (follow-edit! s a false) 0)
     (when (= status 0) (reclaim! s) 0)
     (free! (mut places))
     (alloc/free a source)
@@ -1641,7 +1816,10 @@
       (drifted! s a ns code)
       (when (.adopted s) (write-status! s a) 0)
       0)
-    (cond cancelled (interrupted! c id session why)
+    (cond cancelled
+            (do
+              (when (> (len stray) 0) (note! c id session stray) 0)
+              (interrupted! c id session why))
           (and (.fixing s) (!= status 0) (= kind 2)) 0
           ; with what the migrations left of maps they were to build again
           (= status 0) (answer! c id session ns (rt/with-stale-keys (if (> (len (.followed s)) 0) (.followed s) report)))
@@ -1653,7 +1831,11 @@
           ; live's transform refuses an edit that has to say how values are
           ; built (`needs-migration`)
           (= kind 3) (refuse! c id session "needs-migration" why)
-          :else (refuse! c id session "does-not-compile" why))
+          :else
+            (do
+              (when (> (len stray) 0) (note! c id session stray) 0)
+              (refuse! c id session "does-not-compile" why)))
+    (alloc/free a stray)
     (alloc/free a report)
     (alloc/free a why)
     ; an edit tried ahead of one that waits, which does more than define
@@ -1675,37 +1857,103 @@
 ;;; what it left to (`live.rt/again-source`): a constant computed at compile
 ;;; time by calling a function the edit defined again, now that the function's
 ;;; cell holds what the edit gave it (research round 26). The last one's
-;;; report, which goes on from the edit's, is kept for the reply. Called with
-;;; the server's lock held.
-(defn follow-edit! [(s (ptr Server)) (a (dyn Allocator))] (-> i64)
-  (loop
-    (let [text (rt/again-source)]
-      (if (= (len text) 0)
-          (break)
-          (let [status (do
-                         ; it is live's own: no place the last compile said
-                         (let [(mut none) (ArrayList::new [Place] a)]
-                           (place! s (mut none))
-                           (free! (mut none)))
-                         (submitting! s)
-                         (let [status (edit/compile! (field s session) a text)]
-                           (submitted! s false)
-                           status))]
-            (rt/land! (= status 0))
-            (if (= status 0)
-                (do (set! (.followed s) (copy (rt/last-report))) 0)
-                (do
-                  ; the edit has landed: its reply says what was not computed
-                  (let [late (and (.interrupted s) (or (rt/interrupted-landing?) (not (ran-on? s))))
-                        why (if (rt/interrupted-landing?)
-                                (copy (rt/compile-time-why))
-                                (with-compile-time-why a (jit/jit-diagnostic (field s session))))]
-                    (rt/again-failed! why late)
-                    (alloc/free a why))
-                  (set! (.followed s) (copy (rt/last-report)))
-                  (break)))
-            0))))
-  0)
+;;; report, which goes on from the edit's, is kept for the reply.
+;;;
+;;; Each lands as an edit does (`compile-edit!`): what is left for later is compiled
+;;; first when it is to be, and when the program cannot be had soon, as a thread
+;;; stays inside its region or waits there for the compiler, this waits for it with the
+;;; session free. What others land meanwhile may leave more to compute, or less: what
+;;; was sent is put back, and the submission is made again (research round 71). TURN:
+;;; whether the request has the edits' turn; it is taken for the wait otherwise.
+;;; Called with the server's lock held, and answers with it held.
+(defn follow-edit! [(s (ptr Server)) (a (dyn Allocator)) (turn bool)] (-> i64)
+  (let [(mut took) false
+        (mut went-on) false
+        (mut reserved) false
+        (mut tries) 0]
+    (loop
+      (let [text (rt/again-source)]
+        (when (= (len text) 0) (break))
+        (let [said (copy (rt/last-report))
+              status (do
+                       ; it is live's own: no place the last compile said
+                       (let [(mut none) (ArrayList::new [Place] a)]
+                         (place! s (mut none))
+                         (free! (mut none)))
+                       (rt/wanted-first?)
+                       (submitting-for! s (not (rt/again-looking?)))
+                       (let [status (edit/compile! (field s session) a text)]
+                         (submitted! s false)
+                         status))
+              first (and (!= status 0) (rt/wanted-first?))
+              aside (and (!= status 0) (rt/stood-aside?))
+              (mut again) true]
+          (rt/land! (= status 0))
+          (when (and (!= status 0) (load reserved)) (rt/release-reserved!) 0)
+          (set! reserved false)
+          (cond (= status 0) (do (set! (.followed s) (copy (rt/last-report))) 0)
+                (.interrupted s)
+                  (do (follow-failed! s a) (set! again false) 0)
+                (and first (< (load tries) 4))
+                  (do
+                    (set! tries (+ (load tries) 1))
+                    (rt/again-put-back! said)
+                    (compile-all-left! s a)
+                    (rt/again-put-back! said)
+                    0)
+                (and aside (.fixing s))
+                  ; another edit has the turn, and waits for the program itself
+                  (do
+                    (rt/again-failed! "live: it could not be computed as the edit landed ahead of another, which waits for a thread of the program: it is computed by the next sync, or when it is sent again" true)
+                    (set! (.followed s) (copy (rt/last-report)))
+                    (set! again false)
+                    0)
+                aside
+                  (do
+                    (rt/again-put-back! said)
+                    ; an interrupt of the request stops the wait
+                    (goes-on! s)
+                    (set! went-on true)
+                    (let [mine (if (or turn (load took))
+                                   true
+                                   (do
+                                     (leave-session! s)
+                                     (let [mine (take-turn! s)]
+                                       (take-session! s)
+                                       (set! took mine)
+                                       mine)))]
+                      (editing-asker! s)
+                      (rt/stood-aside-for-itself!)
+                      (if mine
+                          (match (wait-for-program! s)
+                            (rt/Had [] (do (set! reserved true) 0))
+                            (rt/Split [name] (do (alloc/free (alloc/malloc-allocator) name) (rt/no-split! true) 0))
+                            (rt/GaveUp [] (do (given-up! s) (set! again false) 0)))
+                          ; interrupted as it waited for the turn
+                          (do (given-up! s) (set! again false) 0))
+                      (set! (.editing s) (primitive/cast (ptr Connection) 0))
+                      (rt/again-put-back! said)
+                      (unless (load again) (follow-failed! s a) 0)
+                      0))
+                :else (do (follow-failed! s a) (set! again false) 0))
+          (alloc/free (alloc/malloc-allocator) said)
+          (unless (load again) (break)))))
+    (when (load reserved) (rt/release-reserved!) 0)
+    (when (load took) (give-turn! s) 0)
+    (when (load went-on) (is-over! s) 0)
+    0))
+
+;;; What followed an edit did not compile, or was stopped: the edit has landed, and its
+;;; reply says what was not computed.
+(defn follow-failed! [(s (ptr Server)) (a (dyn Allocator))] (-> i64)
+  (let [late (and (.interrupted s) (or (rt/interrupted-landing?) (not (ran-on? s))))
+        why (if (rt/interrupted-landing?)
+                (copy (rt/compile-time-why))
+                (with-compile-time-why a (jit/jit-diagnostic (field s session))))]
+    (rt/again-failed! why late)
+    (alloc/free a why)
+    (set! (.followed s) (copy (rt/last-report)))
+    0))
 
 ;;; Land CODE, an edit of NS, ahead of an edit that waits for a thread parked
 ;;; on a paused function, when all it does is define paused functions again
@@ -1776,8 +2024,8 @@
 ;;; Compile, in the module NS, an expression's submission: IMPORTS, the
 ;;; expression's own, then RETIRED, then HEAD, CODE and TAIL, each on lines of
 ;;; their own, which make one form. IMPORTS-ORIGIN and ORIGIN are where IMPORTS
-;;; and CODE are written, so Coil's diagnostics name their file and line.
-;;; Called with the server's lock held.
+;;; and CODE are written, so Coil's diagnostics name their file and line. ENTRY is
+;;; the submission's, or "" for none. Called with the server's lock held.
 (defn compile-expression! [(s (ptr Server))
                            (a (dyn Allocator))
                            (ns (slice u8))
@@ -1787,7 +2035,8 @@
                            (head (slice u8))
                            (code (slice u8))
                            (tail (slice u8))
-                           (origin Origin)] (-> Compiled)
+                           (origin Origin)
+                           (entry (slice u8))] (-> Compiled)
   (let [(mut source) (StrBuf::new a)]
     (push-str! (mut source) "(module ")
     (push-str! (mut source) ns)
@@ -1815,7 +2064,9 @@
         (let [status (do
                        (place! s (mut places))
                        (submitting! s)
-                       (let [status (jit/jit-compile! (field s session) (str (load source)))]
+                       (let [status (if (= (len entry) 0)
+                                        (jit/jit-compile! (field s session) (str (load source)))
+                                        (jit/jit-compile-with-entry! (field s session) (str (load source)) entry))]
                          (submitted! s false)
                          status))
               (mut in-code) false]
@@ -1841,37 +2092,128 @@
     (push-i64! (mut name) (.expressions s))
     (finish! (mut name))))
 
-;;; The session's diagnostic for the expression NAME of the module NS, without
-;;; the name of the function live compiled it as, which the client never wrote
-;;; (`in 'NS.NAME': `). Owned by A.
-(defn expression-diagnostic [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8)) (name (slice u8))]
-  (-> (slice u8))
-  (let [text (jit/jit-diagnostic (field s session))
-        wrapper (text3 a "in '" ns ".")
-        whole (text3 a wrapper name "': ")
-        (mut out) (StrBuf::new a)
+;;; TEXT with each FROM in it replaced by TO. Owned by A.
+(defn replaced [(a (dyn Allocator)) (text (slice u8)) (from (slice u8)) (to (slice u8))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)
         (mut i) 0]
     (loop
       (when (>= (load i) (len text)) (break))
-      (if (and (<= (+ (load i) (len whole)) (len text))
-               (= (subslice text (load i) (+ (load i) (len whole))) whole))
-          (set! i (+ (load i) (len whole)))
-          (do
-            (push-str! (mut out) (subslice text (load i) (+ (load i) 1)))
-            (set! i (+ (load i) 1)))))
-    (alloc/free a wrapper)
-    (alloc/free a whole)
+      (if (and (<= (+ (load i) (len from)) (len text))
+               (= (subslice text (load i) (+ (load i) (len from))) from))
+          (do (push-str! (mut out) to)
+              (set! i (+ (load i) (len from))))
+          (do (push-str! (mut out) (subslice text (load i) (+ (load i) 1)))
+              (set! i (+ (load i) 1)))))
     (finish! (mut out))))
 
-;;; Where the session put the expression NAME of the module NS.
+;;; The session's diagnostic for the expression NAME of the module NS, without
+;;; the name of the function live compiled it as, which the client never wrote
+;;; (`in 'NS.NAME': `). When an error of it is IN-CODE, in the expression's own
+;;; code, that is why the value has no type, and live's own report that it has
+;;; none, at what live wrote around it, is left out. Owned by A.
+(defn expression-diagnostic [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8)) (name (slice u8)) (in-code bool)]
+  (-> (slice u8))
+  (let [(mut text) (StrBuf::new a)
+        (mut left-out) false
+        wrapper (text3 a "in '" ns ".")
+        whole (text3 a wrapper name "': ")]
+    (when in-code
+      (for [d 0 (jit/jit-diagnostic-count (field s session))]
+        (let [one (jit/jit-diagnostic-text (field s session) d)]
+          (match (find one "live: the checker inferred no type for this value")
+            (Some [_] (set! left-out true))
+            (None []
+              (do (when (> (len (str (load text))) 0) (push-str! (mut text) "\n") 0)
+                  (push-str! (mut text) one)
+                  0)))))
+      0)
+    (let [said (replaced a
+                         (if (load left-out) (str (load text)) (jit/jit-diagnostic (field s session)))
+                         whole
+                         "")]
+      (free! (mut text))
+      (alloc/free a wrapper)
+      (alloc/free a whole)
+      said)))
+
+;;; Where the session put the expression NAME of the module NS, or null: it gives no
+;;; code to what uses Code, which exists only while compiling
+;;; (`no-code-why`).
 (defn expression-address [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8)) (name (slice u8))]
   (-> (ptr i8))
   (let [qualified (text3 a ns "." name)
         address (jit/jit-symbol-address (field s session) qualified)]
     (alloc/free a qualified)
-    (when (= (primitive/cast i64 address) 0)
-      (panic "live.nrepl: an expression the session compiled has no address"))
     address))
+
+;;; Why the session gave CODE, an expression of the module NS, no code, though it
+;;; compiled: it uses Code, or calls a function that does, and nothing that runs
+;;; may. Coil says so of what a submission's entry reaches, and an expression's
+;;; submission has no entry: this submits it again with one that reaches it
+;;; (`live/reaching`), and is always rejected, for what Coil says of it. NAME is
+;;; what it is called in that, between BEFORE and AFTER, and TAIL follows CODE, as
+;;; in the submission that got no code. Owned by A. Called with the server's lock
+;;; held.
+(defn no-code-why [(s (ptr Server))
+                   (a (dyn Allocator))
+                   (ns (slice u8))
+                   (name (slice u8))
+                   (imports (slice u8))
+                   (imports-origin Origin)
+                   (code (slice u8))
+                   (origin Origin)
+                   (before (slice u8))
+                   (after (slice u8))
+                   (tail (slice u8))] (-> (slice u8))
+  (let [head (text3 a before name after)
+        entry (text3 a "(live/reaching " name ")")
+        compiled (compile-expression! s a ns imports imports-origin "" head code tail origin entry)]
+    (alloc/free a entry)
+    (alloc/free a head)
+    (let [whole (jit/jit-diagnostic (field s session))
+          ; where it is, is the entry, which the client never wrote
+          said (match (find whole "\n  -->")
+                 (Some [at] (subslice whole 0 at))
+                 (None [] whole))
+          reaches (text3 a "the entry reaches '" ns ".")
+          itself (text3 a reaches name "', which")
+          once (replaced a said itself "the expression")
+          ; the entry ran, and rejected the submission: Coil has nothing to say
+          unsaid (or (= (.status compiled) 0)
+                     (match (find whole "the transaction entry rejected the candidate")
+                       (Some [_] true)
+                       (None [] false)))
+          why (if unsaid
+                  (text3 a "live: the compiler gave this expression no code, and does not say why, so it cannot run. This is a fault of live or of the compiler" "" "")
+                  (replaced a once "the entry reaches" "the expression reaches"))]
+      (alloc/free a reaches)
+      (alloc/free a itself)
+      (alloc/free a once)
+      why)))
+
+;;; Refuse CODE, an expression of the module NS, which the session gave no code
+;;; (`no-code-why`).
+(defn no-code! [(c (ptr Connection))
+                (id (slice u8))
+                (session (slice u8))
+                (ns (slice u8))
+                (imports (slice u8))
+                (imports-origin Origin)
+                (code (slice u8))
+                (origin Origin)
+                (before (slice u8))
+                (after (slice u8))
+                (tail (slice u8))] (-> i64)
+  (let [s (server)
+        a (alloc/malloc-allocator)
+        name (expression-name! s a)
+        why (no-code-why s a ns name imports imports-origin code origin before after tail)]
+    (if (.interrupted s)
+        (interrupted! c id session why)
+        (refuse! c id session "does-not-compile" why))
+    (alloc/free a why)
+    (alloc/free a name)
+    0))
 
 ;;; What follows an expression's code when it runs with the printer PRINTER:
 ;;; the list length it prints, PRINT-LENGTH, bound to `live--length`, and the
@@ -1884,6 +2226,61 @@
     (push-str! (mut tail) printer)
     (push-str! (mut tail) " 0))")
     (finish! (mut tail))))
+
+;;; `evaluate!`, once PRINTER, the source of the printer of CODE's value, is made:
+;;; compile CODE with it, and run it.
+(defn evaluate-printed! [(c (ptr Connection))
+                         (id (slice u8))
+                         (session (slice u8))
+                         (ns (slice u8))
+                         (imports (slice u8))
+                         (imports-origin Origin)
+                         (code (slice u8))
+                         (origin Origin)
+                         (print-length i64)
+                         (printer (slice u8))] (-> i64)
+  (let [s (server)
+        a (alloc/malloc-allocator)
+        printed (expression-name! s a)
+        into "(live/expression-into "
+        after-name " live--out\n(let [live--v"
+        head (text3 a into printed after-name)
+        tail (printer-tail! a print-length printer)
+        compiled (compile-expression! s a ns imports imports-origin "" head code tail origin "")]
+    (alloc/free a head)
+    (cond (and (!= (.status compiled) 0) (.interrupted s))
+            (let [why (expression-diagnostic s a ns printed false)]
+              (interrupted! c id session why)
+              (alloc/free a why)
+              0)
+          (and (!= (.status compiled) 0) (.in-code compiled))
+            ; what Coil finds only after the check, in the expression
+            ; itself, which the printer's subject was checked for and
+            ; not compiled further: the expression's mistake
+            (let [why (expression-diagnostic s a ns printed false)]
+              (refuse! c id session "does-not-compile" why)
+              (alloc/free a why)
+              0)
+          (!= (.status compiled) 0)
+            ; it checked: what failed is past the check, in what live
+            ; made to print it or in Coil's publishing it (a symbol an
+            ; extern names that no library has, research round 38c)
+            (let [why (text3 a "live: the expression checks, but compiling it to run, with the printer live made for its value, did not succeed:\n"
+                             (jit/jit-diagnostic (field s session)) "")]
+              (refuse! c id session "does-not-compile" why)
+              (alloc/free a why)
+              0)
+          :else
+            (let [runs (expression-address s a ns printed)]
+              (if (= (primitive/cast i64 runs) 0)
+                  (do
+                    (push! (mut (.finished s)) (copy ns))
+                    (push! (mut (.finished s)) (copy printed))
+                    (no-code! c id session ns imports imports-origin code origin into after-name tail))
+                  (run! c id session ns printed runs))))
+    (alloc/free a tail)
+    (alloc/free a printed)
+    0))
 
 ;;; An expression: CODE is compiled in the module NS as a function of its own,
 ;;; which then runs and answers its value. ORIGIN is where CODE is written. The
@@ -1909,11 +2306,11 @@
         retired (retirements s a ns)
         subject (expression-name! s a)
         head (text3 a "(live/expression-printer " subject "")
-        status (do (forget-interrupted! s)
-                   (.status (compile-expression! s a ns imports imports-origin retired head code "" origin)))]
+        checked (do (forget-interrupted! s)
+                    (compile-expression! s a ns imports imports-origin retired head code "" origin ""))]
     (alloc/free a head)
-    (if (!= status 0)
-        (let [why (expression-diagnostic s a ns subject)]
+    (if (!= (.status checked) 0)
+        (let [why (expression-diagnostic s a ns subject (.in-code checked))]
           ; its client interrupted it as it compiled
           (if (.interrupted s)
               (interrupted! c id session why)
@@ -1929,45 +2326,20 @@
               (note! c id session said)
               (alloc/free a said))
             0)
-          ; it only writes the printer's source: it reads nothing of the
-          ; program, so it runs here
-          (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr StrBuf)] i64)
-                                              (expression-address s a ns subject))
-                              (mut printer))
           (push! (mut (.finished s)) (copy ns))
           (push! (mut (.finished s)) (copy subject))
-          (let [printed (expression-name! s a)
-                head (text3 a "(live/expression-into " printed " live--out\n(let [live--v")
-                tail (printer-tail! a print-length (str (load printer)))
-                compiled (compile-expression! s a ns imports imports-origin "" head code tail origin)]
-            (alloc/free a head)
-            (alloc/free a tail)
-            (free! (mut printer))
-            (cond (and (!= (.status compiled) 0) (.interrupted s))
-                    (let [why (expression-diagnostic s a ns printed)]
-                      (interrupted! c id session why)
-                      (alloc/free a why)
-                      0)
-                  (and (!= (.status compiled) 0) (.in-code compiled))
-                    ; what Coil finds only after the check, in the expression
-                    ; itself, which the printer's subject was checked for and
-                    ; not compiled further: the expression's mistake
-                    (let [why (expression-diagnostic s a ns printed)]
-                      (refuse! c id session "does-not-compile" why)
-                      (alloc/free a why)
-                      0)
-                  (!= (.status compiled) 0)
-                    ; it checked: what failed is past the check, in what live
-                    ; made to print it or in Coil's publishing it (a symbol an
-                    ; extern names that no library has, research round 38c)
-                    (let [why (text3 a "live: the expression checks, but compiling it to run, with the printer live made for its value, did not succeed:\n"
-                                     (jit/jit-diagnostic (field s session)) "")]
-                      (refuse! c id session "does-not-compile" why)
-                      (alloc/free a why)
-                      0)
-                  :else (run! c id session ns printed (expression-address s a ns printed)))
-            (alloc/free a printed)
-            0)))
+          (let [writes (expression-address s a ns subject)]
+            (if (= (primitive/cast i64 writes) 0)
+                (no-code! c id session ns imports imports-origin code origin "(live/expression-printer " "" "")
+                (do
+                  ; it only writes the printer's source: it reads nothing of the
+                  ; program, so it runs here
+                  (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr StrBuf)] i64) writes)
+                                      (mut printer))
+                  (evaluate-printed! c id session ns imports imports-origin code origin print-length
+                                     (str (load printer))))))
+          (free! (mut printer))
+          0))
     (alloc/free a subject)
     (alloc/free a retired)
     0))
@@ -3483,7 +3855,9 @@
                 ; edit is followed (`follow-edit!`)
                 (when (and (= status 0) (not (.held s)))
                   (set! (.followed s) "")
-                  (follow-edit! s a)
+                  (follow-edit! s a (load turn))
+                  ; it has more to send, which an interrupt may stop
+                  (unless (load done) (goes-on! s) 0)
                   (when (> (len (.followed s)) 0)
                     (push-records! (mut report) (report-after (.followed s) (load edit-said)))
                     0)
@@ -3501,7 +3875,7 @@
     (when (not (.held s))
       (let [before (copy (rt/last-report))]
         (set! (.followed s) "")
-        (follow-edit! s a)
+        (follow-edit! s a false)
         (when (> (len (.followed s)) 0)
           (push-records! (mut report) (report-after (.followed s) before))
           0)
@@ -3861,13 +4235,13 @@
         ns (if (> (len (.ns request)) 0) (.ns request) (.module s))
         origin (Origin :file (.file request) :line (.line request) :column (.column request))
         a (alloc/malloc-allocator)
-        ; imports, then an expression that uses them
-        leading (leading-imports a (.code request))
-        edits (match leading
-                (Some [_] false)
-                (None [] (definition? (.code request))))]
-    (if (not edits)
-        (eval-held! c request ns origin a leading edits)
+        sent (sent-of a (.code request))
+        edits (match sent (Edit [] true) (_ false))]
+    (cond
+      (match sent (Nothing [] true) (_ false)) (answer! c id session ns "()")
+      (not edits)
+        (eval-held! c request ns origin a sent edits)
+      :else
         ; An edit that only defines paused functions again lands ahead of an
         ; edit that waits for a thread parked on one (ruling 6): it is tried
         ; with `live/commit-fix`, without the turn, and waits for its turn when
@@ -3877,7 +4251,7 @@
               (mut tried) 0]
           (loop
             (match (await-turn! s ticket (mut tried))
-              (Mine [] (do (eval-held! c request ns origin a leading edits) (break)))
+              (Mine [] (do (eval-held! c request ns origin a sent edits) (break)))
               (Stopped [] (do (interrupted! c id session NO-TURN) (break)))
               (Ahead []
                 (do
@@ -3897,7 +4271,7 @@
                   (ns (slice u8))
                   (origin Origin)
                   (a (dyn Allocator))
-                  (leading (Option Leading))
+                  (sent Sent)
                   (edits bool)] (-> i64)
   (let [s (server)
         id (.id request)
@@ -3919,13 +4293,18 @@
                                  (Some [n] n)
                                  (None [] (.print-length s)))
                   code (.code request)]
-              (match leading
-                (Some [l]
+              (match sent
+                (After [l]
                   (evaluate! c id session ns (subslice code 0 (.at l)) origin
                              (subslice code (.at l) (len code))
                              (origin-at origin (.line l) (.column l))
                              print-length))
-                (None [] (evaluate! c id session ns "" origin code origin print-length)))))
+                (Several [lo hi count]
+                  (let [why (several-why a (subslice code lo hi) count)]
+                    (refuse! c id session "not-implemented" why)
+                    (alloc/free a why)
+                    0))
+                (_ (evaluate! c id session ns "" origin code origin print-length)))))
     (leave-session! s)))
 
 (extern pthread_detach :cc (cc/C) [(ptr i8)] (-> i32))
