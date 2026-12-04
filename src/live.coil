@@ -5913,6 +5913,9 @@
   (let [name (primitive/code-nth f 1)
         (mut names) (affected-types l name)
         (mut laid) (ArrayList::new [(slice u8)] (malloc-allocator))]
+    ; before anything is compiled again: ENTRIES then has what the program's
+    ; functions were compiled as, which the compiler's answers name
+    (report-casts! l entries name (mut names))
     ; every type is laid out, and its impls declared again, before anything
     ; that uses one is looked at: a method is its impl's, however many of the
     ; types it reads
@@ -5945,7 +5948,6 @@
                             (mut names))
           0))
       (set! (.relays l) first))
-    (report-casts! l (mut names))
     (refuse-generic-statics! l entries f (mut names))
     (affected! l (mut names))
     (primitive/code-list-push! (.report l) `(changed ~name))
@@ -7111,8 +7113,13 @@
 ;;; program converts to or from (`coil.meta/cast-structs`) is reported
 ;;; `(cast-reaches NAME)`, once in an edit: a value the program reaches only
 ;;; through such a cast is not found, so it is not built again. One the program
-;;; also holds where live finds it (a global, a list, a field) is.
-(defn report-casts! [(l (ptr Lowering)) (names (ptr (ArrayList (slice u8))))] (-> i64)
+;;; also holds where live finds it (a global, a list, a field) is. So is one a function
+;;; takes or answers by value whose address the program casts (`casts-function?`): what
+;;; is called through it is the function as it was (research round 73).
+(defn report-casts! [(l (ptr Lowering))
+                     (entries (ptr Table))
+                     (name Code)
+                     (names (ptr (ArrayList (slice u8))))] (-> i64)
   (let [cast
           (match (meta/cast-structs)
             (primitive/Answer [records] records)
@@ -7126,6 +7133,9 @@
           (when (= (primitive/code-source (primitive/code-nth cast k)) q)
             (set! found true)
             0))
+        (when (and (not (load found)) (not (trait-name? l q)) (casts-function? l entries name q))
+          (set! found true)
+          0)
         (when (and (load found)
                    (match (get (load (.handled l)) key) (Some [_] false) (None [] true)))
           (set! (.handled l) key 1)
@@ -7133,6 +7143,95 @@
                                      `(cast-reaches ~(primitive/datum->syntax (.module l) q)))
           0)))
     0))
+
+;;; Whether a live function casts the address of a function that takes or answers a value
+;;; of the type Q, or casts to such a function's type. Looked for in what depends on Q, and
+;;; on a function that has it so, which an edit that lays Q out anew compiles again.
+(defn casts-function? [(l (ptr Lowering)) (entries (ptr Table)) (name Code) (q (slice u8))] (-> bool)
+  (let [(mut one) (ArrayList::new [(slice u8)] (malloc-allocator))
+        (mut found) false
+        users (dependent-entries entries (qualified-symbol name q))]
+    (push! (mut one) q)
+    (for [i 0 (primitive/code-count users)]
+      (let [e (primitive/code-nth users i)
+            target (if (load found) `() (target-of l e))]
+        (when (and (not (load found)) (casts-type? l (entry-source e) (entry-module e) (mut one) false))
+          (set! found true)
+          0)
+        (when (and (not (load found))
+                   (> (primitive/code-count target) 0)
+                   (signature-values? l e (mut one)))
+          (let [callers (dependent-entries entries (primitive/code-nth target 0))
+                name (last-part (primitive/code-source (primitive/code-nth (entry-source e) 1)))]
+            (for [k 0 (primitive/code-count callers)]
+              (when (casts-address-of? (entry-source (primitive/code-nth callers k)) name false) (set! found true) 0))
+            (when (kept-in-code-storage? (primitive/code-nth target 0)) (set! found true) 0))
+          0)))
+    (free! (mut one))
+    (load found)))
+
+;;; Whether the function or method E takes or answers a value of one of the types NAMES.
+(defn signature-values? [(l (ptr Lowering)) (e Code) (names (ptr (ArrayList (slice u8))))] (-> bool)
+  (let [f (entry-source e)
+        params (primitive/code-nth f (params-at f))
+        (mut found) (returns-values? l e names)]
+    (for [i 0 (primitive/code-count params)]
+      (let [p (primitive/code-nth params i)]
+        (when (and (primitive/code-list? p)
+                   (= (primitive/code-count p) 2)
+                   (value-of? l (primitive/code-nth p 1) (entry-module e) names))
+          (set! found true)
+          0)))
+    (load found)))
+
+;;; Whether X, code of MODULE, has in a cast (CAST, whether X is in one) the type of a
+;;; function that takes or answers a value of one of the types NAMES.
+(defn casts-type? [(l (ptr Lowering)) (x Code) (module Code) (names (ptr (ArrayList (slice u8)))) (cast bool)] (-> bool)
+  (if (and (or (primitive/code-list? x) (primitive/code-vector? x)) (> (primitive/code-count x) 0))
+      (let [under (or cast (called? x "cast"))
+            (mut found) false]
+        (when (and cast (called? x "fnptr"))
+          (for [i 1 (primitive/code-count x)]
+            (let [part (primitive/code-nth x i)]
+              (if (primitive/code-vector? part)
+                  (for [k 0 (primitive/code-count part)]
+                    (when (value-of? l (primitive/code-nth part k) module names) (set! found true) 0))
+                  (do (when (value-of? l part module names) (set! found true) 0) 0))))
+          0)
+        (for [i 0 (primitive/code-count x)]
+          (when (and (not (load found)) (casts-type? l (primitive/code-nth x i) module names under)) (set! found true) 0))
+        (load found))
+      false))
+
+;;; Whether X has in a cast (CAST, whether X is in one) the address of a function called
+;;; NAME. X is of a definition that depends on the one meant.
+(defn casts-address-of? [(x Code) (name (slice u8)) (cast bool)] (-> bool)
+  (if (and (or (primitive/code-list? x) (primitive/code-vector? x)) (> (primitive/code-count x) 0))
+      (let [under (or cast (called? x "cast"))
+            (mut found) (and cast
+                             (and (called? x "fnptr-of")
+                                  (and (> (primitive/code-count x) 1)
+                                       (and (primitive/code-sym? (primitive/code-nth x 1))
+                                            (= (last-part (primitive/code-source (primitive/code-nth x 1))) name)))))]
+        (for [i 0 (primitive/code-count x)]
+          (when (casts-address-of? (primitive/code-nth x i) name under) (set! found true) 0))
+        (load found))
+      false))
+
+;;; Whether X is `(NAME …)`, or that with the module NAME is of.
+(defn called? [(x Code) (name (slice u8))] (-> bool)
+  (and (primitive/code-sym? (primitive/code-nth x 0))
+       (= (last-part (primitive/code-source (primitive/code-nth x 0))) name)))
+
+;;; Whether storage that starts with a cast address (`starts-with-code?`) has TARGET's.
+(defn kept-in-code-storage? [(target Code)] (-> bool)
+  (let [(mut found) false]
+    (match (meta/dependents target)
+      (primitive/Answer [records]
+        (for [i 0 (primitive/code-count records)]
+          (when (code-storage? (primitive/code-nth (primitive/code-nth records i) 0)) (set! found true) 0)))
+      (_ 0))
+    (load found)))
 
 ;;; Lower F, an edit to the trait KNOWN is the program's record of.
 (defn change-trait! [(l (ptr Lowering)) (entries (ptr Table)) (f Code) (known Code)]
