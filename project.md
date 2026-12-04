@@ -1100,6 +1100,13 @@ no more to send, or it is answered, nothing of a request can be stopped: an
 interrupt of it is a mismatch, though its migrations may run still (research
 round 49).
 
+A form found wrong only once another had been left out may have nothing wrong but that
+the other is missing. When nothing lands, its `pending` record says so after its own
+diagnostic (`"with others left out"`), and the `live` command gathers those under "with
+those left out, the rest of the edit does not compile either". Each keeps its diagnostic,
+as it may be a mistake of its own. Compilers after 3d147d07 give a place to diagnostics
+that had none, which is when such a form is blamed at all (round 73).
+
 What an interrupt is answered is true, whenever it comes (research round 50;
 tests/running/interrupt_truth.py). A compile asked to stop may end all the same,
 when nothing it runs at compile time looks. An edit looks as it takes the
