@@ -1,0 +1,73 @@
+; A struct is laid out anew with a trait whose methods name it: the trait's impls are
+; declared again with the trait, once each, whatever else of them names the struct; and
+; a sum's field may have the name of a global (research round 70).
+
+;;@ scenario trait-again.holds-it: the impl's type holds the struct the trait names
+;;@ edit
+(module app) (import "live") (import "coil.var" :use [Var var-static])
+(defstruct P [(a i64) (b i64)])
+(defstruct E [(q P) (k i64)])
+(def p (var-static P (P :a 1 :b 2)))
+(def e (var-static E (E :q (P :a 3 :b 4) :k 100)))
+(deftrait Speak [Self] (speak [(self (ptr Self)) (p (ptr P))] (-> i64)))
+(impl Speak E (speak [(self (ptr E)) (p (ptr P))] (-> i64) (+ (.k self) (+ (* 10 (.b p)) (.b (.q self))))))
+(defn talk [(s (dyn Speak))] (-> i64) (speak s (.cell p)))
+(defn ask [] (-> i64) (talk (.cell e)))
+;;@ expect (ask) = 124
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 9) (a i64) (b i64)])
+;;@ expect (ask) = 124
+;;@ edit
+(module app)
+(defstruct P [(a i64) (b i64)])
+;;@ expect (ask) = 124
+
+;;@ scenario trait-again.both: the struct the trait names and the impl's type change in one edit
+;;@ edit
+(module app) (import "live") (import "coil.var" :use [Var var-static])
+(defstruct P [(a i64) (b i64)])
+(defstruct D [(k i64)])
+(def p (var-static P (P :a 1 :b 2)))
+(def d (var-static D (D :k 100)))
+(deftrait Speak [Self] (speak [(self (ptr Self)) (p (ptr P))] (-> i64)))
+(impl Speak D (speak [(self (ptr D)) (p (ptr P))] (-> i64) (+ (.k self) (.b p))))
+(defn ask [] (-> i64) (speak (.cell d) (.cell p)))
+;;@ expect (ask) = 102
+;;@ edit
+(module app)
+(defstruct D [(j i64 :default 7) (k i64)])
+(defstruct P [(z i64 :default 9) (a i64) (b i64)])
+;;@ expect (ask) = 102
+
+;;@ scenario sums.field-named-as-a-global: a sum holds the struct in a field with the name of the global that holds one
+;;@ edit
+(module app) (import "live") (import "coil.var" :use [Var var-static])
+(defstruct P [(a i64) (b i64)])
+(defsum S (Has [(p P)]) (Not []))
+(def p (var-static P (P :a 1 :b 2)))
+(def s (var-static S (Has (P :a 3 :b 4))))
+(defn held [] (-> i64) (match (load (.cell s)) (Has [x] (.b x)) (Not [] -1)))
+(defn own [] (-> i64) (.b (.cell p)))
+;;@ expect (held) = 4
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 9) (a i64) (b i64)])
+;;@ expect (held) = 4
+;;@ expect (own) = 2
+
+;;@ scenario sums.reads-the-global: a live/becomes that does read the global is refused still
+;;@ edit
+(module app) (import "live") (import "coil.var" :use [Var var-static])
+(defstruct P [(a i64) (b i64)])
+(defsum S (Has [(p P)]) (Other [(n i64)]))
+(def p (var-static P (P :a 1 :b 2)))
+(def s (var-static S (Has (P :a 3 :b 4))))
+(defn held [] (-> i64) (match (load (.cell s)) (Has [x] (.b x)) (_ -1)))
+;;@ expect (held) = 4
+;;@ unsupported reads `app.p`
+(module app)
+(defstruct P [(z i64 :default 9) (a i64) (b i64)])
+(defsum S (Has [(p P)]))
+(live/becomes S Other (Has (load (.cell p))))
+;;@ expect (held) = 4

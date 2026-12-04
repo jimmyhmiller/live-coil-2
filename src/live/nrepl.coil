@@ -772,6 +772,8 @@
    (out StrBuf)
    ; whether its client was answered already: it called a paused function
    (answered bool)
+   ; its turn among the expressions that are to begin (`live.rt/expression-next!`)
+   (turn i64)
    ; what it is called in what is said of it
    (label (slice u8))
    ; under `runs-lock`: whether its thread has begun, so `live.rt/interrupt!`
@@ -783,6 +785,7 @@
   (let [run (primitive/cast (ptr Running) argument)
         s (server)]
     (rt/running! argument (.label run))
+    (rt/starts! (.turn run))
     (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
     (set! (.began run) true)
     (let [runs (not (.cancelled run))]
@@ -792,6 +795,7 @@
                                             (.code run))
                             (field run out))
         0)
+      (rt/starts-nothing!)
       ; an interrupt that came as it ended found it running, and was answered
       ; `done`: it is answered so too, and what it did is said
       (let [asked (rt/running! (primitive/cast (ptr i8) 0) "")]
@@ -1317,6 +1321,7 @@
     (leave-session! s)
     (let [ended (rt/reserve! reshapes (primitive/cast (ptr i8) (primitive/fnptr-of locate)))]
       (take-session! s)
+      (rt/give-way!)
       (set! (.editing s) client)
       (set! (.editing-id s) id)
       (set! (.editing-session s) session)
@@ -1430,18 +1435,20 @@
             (place! s (mut none))
             ; it lands ahead of the edit that waits, which goes on saying what
             ; it replaces
-            (let [first (send-ahead! s a source ordinary)]
-              (if (and (!= first 0) (rt/stood-aside?))
-                  ; a thread is inside a region: wait for the program with the
-                  ; session free, and send it again
-                  (let [waited (wait-for-program! s)
-                        _ (place! s (mut none))
-                        again (if (match waited (rt/GaveUp [] true) (_ false))
-                                  (do (given-up! s) first)
-                                  (send-ahead! s a source ordinary))]
-                    (when (!= again 0) (rt/release-reserved!) 0)
-                    again)
-                  first)))]
+            (let [(mut status) (send-ahead! s a source ordinary)]
+              ; a thread is inside a region: wait for the program with the
+              ; session free, and send it again, for as long as it takes
+              (loop
+                (when (or (= (load status) 0) (not (rt/stood-aside?))) (break))
+                (let [waited (wait-for-program! s)]
+                  (place! s (mut none))
+                  (when (match waited (rt/GaveUp [] true) (_ false))
+                    (given-up! s)
+                    (break))
+                  (set! status (send-ahead! s a source ordinary))
+                  (when (!= (load status) 0) (rt/release-reserved!) 0)
+                  0))
+              (load status)))]
     (free! (mut none))
     (rt/land! (= status 0))
     status))
@@ -1497,7 +1504,9 @@
                       ; what was sent meanwhile may have left the edit not
                       ; compiling
                       (when (!= (load status) 0) (rt/release-reserved!) 0)
-                      (break)))
+                      ; or it gave way to an expression, and stood aside again
+                      (set! split (if (and (!= (load status) 0) (rt/stood-aside?)) (copy (rt/split-wanted)) ""))
+                      0))
                   ; a part of it is to land first
                   (rt/Split [name] (do (set! split name) 0))))))
     (load status)))
@@ -1726,6 +1735,8 @@
                       (Running
                         :connection c
                         :code code
+                        ; no edit lands before it has begun
+                        :turn (rt/expression-next!)
                         :id (copy id)
                         :session (copy session)
                         :ns (copy ns)
@@ -3993,7 +4004,11 @@
       (let [text (left-source s a ns keys)
             ; accepted source, of no one request: it says no place
             (mut places) (ArrayList::new [Place] a)
-            status (compile-edit! s a text (mut places) false)]
+            status (do
+                     (let [before (rt/lands-left! true)
+                           status (compile-edit! s a text (mut places) false)]
+                       (rt/lands-left! before)
+                       status))]
         (say-left! s a ns status)
         (free! (mut places))
         (alloc/free a text)
@@ -4022,7 +4037,11 @@
       (if (or (not (load ok)) (= (rt/take-deferred! (mut ns) (mut keys) (later-batch)) 0))
           (break)
           (let [text (left-source s a (load ns) (mut keys))
-                status (compile-ahead! s a text true)]
+                status (do
+                         (let [before (rt/lands-left! true)
+                               status (compile-ahead! s a text true)]
+                           (rt/lands-left! before)
+                           status))]
             (say-left! s a (load ns) status)
             (alloc/free a text)
             (when (!= status 0)

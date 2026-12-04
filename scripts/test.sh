@@ -382,6 +382,18 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# A constant has the value its source gives it, whatever it is computed from.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/constants.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
+# A call is answered as of when it was sent, and a region is never split.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/call_order.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # A function value of a generic's instance calls the generic as it is.
 if [ $# = 0 ]; then
   out=$(COIL="$COIL" python3 tests/running/generic_instances.py 2>&1); rc=$?

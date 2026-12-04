@@ -58,6 +58,11 @@
         land-of-program!
         defer!
         realize!
+        lands-left!
+        expression-next!
+        starts!
+        starts-nothing!
+        give-way!
         set-realizer!
         take-deferred!
         await-deferred!
@@ -328,6 +333,14 @@
    (blocked bool)
    (call (slice u8))
    (left i64)
+   ; counted in the gate's `awaiting` too: it left its region for the compiler, which
+   ; is to compile the function it called (`realize!`)
+   (awaiting bool)
+   ; what it lands is such a function, or it is back from one: it may have the program
+   ; before those that wait for the compiler are back (`quiet?`)
+   (ahead bool)
+   ; its turn among the expressions compiled and not begun (`expression-next!`), or 0
+   (start i64)
    ; the functions it was inside when it left, innermost first
    (frames (ArrayList Frame))
    ; counted in the gate's `parked` too: it waits on a paused function, the
@@ -365,12 +378,19 @@
    (inside i64)
    ; how many left their region for a blocking call and have not come back
    (blocked i64)
+   ; how many of those wait for the compiler, in the middle of their region: only
+   ; what it compiles for them lands meanwhile (`quiet?`)
+   (awaiting i64)
    ; how many wait on a paused function (`await-redefinition`): each is
    ; inside the functions that called it, and returns into their code
    (parked i64)
    ; how many edits and expressions wait for the program: a thread that
    ; reaches a region waits behind them
    (wanting i64)
+   ; the expressions compiled and not begun, each by its turn, and how many have had
+   ; one (`expression-next!`)
+   (starting (ArrayList i64))
+   (starts i64)
    ; whether the program serves edits: only then can one land under a thread
    (armed bool)
    (key i64)
@@ -478,6 +498,7 @@
       (set! (.key g) (key-make!))
       (set! (.members g)
             (ArrayList::new [(ptr Member)] (alloc/malloc-allocator)))
+      (set! (.starting g) (ArrayList::new [i64] (alloc/malloc-allocator)))
       (set! (.ready g) true)
       0)
     g))
@@ -525,7 +546,9 @@
       0)
     (when (.blocked m)
       (set! (.blocked g) (- (.blocked g) 1))
+      (waits-no-more! g m)
       0)
+    (when (!= (.start m) 0) (begins! g m) (wake! g) 0)
     (for [i 0 (len (.members g))]
       (let [other (get (.members g) i)]
         (unless (= (primitive/cast i64 other) (primitive/cast i64 m))
@@ -565,6 +588,9 @@
                               :blocked false
                               :call ""
                               :left 0
+                              :awaiting false
+                              :ahead false
+                              :start 0
                               :frames
                                 (ArrayList::new [Frame] (alloc/malloc-allocator))
                               :parked false
@@ -786,6 +812,7 @@
       0)
     (when (.blocked m)
       (set! (.blocked m) false)
+      (waits-no-more! g m)
       (set! (.blocked g) (- (.blocked g) 1))
       0)
     (drop-frames! m)
@@ -1339,7 +1366,12 @@
           (push-str! (mut out) (.awaited m))
           (push-str! (mut out) " again, and does nothing else, lands ahead of this one: written for the program as it is now, before this edit")
           0)
-        (when (and reshapes (.blocked m) (not (.parked m)) (> (len (holding m)) 0))
+        (when (.awaiting m)
+          (push-str! (mut out) "\n  a thread has been waiting for ")
+          (push-i64! (mut out) (- now (.left m)))
+          (push-str! (mut out) " ms for a function an edit left to be compiled when it is called")
+          0)
+        (when (and reshapes (.blocked m) (not (.parked m)) (not (.awaiting m)) (> (len (holding m)) 0))
           (push-str! (mut out) "\n  a thread has been in (live/blocking) at ")
           (push-str! (mut out) (.call m))
           (push-str! (mut out) " for ")
@@ -1376,11 +1408,23 @@
 
 ;;; Whether the program can be had now: no thread is inside a region, no edit
 ;;; or expression has it and, for an edit that RESHAPES, lays values out anew,
-;;; no thread in a blocking call holds what the edit changes. Called with the
-;;; lock held.
-(defn quiet? [(g (ptr Gate)) (reshapes bool)] (-> bool)
+;;; no thread in a blocking call holds what the edit changes. A thread that waits for
+;;; the compiler is in the middle of its region, at a call no one who wrote it knows to
+;;; wait: what it does there is done with the program as it was, so only what the
+;;; compiler has for it lands meanwhile (`lands-left!`; research round 70). Nor does an
+;;; edit land before an EXPRESSION that was compiled, which is for the program as it was
+;;; then, has begun (`expression-next!`). Called with the lock held, by the thread that
+;;; asks.
+(defn quiet? [(g (ptr Gate)) (expression bool) (reshapes bool)] (-> bool)
   (and (= (.owner g) 0)
        (= (.inside g) 0)
+       (or (= (.awaiting g) 0) (.ahead (member-locked g)))
+       (or (= (len (.starting g)) 0)
+           (let [m (member-locked g)]
+             (cond (.ahead m) true
+                   ; one that goes on has begun; the others begin in their turn
+                   expression (or (= (.start m) 0) (= (.start m) (get (.starting g) 0)))
+                   :else false)))
        (or (not reshapes) (= (.blocked g) 0) (not (any-holding? g)))))
 
 ;;; Wait until the calling thread can have the program to itself (`quiet?`),
@@ -1403,7 +1447,7 @@
         (mut next) (+ began NOTICE-AFTER-MS)
         (mut had) true]
     (set! (.wanting g) (+ (.wanting g) 1))
-    (loop (if (quiet? g reshapes)
+    (loop (if (quiet? g expression reshapes)
               (break)
               (do
                 ; an interrupt gave up the edit this thread waits for
@@ -1442,7 +1486,7 @@
                 (let [now (now-ms)]
                   (when (and (> limit-ms 0)
                              (>= (- now began) limit-ms)
-                             (not (quiet? g reshapes)))
+                             (not (quiet? g expression reshapes)))
                     (set! had false)
                     (break))
                   (when (>= now next)
@@ -1881,6 +1925,17 @@
               (push! (field a sending) n)
               0)
             (do (push! (mut kept-modules) m) (push! (mut kept-names) n) 0))))
+    ; those of other modules, which one of this module's may be computed from
+    (when (> (len kept-names) 0)
+      (push-str! (field a source) "(live/consts-waiting")
+      (for [i 0 (len kept-names)]
+        (push-str! (field a source) " (")
+        (push-str! (field a source) (get kept-modules i))
+        (push-str! (field a source) " ")
+        (push-str! (field a source) (get kept-names i))
+        (push-str! (field a source) ")"))
+      (push-str! (field a source) ")\n")
+      0)
     (free! (field a modules))
     (free! (field a names))
     (set! (.modules a) (load kept-modules))
@@ -2036,6 +2091,68 @@
 (defn callback-end :cc (cc/C) [(took i64)] (-> i64)
   (steady-end! (= took 1)))
 
+;;; An expression has been compiled, for the program as it is: it is to begin before
+;;; another edit lands, and after the expressions compiled before it. Answers its turn,
+;;; which its thread takes (`starts!`). Called with the session's lock held, so no edit
+;;; is submitted meanwhile. Without it, an edit that waited for the program, or one sent
+;;; after the expression, could land first: the expression was answered by what was sent
+;;; after it, or ran code compiled for values as they had been (research round 70).
+(defn expression-next! [] (-> i64)
+  (let [g (ready-gate)]
+    (lock-gate! g)
+    (set! (.starts g) (+ (.starts g) 1))
+    (let [turn (.starts g)]
+      (push! (field g starting) turn)
+      (unlock-gate! g)
+      turn)))
+
+;;; The calling thread is to run the expression whose turn is TURN.
+(defn starts! [(turn i64)] (-> i64)
+  (let [g (ready-gate)
+        m (member g)]
+    (lock-gate! g)
+    (set! (.start m) turn)
+    (unlock-gate! g)))
+
+;;; The calling thread has run the expression it was to (`starts!`), or was told not to.
+(defn starts-nothing! [] (-> i64)
+  (let [g (ready-gate)
+        m (member g)]
+    (lock-gate! g)
+    (begins! g m)
+    (wake! g)
+    (unlock-gate! g)))
+
+;;; The expression M, the calling thread, is to run has begun, or never will. Called
+;;; with the lock held.
+(defn begins! [(g (ptr Gate)) (m (ptr Member))] (-> i64)
+  (when (!= (.start m) 0)
+    (let [(mut kept) 0]
+      (for [i 0 (len (.starting g))]
+        (let [turn (get (.starting g) i)]
+          (when (!= turn (.start m))
+            (set! (mut (.starting g)) (load kept) turn)
+            (set! kept (+ (load kept) 1))
+            0)))
+      (loop (if (<= (len (.starting g)) (load kept)) (break) (do (pop! (mut (.starting g))) 0)))
+      (set! (.start m) 0)
+      0)
+    0)
+  0)
+
+;;; The calling thread has the program for an edit (`reserve!`), and now the session. An
+;;; expression compiled meanwhile begins first: the program is let go of, and the edit
+;;; asks for it again as it is submitted. Not for what threads wait for (`lands-left!`).
+(defn give-way! [] (-> i64)
+  (let [g (ready-gate)
+        m (member g)]
+    (lock-gate! g)
+    (when (and (= (.owner g) (thread/current-id)) (> (len (.starting g)) 0) (not (.ahead m)))
+      (disown! g)
+      (wake! g)
+      0)
+    (unlock-gate! g)))
+
 ;;; Begin an expression sent to the program: it runs with the program to
 ;;; itself, as an edit lands, so it and a thread's region never run at once.
 ;;; True when this call took the program, which `alone-end!` is then given.
@@ -2051,6 +2168,7 @@
               (do
                 (lock-gate! g)
                 (alone! g self true false)
+                (begins! g m)
                 (unlock-gate! g)
                 ; one its client asked to be stopped while it waited for the
                 ; program runs nothing (research round 24)
@@ -2179,9 +2297,31 @@
   (if (compiling-here? (ready-gate))
       ; the compiler's thread holds nothing of the gate (`steady-begin!`)
       (Free)
-      (blocking-held! where)))
+      (blocking-held! where false)))
 
-(defn blocking-held! [(where (slice u8))] (-> Hold)
+;;; M, which is in its blocking call no longer, waits for the compiler no longer.
+;;; Called with the lock held.
+(defn waits-no-more! [(g (ptr Gate)) (m (ptr Member))] (-> i64)
+  (when (.awaiting m)
+    (set! (.awaiting m) false)
+    (set! (.awaiting g) (- (.awaiting g) 1))
+    0)
+  0)
+
+;;; What the calling thread submits from now on, or no longer (LANDS false), is what an
+;;; edit left to be compiled later: it lands while threads wait for the compiler, as
+;;; what they wait for does (`quiet?`). Answers whether it was so already.
+(defn lands-left! [(lands bool)] (-> bool)
+  (let [g (ready-gate)
+        m (member g)]
+    (lock-gate! g)
+    (let [before (.ahead m)]
+      (set! (.ahead m) lands)
+      (unlock-gate! g)
+      before)))
+
+;;; `blocking-begin!`; COMPILER when what the thread waits for is the compiler.
+(defn blocking-held! [(where (slice u8)) (compiler bool)] (-> Hold)
   (let [g (ready-gate)
         self (thread/current-id)
         m (member g)
@@ -2219,6 +2359,10 @@
         (set! (.call m) where)
         (set! (.left m) (now-ms))
         (set! (.blocked g) (+ (.blocked g) 1))
+        (when compiler
+          (set! (.awaiting m) true)
+          (set! (.awaiting g) (+ (.awaiting g) 1))
+          0)
         0)
       (unlock-gate! g)
       (if let-go h (Free)))))
@@ -2251,6 +2395,7 @@
                             0)))
                 (enter! g m)
                 (set! (.blocked m) false)
+                (waits-no-more! g m)
                 (drop-frames! m)
                 (set! (.blocked g) (- (.blocked g) 1))
                 (wake! g)
@@ -2258,8 +2403,13 @@
       (Alone []
              (do
                (lock-gate! g)
+               ; back from the compiler, it has the program again before an edit
+               ; that waits for it does
+               (set! (.ahead m) (.awaiting m))
                (alone! g self true false)
+               (set! (.ahead m) false)
                (set! (.blocked m) false)
+               (waits-no-more! g m)
                (drop-frames! m)
                (set! (.blocked g) (- (.blocked g) 1))
                (wake! g)
@@ -4417,7 +4567,9 @@
     ; is inside: it is in the middle of a region, holding in its locals what
     ; the program held, so an edit that lays values out anew and replaces
     ; one of those functions waits for it to come back and end its region.
-    (let [held (blocking-begin! "a function compiled when it is called")]
+    ; No other edit lands meanwhile (`quiet?`): the call goes on with the program as
+    ; it was when its region began.
+    (let [held (blocking-held! "a function compiled when it is called" true)]
       (primitive/call-ptr (.realizer l)
                           (data module)
                           (len module)

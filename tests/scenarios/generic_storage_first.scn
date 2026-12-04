@@ -1,0 +1,31 @@
+; What storage a generic function keeps starts with, when the function is defined again
+; with another (research round 70): an instance the program has keeps its storage, and one
+; made later starts as the function says then.
+
+;;@ scenario gens.one: what storage of a generic starts with changes: an instance used keeps what it has, one made after starts as it says now, and so on
+;;@ edit
+(module app) (import "live") (import "coil.primitive" :as primitive)
+(defn g [T] [(x T)] (-> i64) (let [c (primitive/alloc-static i64 5)] (primitive/store! c (+ (primitive/load c) 1)) (primitive/load c)))
+(defn a [] (-> i64) (g 1))
+;;@ expect (a) = 6
+;;@ expect (a) = 7
+;;@ edit
+(module app)
+(defn g [T] [(x T)] (-> i64) (let [c (primitive/alloc-static i64 100)] (primitive/store! c (+ (primitive/load c) 1)) (primitive/load c)))
+;;@ expect (a) = 8
+;;@ edit
+(module app)
+(defn b [] (-> i64) (g 1.5))
+;;@ expect (b) = 101
+;;@ expect (a) = 9
+;;@ edit
+(module app)
+(defn g [T] [(x T)] (-> i64) (let [c (primitive/alloc-static i64 100)] (primitive/store! c (+ (primitive/load c) 2)) (primitive/load c)))
+;;@ expect (b) = 103
+;;@ edit
+(module app)
+(defn g [T] [(x T)] (-> i64) (let [c (primitive/alloc-static i64)] (primitive/store! c (+ (primitive/load c) 1)) (primitive/load c)))
+(defn d [] (-> i64) (g (: 1 u8)))
+;;@ expect (d) = 1
+;;@ expect (b) = 104
+;;@ expect (a) = 10

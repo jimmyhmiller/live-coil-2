@@ -50,6 +50,7 @@
 (export commit
         commit-fix
         const-again
+        consts-waiting
         files-say
         frees
         delete
@@ -541,7 +542,14 @@
    (same-spelling (ArrayList i64))
    ; an impl's header -> the first position of a method of it, chained likewise
    (by-impl (HashMap (slice u8) i64))
-   (same-impl (ArrayList i64))])
+   (same-impl (ArrayList i64))
+   ; what the program computes anything from, as far as it has been looked for
+   ; (`look-further!`): each definition found, by how it is spelled, and those whose
+   ; own dependencies are still to be looked at, from LOOKED-AT on
+   (found (HashMap (slice u8) i64))
+   (looked (ArrayList Code))
+   (looked-at i64)
+   (looking bool)])
 
 (defn key-of [(module Code) (name Code)] (-> (slice u8))
   (primitive/code-str (primitive/code-source module) " " (primitive/code-source name)))
@@ -597,7 +605,11 @@
             :by-spelling (HashMap::new [(slice u8) i64] a (keyops))
             :same-spelling (ArrayList::new [i64] a)
             :by-impl (HashMap::new [(slice u8) i64] a (keyops))
-            :same-impl (ArrayList::new [i64] a))]
+            :same-impl (ArrayList::new [i64] a)
+            :found (HashMap::new [(slice u8) i64] a (keyops))
+            :looked (ArrayList::new [Code] a)
+            :looked-at 0
+            :looking false)]
     (for [i 0 (primitive/code-count entries)]
       (table-add! (mut t) (primitive/code-nth entries i)))
     (load t)))
@@ -610,6 +622,8 @@
   (free! (mut (.by-spelling t)))
   (free! (mut (.same-spelling t)))
   (free! (mut (.by-impl t)))
+  (free! (mut (.found t)))
+  (free! (mut (.looked t)))
   (free! (mut (.same-impl t)))
   0)
 
@@ -777,6 +791,12 @@
 ;;; submission that follows an edit sends (`constants-again-of!`).
 (defn const-again [(name Code)] (-> Code)
   (primitive/error "live/const-again is a top-level form of the submission that follows an edit"))
+
+;;; `(live/consts-waiting (MODULE NAME)…)`: the constants of other modules that are
+;;; still to be computed again once this submission has landed (`live.rt/again-source`):
+;;; one computed from any of them waits for it.
+(defn consts-waiting [& (constants Code)] (-> Code)
+  (primitive/error "live/consts-waiting is a top-level form of the submission that follows an edit"))
 
 ;;; `(live/files-say)`: a top-level form of each module of a sync's
 ;;; submission. The files are what the program is to be: a constant they
@@ -1226,7 +1246,7 @@
     (load found)))
 
 ;;; What the whole submission MODULES defines or deletes itself, module by
-;;; module: `(MODULE KEYS)` for each module it lowers. A dependent the
+;;; module: `(MODULE KEYS CONSTANTS)` for each module it lowers. A dependent the
 ;;; submission gives anew, in whichever of its modules, is compiled from what
 ;;; it gives, not checked again from what it had, whatever order the modules
 ;;; are written in.
@@ -1235,8 +1255,17 @@
     (for [i 0 (primitive/code-count modules)]
       (let [m (primitive/code-nth modules i)]
         (when (lowers? m)
-          (primitive/code-list-push! out `(~(primitive/code-nth m 0) ~(submitted-keys m)))
+          (primitive/code-list-push! out
+                                     `(~(primitive/code-nth m 0) ~(submitted-keys m) ~(submitted-constants m)))
           0)))
+    (primitive/code-list-done out)))
+
+;;; The names of the constants M, a module of a submission, defines.
+(defn submitted-constants [(m Code)] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (for [i 1 (primitive/code-count m)]
+      (let [f (primitive/code-nth m i)]
+        (when (const-form? f) (primitive/code-list-push! out (primitive/code-nth f 1)) 0)))
     (primitive/code-list-done out)))
 
 ;;; PAUSED (`state-paused`) without the functions SUBMISSION
@@ -2352,6 +2381,7 @@
         known (entry-of entries module name)
         same (and (entry? known) (same-text? (entry-signature known) signature))]
     (primitive/code-list-push! (.out l) (implementation-of implementation f))
+    (function-after-landing! l entries name f known)
     (if same
         (do
           ; the cell holds the new implementation from now on, and nothing
@@ -2755,6 +2785,7 @@
                            (and (load bodies-only) (not again) as-it-is)
                            (and (handled! l module key) same (or again as-it-is)))]
               (unless done
+                (unless (or again as-it-is) (function-after-landing! l entries key definition e) 0)
                 (primitive/code-list-push! (.out l)
                                            (implementation-of implementation definition))
                 (when (or same renamed)
@@ -2772,6 +2803,7 @@
                         (unless (again-name? name)
                           (primitive/code-list-push! (.report l) `(redefined ~name))
                           0))
+                    (unless (or again as-it-is) (constants-of-method! l entries f name) 0)
                     0)
                   :else
                   (do
@@ -2779,6 +2811,7 @@
                     (when (entry? e)
                       (let [target (method-target f name)
                             found (> (primitive/code-count target) 0)]
+                        (unless again (constants-of-method! l entries f name) 0)
                         (when found
                           (recheck-callers! l entries (primitive/code-nth target 0) key)
                           0)
@@ -2830,6 +2863,14 @@
                                     ~@(primitive/code-list-done stubs)))
       0))
   0)
+
+;;; The edit defines NAME, a method of the impl F, again: a constant computed by calling
+;;; it is computed again, as one computed with a function is (research round 70).
+(defn constants-of-method! [(l (ptr Lowering)) (entries (ptr Table)) (f Code) (name Code)] (-> i64)
+  (let [target (method-target f name)]
+    (if (> (primitive/code-count target) 0)
+        (constants-again-of! l entries name (primitive/code-nth target 0) (no-types) true)
+        0)))
 
 ;;; The condition (`primitive/code-session-condition!`) of an edit live refuses
 ;;; because it does not support that kind of edit yet: what the transport
@@ -3063,6 +3104,17 @@
                 (primitive/code-list-done out)))
         :else form))
 
+;;; Whether FORM, kept of MODULE, is an impl of a trait this edit changes, or declares
+;;; again as it names a type it changes (`with-traits-again`).
+(defn of-changed-trait? [(l (ptr Lowering)) (module Code) (form Code)] (-> bool)
+  (let [(mut found) false]
+    (when (impl-form? form)
+      (for [i 0 (len (load (.changed l)))]
+        (let [q (get (load (.changed l)) i)]
+          (when (and (trait-name? l q) (impl-of-trait? l module form q)) (set! found true) 0)))
+      0)
+    (load found)))
+
 ;;; Declare again each impl and derive the program has that names the struct
 ;;; NAME of L's module, which this submission changes: the accepted ones went
 ;;; with the struct they were declared for. One this submission writes itself
@@ -3090,6 +3142,8 @@
                 0)))
           0)
         (when (and (not (load submitted))
+                   ; one of a trait this edit declares again is declared with it
+                   (not (of-changed-trait? l module form))
                    (names-type? `(~@(reload/rr-body header
                                                     1
                                                     (primitive/code-count header)))
@@ -4471,26 +4525,6 @@
 ;;; edit lays out anew, as `(const N (sizeof T))` does, is defined again from
 ;;; its source, in its own module: a constant is what its source says now. What
 ;;; reads it is compiled again.
-;;; RECORDS, `(OWNER KIND WHERE…)` dependents as the compiler answers them, with
-;;; those of each function the compiler hoisted out of a `comptime` body
-;;; (`hoisted$N`) in its place: the constant that body computes depends on
-;;; what it calls (research round 26).
-(defn through-hoisted [(records Code)] (-> Code)
-  (let [out (primitive/code-list-new)]
-    (for [i 0 (primitive/code-count records)]
-      (let [r (primitive/code-nth records i)
-            owner (primitive/code-nth r 0)]
-        (if (starts-with (last-part (primitive/code-source owner)) "hoisted$")
-            (let [more (match (meta/dependents owner)
-                         (primitive/Answer [records] records)
-                         (primitive/NotInProgram [] `())
-                         (primitive/NoProgram [] `()))]
-              (for [k 0 (primitive/code-count more)]
-                (primitive/code-list-push! out (primitive/code-nth more k)))
-              0)
-            (primitive/code-list-push! out r))))
-    (primitive/code-list-done out)))
-
 (defn constants-again! [(l (ptr Lowering))
                         (entries (ptr Table))
                         (name Code)
@@ -4511,13 +4545,10 @@
                            (target Code)
                            (names (ptr (ArrayList (slice u8))))
                            (later bool)] (-> i64)
-  (let [owners (if later
-                   ; what calls the function, however far up, may compute one
-                   (dependents-through-calls entries target)
-                   (through-hoisted (match (meta/dependents target)
-                                      (primitive/Answer [records] records)
-                                      (primitive/NotInProgram [] `())
-                                      (primitive/NoProgram [] `()))))]
+  (let [; what calls the function, or uses the type, however far up, may compute one
+        ; (a type so since research round 70)
+        owners (dependents-through-calls l entries target)]
+    (functions-again! l entries name owners (primitive/code-source target) names later)
     (for [i 0 (primitive/code-count owners)]
       (let [owner (primitive/code-nth (primitive/code-nth owners i) 0)
             spelled (primitive/code-source owner)]
@@ -4547,8 +4578,8 @@
                        later
                        (not (.files-say l))
                        (not (const-sent? l (primitive/code-nth known 0) (last-part spelled)))
-                       (not (stale-const? known)))
-              (records-put! (.roots l) key `(~@known (stale)))
+                       (not (done? l (primitive/code-str "again " key))))
+              (records-put! (.roots l) key (marked-stale known))
               0)
             ; a sync's files say it as it is: it is sent with the edit
             (when (and (entry? known)
@@ -4560,14 +4591,7 @@
                          (None [] true)))
               (set! (.handled l) (primitive/code-str "again " key) 1)
               (if (or later runs)
-                  (do
-                    ; marked until it is computed: a submission that fails to
-                    ; leaves it to be computed when it is sent again
-                    (unless (stale-const? known) (records-put! (.roots l) key `(~@known (stale))) 0)
-                    (primitive/code-list-push! (.updates l)
-                                               `(rt/const-again-later! ~(primitive/code-nth `(~(primitive/code-source (primitive/code-nth known 0))) 0)
-                                                                       ~(primitive/code-nth `(~(last-part spelled)) 0)))
-                    0)
+                  (const-later! l key known)
                   (const-again-now! l entries owner known (primitive/datum->syntax (primitive/code-nth known 0) (last-part spelled)) name names))
               0)
             0))
@@ -4662,7 +4686,299 @@
   (and (> (primitive/code-count known) 4)
        (primitive/code-list? (primitive/code-nth known 4))
        (> (primitive/code-count (primitive/code-nth known 4)) 0)
-       (= (primitive/code-source (primitive/code-nth (primitive/code-nth known 4) 0)) "stale")))
+       (let [mark (primitive/code-source (primitive/code-nth (primitive/code-nth known 4) 0))]
+         (or (= mark "stale") (= mark "changed") (= mark "anew")))))
+
+;;; Whether KNOWN, a constant's record, is of a form the program has not compiled yet
+;;; (`lower-const!`): what that is computed from is not the compiler's to say.
+(defn uncompiled-const? [(known Code)] (-> bool)
+  (and (stale-const? known)
+       (= (primitive/code-source (primitive/code-nth (primitive/code-nth known 4) 0)) "anew")))
+
+;;; KNOWN, a constant's record, marked as one to compute again (`stale-const?`).
+(defn marked-stale [(known Code)] (-> Code)
+  (if (uncompiled-const? known) known `(~@(reload/rr-body known 0 4) (stale))))
+
+;;; Whether OWNER, as the compiler names it, is a constant of the program.
+(defn constant? [(owner Code)] (-> bool)
+  (match (primitive/definition-kind owner)
+    (primitive/KindIs [kind] (match kind (primitive/Const [] true) (_ false)))
+    (primitive/KindNotInProgram [] false)
+    (primitive/KindNoProgram [] false)))
+
+;;; Whether the value of TARGET, a constant, or a live function or method with
+;;; something computed in its code, is computed from what RECORDS are the dependents of
+;;; (`dependents-through`).
+(defn computed-among? [(records Code) (target Code)] (-> bool)
+  (let [q (primitive/code-source target)
+        constant (constant? target)
+        (mut found) false]
+    (for [i 0 (primitive/code-count records)]
+      (let [r (primitive/code-nth records i)]
+        (when (and (not (load found))
+                   (= (primitive/code-source (primitive/code-nth r 0)) q)
+                   (or constant (computes-record? r)))
+          (set! found true)
+          0)))
+    (load found)))
+
+;;; Whether R, of `dependents-through`'s, is of a function that computes something.
+(defn computes-record? [(r Code)] (-> bool)
+  (and (= (primitive/code-count r) 4) (= (primitive/code-source (primitive/code-nth r 1)) "computes")))
+
+;;; What this submission has done of the live function or method KEY of MODULE, as what
+;;; is computed in its code is computed again (`done?`).
+(defn computes-key [(module Code) (key Code)] (-> (slice u8))
+  (primitive/code-str "computes " (key-of module key)))
+
+;;; The name under which the live function or method KEY's mark is kept with the
+;;; program's constants (`function-after-landing!`).
+(defn computes-mark [(key Code)] (-> Code)
+  (primitive/syntax->datum (primitive/code-symbol (primitive/code-str "live--computes " (primitive/code-source key)))))
+
+;;; The live function or method KEY of MODULE is compiled again once this edit has
+;;; landed: something in its code is computed at compile time with what the edit
+;;; changes. It is a text in the submission that follows, `(live/const-again "KEY")`, as
+;;; a method's key is no name.
+(defn function-later! [(l (ptr Lowering)) (module Code) (key Code)] (-> i64)
+  (set! (.handled l) (computes-key module key) 1)
+  (primitive/code-list-push! (.updates l)
+                             `(rt/const-again-later! ~(literal (primitive/code-source module))
+                                                     ~(literal (primitive/code-str "\"" (primitive/code-source key) "\""))))
+  0)
+
+;;; What is computed in the code of the live functions and methods RECORDS say
+;;; (`dependents-through`) is computed from CHANGED, which this edit gives another value,
+;;; type or body: each is compiled again as a constant is computed again, with the edit
+;;; when it runs nothing live, and otherwise once the edit has landed. CALLED when
+;;; CHANGED is a function: an eval of that alone leaves what was computed with it, in a
+;;; function as in a constant (research round 70).
+(defn functions-again! [(l (ptr Lowering))
+                        (entries (ptr Table))
+                        (name Code)
+                        (records Code)
+                        (changed (slice u8))
+                        (names (ptr (ArrayList (slice u8))))
+                        (called bool)] (-> i64)
+  (for [i 0 (primitive/code-count records)]
+    (let [r (primitive/code-nth records i)]
+      (when (computes-record? r)
+        (let [target (primitive/code-nth r 0)
+              module (primitive/code-nth r 2)
+              key (primitive/code-nth r 3)
+              e (entry-of entries module key)
+              sent (and (submits-in? (.submitted l) module key) (not (sent-as-it-is? l module key)))]
+          (when (and (entry? e)
+                     (not (version? e))
+                     (not (leaving? l e))
+                     (!= (primitive/code-source target) changed)
+                     (not (done? l (computes-key module key)))
+                     (not (done? l (primitive/code-str "pending " (primitive/code-source target))))
+                     (or (not called) (.files-say l) sent)
+                     ; left for later by the edit, as it lays out a type it uses: it is
+                     ; compiled once that has landed
+                     (not (and (> (len (load names)) 0) (done? l (key-of module key))))
+                     ; two computed from each other: each once (`constant-changed!`)
+                     (not (computed-among? (dependents-through l entries `(~target) true)
+                                           (qualified-symbol target changed))))
+            (if (or sent
+                    (computed-live? entries (qualified-implementation e))
+                    (awaits-another? l (primitive/code-source target)))
+                (function-later! l module key)
+                (do
+                  (set! (.handled l) (computes-key module key) 1)
+                  (recheck-entries! l entries `(~e) (primitive/code-nth `(()) 0) names)))
+            0))
+        0)))
+  0)
+
+;;; Whether what the compiler names Q is computed from another constant or function
+;;; still to be computed again than the one that is, as this submission does
+;;; (`lower-consts-again!`).
+(defn awaits-another? [(l (ptr Lowering)) (q (slice u8))] (-> bool)
+  (> (match (get (load (.handled l)) (primitive/code-str "awaits " q)) (Some [n] n) (None [] 0)) 1))
+
+;;; F, the live function or method KEY of L's module, is sent by this edit, with
+;;; something computed at compile time in it that may run what the edit defines again:
+;;; it is compiled again once the edit has landed if so, as a constant is
+;;; (`after-landing!`). E is the one the program has, or `()`.
+(defn function-after-landing! [(l (ptr Lowering)) (entries (ptr Table)) (key Code) (f Code) (e Code)] (-> i64)
+  (when (and (or (names-name? (primitive/code-source f) "comptime")
+                 (and (entry? e) (computed-live? entries (qualified-implementation e))))
+             (not (done? l (computes-key (.module l) key))))
+    (let [changed (changed-with l entries key)]
+      (settled-text! l (primitive/code-str "\"" (primitive/code-source key) "\""))
+      (when (> (primitive/code-count changed) 0)
+        (function-later! l (.module l) key)
+        ; kept as a constant's mark is, under a name nothing has
+        (let [mark (computes-mark key)]
+          (records-put! (.roots l)
+                        (primitive/code-str "const " (key-of (.module l) mark))
+                        `(~(.module l) ~mark () (const ~mark 0) (changed ~@changed))))
+        0))
+    0)
+  0)
+
+;;; Whether this submission has done KEY (`Lowering.handled`).
+(defn done? [(l (ptr Lowering)) (key (slice u8))] (-> bool)
+  (match (get (load (.handled l)) key) (Some [_] true) (None [] false)))
+
+;;; The constant with KEY, its record KNOWN, is computed again once this edit has
+;;; landed, whatever it is then.
+(defn const-later! [(l (ptr Lowering)) (key (slice u8)) (known Code)] (-> i64)
+  (set! (.handled l) (primitive/code-str "again " key) 1)
+  ; marked until it is computed: a submission that fails to leaves it to be computed
+  ; when it is sent again
+  (records-put! (.roots l) key (marked-stale known))
+  (primitive/code-list-push! (.updates l)
+                             `(rt/const-again-later! ~(literal (primitive/code-source (primitive/code-nth known 0)))
+                                                     ~(literal (primitive/code-source (primitive/code-nth known 1)))))
+  0)
+
+;;; The constant TARGET has another value with this edit, or the live function TARGET
+;;; another value computed in its code. Each constant computed from
+;;; it, as it is written or in what its compile-time code calls, however far, is
+;;; computed again, by an eval as by a sync: with this edit when it is computed by
+;;; nothing live, and otherwise once the edit has landed, as until then a live
+;;; function's cell holds its code as it was, the value it had in it (research round
+;;; 70). One the edit gives another form is computed as it says (`after-landing!`).
+(defn constant-changed! [(l (ptr Lowering))
+                         (entries (ptr Table))
+                         (name Code)
+                         (target Code)
+                         (names (ptr (ArrayList (slice u8))))] (-> i64)
+  (let [records (dependents-through-calls l entries target)
+        changed (primitive/code-source target)]
+    (functions-again! l entries name records changed names false)
+    (for [i 0 (primitive/code-count records)]
+      (let [owner (primitive/code-nth (primitive/code-nth records i) 0)]
+        (when (constant? owner)
+          (let [spelled (primitive/code-source owner)
+                key (primitive/code-str "const " (module-of-name spelled) " " (last-part spelled))
+                known (records-get (.roots l) key)]
+            (when (and (entry? known)
+                       (not (done? l (primitive/code-str "again " key)))
+                       (not (done? l (primitive/code-str "anew " key)))
+                       (not (done? l (primitive/code-str "pending " spelled)))
+                       (not (const-anew? l known))
+                       ; two computed from each other, which no build has: each is
+                       ; computed from the other as it was, once
+                       (!= spelled changed)
+                       ; (unless the edit writes TARGET anew: what it was computed
+                       ; from is not what it is)
+                       (or (done? l (primitive/code-str "anew const " (module-of-name changed) " " (last-part changed)))
+                           (not (computed-among? (dependents-through l entries `(~owner) true) target))))
+              (if (or (computed-live? entries owner)
+                      (awaits-another? l spelled)
+                      (and (not (same-text? (primitive/code-nth known 0) (.module l)))
+                           (constant-sent? l (primitive/code-nth known 0) (primitive/code-nth known 1))))
+                  (const-later! l key known)
+                  (do
+                    (set! (.handled l) (primitive/code-str "again " key) 1)
+                    (const-again-now! l
+                                      entries
+                                      owner
+                                      known
+                                      (primitive/datum->syntax (primitive/code-nth known 0) (last-part spelled))
+                                      name
+                                      names)))
+              0))
+          0)))
+    0))
+
+;;; Whether L's module gives the constant KNOWN is the record of another form.
+(defn const-anew? [(l (ptr Lowering)) (known Code)] (-> bool)
+  (let [(mut found) false]
+    (when (same-text? (primitive/code-nth known 0) (.module l))
+      (for [i 1 (primitive/code-count (.forms l))]
+        (let [f (primitive/code-nth (.forms l) i)]
+          (when (and (const-form? f)
+                     (same-text? (primitive/code-nth f 1) (primitive/code-nth known 1))
+                     (not (same-text? f (primitive/code-nth known 3))))
+            (set! found true)
+            0)))
+      0)
+    (load found)))
+
+;;; Whether the submission defines the constant NAME of MODULE, in whichever of its
+;;; modules.
+(defn constant-sent? [(l (ptr Lowering)) (module Code) (name Code)] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (primitive/code-count (.submitted l))]
+      (let [r (primitive/code-nth (.submitted l) i)]
+        (when (and (same-text? (primitive/code-nth r 0) module) (submits? (primitive/code-nth r 2) name))
+          (set! found true)
+          0)))
+    (load found)))
+
+;;; Whether F, a constant's definition, has more than a number or a text to work out:
+;;; a form that is no arithmetic, which may run a function at compile time.
+(defn computes? [(f Code)] (-> bool)
+  (let [(mut found) false]
+    (when (primitive/code-list? f)
+      (let [count (primitive/code-count f)]
+        (when (and (> count 0) (primitive/code-sym? (primitive/code-nth f 0)))
+          (let [head (primitive/code-source (primitive/code-nth f 0))]
+            (unless (or (= head "const") (= head "+") (= head "-") (= head "*") (= head "/") (= head "%")
+                        (= head "cast") (= head ":") (= head "sizeof"))
+              (set! found true)
+              0))
+          0)
+        (for [i 0 count]
+          (when (and (not (load found)) (computes? (primitive/code-nth f i))) (set! found true) 0)))
+      0)
+    (load found)))
+
+;;; What the program had that this submission defines again, but for NAME, the constant,
+;;; function or method of L's module asked for: the compiler's name for each function, method and constant.
+(defn changed-with [(l (ptr Lowering)) (entries (ptr Table)) (name Code)] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (for [i 0 (primitive/code-count (.submitted l))]
+      (let [r (primitive/code-nth (.submitted l) i)
+            module (primitive/code-nth r 0)
+            keys (primitive/code-nth r 1)
+            constants (primitive/code-nth r 2)]
+        (for [k 0 (primitive/code-count keys)]
+          (let [e (entry-of entries module (primitive/code-nth keys k))]
+            (when (and (entry? e)
+                       (not (version? e))
+                       (or (not (same-text? (entry-name e) name)) (not (same-text? module (.module l)))))
+              (let [target (target-of l e)]
+                (when (and (> (primitive/code-count target) 0) (in-program? (primitive/code-nth target 0)))
+                  (primitive/code-list-push! out (primitive/code-nth target 0))
+                  0))
+              0)))
+        (for [k 0 (primitive/code-count constants)]
+          (let [c (primitive/code-nth constants k)]
+            (when (and (or (not (same-text? c name)) (not (same-text? module (.module l))))
+                       (in-program? (qualified module c)))
+              (primitive/code-list-push! out (qualified module c))
+              0)))))
+    (primitive/code-list-done out)))
+
+(defn in-program? [(target Code)] (-> bool)
+  (match (primitive/definition-kind target)
+    (primitive/KindIs [_] true)
+    (primitive/KindNotInProgram [] false)
+    (primitive/KindNoProgram [] false)))
+
+;;; F, a constant of L's module with KEY, is defined as F says, with what it runs at
+;;; compile time as the program has it. What that may be is not the compiler's to say
+;;; before the edit has landed: when the edit defines something else again, the
+;;; submission that follows looks at what F came to be computed from, and computes it
+;;; again when that is one of those (`lower-consts-again!`; research rounds 41 and 70).
+(defn after-landing! [(l (ptr Lowering)) (entries (ptr Table)) (key (slice u8)) (name Code) (f Code)] (-> i64)
+  (let [known `(~(.module l) ~name () ~f)]
+    (set! (.handled l) (primitive/code-str "anew " key) 1)
+    (if (done? l (primitive/code-str "again " key))
+        (do (records-put! (.roots l) key (marked-stale known)) 0)
+        (let [changed (if (computes? f) (changed-with l entries name) `())]
+          (if (= (primitive/code-count changed) 0)
+              (do (records-put! (.roots l) key known) 0)
+              (do
+                (const-later! l key known)
+                (records-put! (.roots l) key `(~@known (changed ~@changed)))
+                0))))))
 
 ;;; Whether the edit L lowers sends the constant NAME of MODULE itself.
 (defn const-sent? [(l (ptr Lowering)) (module Code) (name (slice u8))] (-> bool)
@@ -4681,17 +4997,33 @@
 ;;; resolves to, as T has it), and of each function a `comptime` is hoisted
 ;;; into: what a constant computed at compile time with TARGET depends on it by
 ;;; (research round 28).
-(defn dependents-through-calls [(t (ptr Table)) (target Code)] (-> Code)
+(defn dependents-through-calls [(l (ptr Lowering)) (t (ptr Table)) (target Code)] (-> Code)
+  (dependents-through l t `(~target) false))
+
+;;; `dependents-through-calls` of each of TARGETS; with CONSTANTS, of each constant
+;;; computed from one too, and so on: every constant whose value comes from theirs.
+;;; A live function or method with something computed from one in its own code, as a
+;;; `comptime` in it is, is said too, `(NAME computes MODULE KEY)`, NAME as a call of it
+;;; resolves: that value is in its code (research round 70).
+(defn dependents-through [(l (ptr Lowering)) (t (ptr Table)) (targets Code) (constants bool)] (-> Code)
   (let [out (primitive/code-list-new)
         (mut queue) (ArrayList::new [Code] (malloc-allocator))
         (mut seen) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))
         (mut at) 0]
-    (push! (mut queue) target)
-    (set! (mut seen) (primitive/code-source target) 1)
+    (for [i 0 (primitive/code-count targets)]
+      (reach! (mut queue) (mut seen) (primitive/code-nth targets i)))
     (loop
       (if (>= (load at) (len queue))
           (break)
+          ; what nothing computed at compile time reaches is called by nothing that is:
+          ; once all that is known, the rest of the callers are not looked at, so an
+          ; edit to what a whole program calls does not look at the program
+          ; (research round 70)
+          (if (and (not (look-further! t))
+                   (match (get (.found t) (primitive/code-source (get queue (load at)))) (Some [_] false) (None [] true)))
+              (do (set! at (+ (load at) 1)) 0)
           (let [here (get queue (load at))
+                computed (starts-with (last-part (primitive/code-source here)) "hoisted$")
                 records (match (meta/dependents here)
                           (primitive/Answer [records] records)
                           (primitive/NotInProgram [] `())
@@ -4700,40 +5032,140 @@
             (for [i 0 (primitive/code-count records)]
               (let [r (primitive/code-nth records i)
                     owner (primitive/code-nth r 0)
-                    (mut caller) owner
                     (mut position)
-                      (match (get (.by-spelling (load t)) (primitive/code-source owner))
+                      (match (get (.by-spelling t) (primitive/code-source owner))
                         (Some [p] p)
                         (None [] -1))]
                 (primitive/code-list-push! out r)
-                ; a live function's implementation, by its function's name
-                (loop (if (< (load position) 0)
-                          (break)
-                          (let [e (get (.items (load t)) (load position))]
-                            (when (and (entry? e) (names? owner (entry-module e) (entry-implementation e)))
-                              (set! caller (qualified (entry-module e) (entry-name e)))
-                              (set! position -1)
-                              0)
-                            (when (>= (load position) 0)
-                              (set! position (get (.same-spelling (load t)) (load position)))
-                              0))))
-                (when (and (or (starts-with (last-part (primitive/code-source owner)) "hoisted$")
-                               (match (primitive/definition-kind owner)
-                                 (primitive/KindIs [kind]
-                                                   (match kind
-                                                     (primitive/Function [] true)
-                                                     (primitive/Generic [] true)
-                                                     (_ false)))
-                                 (primitive/KindNotInProgram [] false)
-                                 (primitive/KindNoProgram [] false)))
-                           (match (get seen (primitive/code-source (load caller))) (Some [_] false) (None [] true)))
-                  (set! (mut seen) (primitive/code-source (load caller)) 1)
-                  (push! (mut queue) (load caller))
+                (when (or (>= (load position) 0)
+                          (starts-with (last-part (primitive/code-source owner)) "hoisted$")
+                          (and constants (constant? owner))
+                          (match (primitive/definition-kind owner)
+                            (primitive/KindIs [kind]
+                                              (match kind
+                                                (primitive/Function [] true)
+                                                (primitive/Generic [] true)
+                                                (_ false)))
+                            (primitive/KindNotInProgram [] false)
+                            (primitive/KindNoProgram [] false)))
+                  (if (< (load position) 0)
+                      (reach! (mut queue) (mut seen) owner)
+                      ; a live function's or method's implementation, by what a
+                      ; call of it names. One this edit has compiled again
+                      ; already is spelled as it was and is another: it is known
+                      ; by how it is spelled (research round 70)
+                      (loop (if (< (load position) 0)
+                                (break)
+                                (let [e (get (.items t) (load position))]
+                                  (when (entry? e)
+                                    (let [named (target-of l e)]
+                                      (when (> (primitive/code-count named) 0)
+                                        (when computed
+                                          (primitive/code-list-push! out
+                                                                     `(~(primitive/code-nth named 0) computes
+                                                                         ~(entry-module e)
+                                                                         ~(entry-name e)))
+                                          0)
+                                        (reach! (mut queue) (mut seen) (primitive/code-nth named 0))
+                                        0))
+                                    0)
+                                  (set! position (get (.same-spelling t) (load position)))
+                                  0))))
                   0)
-                0)))))
+                0))))))
     (free! (mut queue))
     (free! (mut seen))
     (primitive/code-list-done out)))
+
+;;; Look at the dependencies of one more definition that something is computed from at
+;;; compile time, by the program as it was when the edit began: what is hoisted out of
+;;; a `comptime`, each constant that is more than a number or a text, and all they
+;;; depend on. False when there is none left: `found` has them all.
+;;;
+;;; A caller and a dependency are the same edge, so what is computed from a definition is
+;;; found from either end. Who calls it may be the whole program, and what anything is
+;;; computed from mostly is little, but may be much: `dependents-through` takes a step at
+;;; each end in turn, and is done when either is.
+(defn look-further! [(t (ptr Table))] (-> bool)
+  (unless (.looking t)
+    (set! (.looking t) true)
+    (match (meta/dependents (primitive/syntax->datum (primitive/code-symbol "coil.core.comptime")))
+      (primitive/Answer [records]
+                        (do
+                          (for [i 0 (primitive/code-count records)]
+                            (let [owner (primitive/code-nth (primitive/code-nth records i) 0)]
+                              ; a function is not computed: what is hoisted from it is
+                              (when (or (starts-with (last-part (primitive/code-source owner)) "hoisted$") (constant? owner))
+                                (found! t owner)
+                                0)))
+                          0))
+      (primitive/NotInProgram [] 0)
+      (primitive/NoProgram [] 0))
+    (let [roots (state-roots (primitive/code-session-state (empty-state)))]
+      (for [i 0 (primitive/code-count roots)]
+        (let [record (primitive/code-nth roots i)]
+          (when (and (const-form? (primitive/code-nth record 3))
+                     (primitive/code-list? (primitive/code-nth (primitive/code-nth record 3)
+                                                               (- (primitive/code-count (primitive/code-nth record 3)) 1))))
+            (found! t (qualified (primitive/code-nth record 0) (primitive/code-nth record 1)))
+            0))))
+    0)
+  (if (>= (.looked-at t) (len (.looked t)))
+      false
+      (let [records (dependencies-of (get (.looked t) (.looked-at t)))]
+        (set! (.looked-at t) (+ (.looked-at t) 1))
+        (for [i 0 (primitive/code-count records)]
+          (let [target (primitive/code-nth (primitive/code-nth records i) 1)]
+            (when (and (primitive/code-sym? target) (not (library? (primitive/code-source target))))
+              (found! t target)
+              0)))
+        true)))
+
+;;; Whether Q is a definition of Coil's library or of live's: neither is defined again,
+;;; nor depends on what is.
+(defn library? [(q (slice u8))] (-> bool)
+  (or (starts-with q "coil.") (starts-with q "live.")))
+
+;;; TARGET is one something is computed from; a live function's or method's, or its
+;;; implementation's, name stands for both, whichever of those spelled so it is.
+(defn found! [(t (ptr Table)) (target Code)] (-> i64)
+  (let [q (primitive/code-source target)]
+    (when (match (get (.found t) q) (Some [_] false) (None [] true))
+      (set! (field t found) q 1)
+      (push! (field t looked) target)
+      (let [entries (state-entries (primitive/code-session-state (empty-state)))
+            (mut at) (match (get (.by-spelling t) q) (Some [p] p) (None [] -1))]
+        (loop (if (< (load at) 0)
+                  (break)
+                  (do
+                    (when (< (load at) (primitive/code-count entries))
+                      (push! (field t looked) (qualified-implementation (primitive/code-nth entries (load at))))
+                      0)
+                    (set! at (get (.same-spelling t) (load at)))
+                    0)))
+        ; a method is called by the name of its impl's, `TRAIT$TYPE$NAME`, and
+        ; implemented by a function that is spelled as its name is
+        (let [(mut dollar) -1]
+          (for [i 0 (len q)] (when (= (cast i64 (get q i)) 36) (set! dollar i) 0))
+          (when (and (> (load dollar) 0) (not (starts-with (last-part q) "hoisted$")))
+            (let [start (primitive/code-str (subslice q (+ (load dollar) 1) (len q)) " of ")]
+              (for [i 0 (primitive/code-count entries)]
+                (let [e (primitive/code-nth entries i)]
+                  (when (starts-with (primitive/code-source (entry-name e)) start)
+                    (found! t (qualified-implementation e))
+                    0))))
+            0))
+        0)
+      0)
+    0))
+
+;;; TARGET is looked at too, once.
+(defn reach! [(queue (ptr (ArrayList Code))) (seen (ptr (HashMap (slice u8) i64))) (target Code)] (-> i64)
+  (when (match (get (load seen) (primitive/code-source target)) (Some [_] false) (None [] true))
+    (set! seen (primitive/code-source target) 1)
+    (push! queue target)
+    0)
+  0)
 
 ;;; Compute again OWNER, a constant whose record is KNOWN, LOCAL by its own
 ;;; name: define it again from its source, written where NAME is, and check
@@ -4778,7 +5210,7 @@
                 (primitive/code-list-push! (.report l) `(redefined ~local))
                 ; a constant that reads it is computed again with it (research
                 ; round 28)
-                (constants-again! l entries name owner names)
+                (constant-changed! l entries name owner names)
                 0))))
 
 ;;; A type the compiler says reads OWNER, a constant: a struct, a sum, a trait
@@ -4798,16 +5230,170 @@
           0)))
     (load found)))
 
-;;; Lower F, `(live/const-again NAME)`, which the submission that follows an edit
-;;; sends for a constant of L's module computed by calling a function the edit
-;;; defined again (`constants-again-of!`).
-(defn lower-const-again! [(l (ptr Lowering)) (entries (ptr Table)) (f Code)] (-> i64)
-  (let [name (primitive/code-nth f 1)
-        key (primitive/code-str "const " (key-of (.module l) name))
-        known (records-get (.roots l) key)]
-    (if (entry? known)
-        (const-again-now! l entries (qualified (.module l) name) known name name (no-types))
-        (do (primitive/report f "live/const-again: this module has no such constant") 0))))
+;;; Whether F is a form of two parts or more headed HEAD.
+(defn headed? [(f Code) (head Code)] (-> bool)
+  (and (primitive/code-list? f)
+       (> (primitive/code-count f) 1)
+       (primitive/code-eq (primitive/code-nth f 0) head)))
+
+;;; Lower the `(live/const-again NAME)` forms of L's module, all at the first of them:
+;;; the submission that follows an edit sends one for each constant to compute again
+;;; (`constants-again-of!`, `constant-changed!`, `after-landing!`). One computed from
+;;; another that is to be computed again, here or in another module
+;;; (`live/consts-waiting`), is left for the submission after this one: each is computed
+;;; once, when what it is computed from is (research round 70).
+(defn lower-consts-again! [(l (ptr Lowering)) (entries (ptr Table)) (f Code)] (-> i64)
+  (unless (done? l "constants again")
+    (set! (.handled l) "constants again" 1)
+    (let [(mut pending) (ArrayList::new [Again] (malloc-allocator))
+          (mut own) 0]
+      (for [i 1 (primitive/code-count (.forms l))]
+        (let [g (primitive/code-nth (.forms l) i)]
+          (when (headed? g `live/const-again)
+            (match (again-of l entries (.module l) (primitive/code-nth g 1))
+              (Some [a] (do (push! (mut pending) a) (set! own (+ (load own) 1)) 0))
+              ; a function deleted since
+              (None [] 0))
+            0)))
+      (for [i 1 (primitive/code-count (.forms l))]
+        (let [g (primitive/code-nth (.forms l) i)]
+          (when (headed? g `live/consts-waiting)
+            (for [k 1 (primitive/code-count g)]
+              (let [c (primitive/code-nth g k)]
+                (match (again-of l entries (primitive/code-nth c 0) (primitive/code-nth c 1))
+                  (Some [a] (do (push! (mut pending) a) 0))
+                  (None [] 0))))
+            0)))
+      (for [i 0 (len pending)]
+        (let [a (get pending i)
+              (mut counted) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))]
+          (set! (.handled l) (primitive/code-str "pending " (primitive/code-source (.target a))) 1)
+          (for [k 0 (primitive/code-count (.from a))]
+            (let [q (primitive/code-source (primitive/code-nth (primitive/code-nth (.from a) k) 0))
+                  awaits (primitive/code-str "awaits " q)]
+              (when (match (get counted q) (Some [_] false) (None [] true))
+                (set! (mut counted) q 1)
+                (set! (.handled l) awaits (+ 1 (match (get (load (.handled l)) awaits) (Some [n] n) (None [] 0))))
+                0)))
+          (free! (mut counted))
+          0))
+      (for [i 0 (load own)]
+        (let [a (get pending i)]
+          (cond (again-waits? (mut pending) i)
+                  (do
+                    (primitive/code-list-push! (.updates l)
+                                               `(rt/const-again-later! ~(literal (primitive/code-source (.module l)))
+                                                                       ~(literal (primitive/code-source (.written a)))))
+                    0)
+                (not (computed-from-changed? l entries a))
+                  (do
+                    (records-put! (.roots l) (.key a) (if (.function a) `() `(~@(reload/rr-body (.known a) 0 4))))
+                    0)
+                (.function a)
+                  (do
+                    (records-put! (.roots l) (.key a) `())
+                    (set! (.handled l) (computes-key (.module l) (.name a)) 1)
+                    (recheck-entries! l entries `(~(entry-of entries (.module l) (.name a))) (primitive/code-nth `(()) 0) (no-types))
+                    (constant-changed! l entries (.written a) (.target a) (no-types)))
+                :else (compute-again! l entries (mut pending) i f))
+          0))
+      (free! (mut pending))
+      0))
+  0)
+
+;;; What is to be computed again: the constant, or the live function or method whose
+;;; code something is computed in (FUNCTION), NAME of its module, TARGET as the compiler
+;;; names it and WRITTEN as the submission does; its record, KNOWN, under KEY; what is
+;;; computed from it, FROM (`dependents-through`); and whether the program has compiled
+;;; it as it is written, as this submission begins.
+(defstruct Again
+  [(target Code) (written Code) (name Code) (function bool) (key (slice u8)) (known Code) (from Code) (uncompiled bool)])
+
+(defn again-of [(l (ptr Lowering)) (entries (ptr Table)) (module Code) (written Code)] (-> (Option Again))
+  (if (primitive/code-string? written)
+      (let [name (primitive/syntax->datum (primitive/code-symbol (primitive/code-str written)))
+            e (entry-of entries module name)
+            named (if (entry? e) (target-of l e) `())]
+        (if (= (primitive/code-count named) 0)
+            (None)
+            (let [key (primitive/code-str "const " (key-of module (computes-mark name)))]
+              (Some (Again :target (primitive/code-nth named 0) :written written :name name :function true
+                           :key key
+                           :known (records-get (.roots l) key)
+                           :from (dependents-through l entries `(~(primitive/code-nth named 0)) true)
+                           :uncompiled false)))))
+      (let [key (primitive/code-str "const " (key-of module written))
+            known (records-get (.roots l) key)
+            target (qualified module written)]
+        (if (entry? known)
+            (Some (Again :target target :written written :name written :function false
+                         :key key
+                         :known known
+                         :from (dependents-through l entries `(~target) true)
+                         :uncompiled (uncompiled-const? known)))
+            (None)))))
+
+;;; Whether the one at I of PENDING is for a submission after this one: it is computed
+;;; from another of them. Two computed from each other do not wait. What one not
+;;; compiled yet is computed from nobody can say: it waits for each that is compiled,
+;;; and is computed from none such itself.
+(defn again-waits? [(pending (ptr (ArrayList Again))) (i i64)] (-> bool)
+  (let [a (get (load pending) i)
+        (mut waits) false]
+    (for [k 0 (len (load pending))]
+      (let [b (get (load pending) k)]
+        (when (and (not (load waits)) (!= k i))
+          (if (.uncompiled a)
+              (when (not (.uncompiled b))
+                (let [(mut after) false]
+                  (for [u 0 (len (load pending))]
+                    (let [c (get (load pending) u)]
+                      (when (and (.uncompiled c) (computed-among? (.from c) (.target b))) (set! after true) 0)))
+                  (unless (load after) (set! waits true) 0))
+                0)
+              (when (and (computed-among? (.from b) (.target a)) (not (computed-among? (.from a) (.target b))))
+                (set! waits true)
+                0))
+          0)))
+    (load waits)))
+
+;;; Compute again the constant at I of PENDING, of L's module, for F, a form of the
+;;; submission.
+(defn compute-again! [(l (ptr Lowering)) (entries (ptr Table)) (pending (ptr (ArrayList Again))) (i i64) (f Code)] (-> i64)
+  (let [a (get (load pending) i)
+        name (primitive/datum->syntax (primitive/code-nth f 0) (primitive/code-source (.name a)))
+        others (primitive/code-list-new)]
+    (set! (.handled l) (primitive/code-str "again " (.key a)) 1)
+    (const-again-now! l entries (.target a) (.known a) name name (no-types))
+    ; nor is it said which of several not compiled yet is computed from which: once
+    ; they are, the one that is computed from another is computed again
+    (when (.uncompiled a)
+      (for [k 0 (len (load pending))]
+        (when (!= k i) (primitive/code-list-push! others (.target (get (load pending) k))) 0))
+      (let [changed (primitive/code-list-done others)
+            now (records-get (.roots l) (.key a))]
+        (when (and (> (primitive/code-count changed) 0) (not (stale-const? now)))
+          (const-later! l (.key a) now)
+          (records-put! (.roots l) (.key a) `(~@(reload/rr-body now 0 4) (changed ~@changed)))
+          0))
+      0)
+    0))
+
+;;; Whether A is to be computed again: unless it was sent with an edit that defined
+;;; others again (`after-landing!`), when it runs something live and is computed from one
+;;; of those.
+(defn computed-from-changed? [(l (ptr Lowering)) (entries (ptr Table)) (a Again)] (-> bool)
+  (if (and (entry? (.known a))
+           (stale-const? (.known a))
+           (= (primitive/code-source (primitive/code-nth (primitive/code-nth (.known a) 4) 0)) "changed"))
+      (and (computed-live? entries
+                           (if (.function a)
+                               (qualified-implementation (entry-of entries (primitive/code-nth (.known a) 0) (.name a)))
+                               (.target a)))
+           (let [mark (primitive/code-nth (.known a) 4)]
+             (computed-among? (dependents-through l entries `(~@(reload/rr-body mark 1 (primitive/code-count mark))) true)
+                              (.target a))))
+      true))
 
 ;;; The form of L's edit that defines the global NAME, or `()`.
 (defn submitted-global [(l (ptr Lowering)) (name Code)] (-> Code)
@@ -6556,44 +7142,22 @@
   (or (= c 32) (= c 10) (= c 9) (= c 13) (= c 40) (= c 41) (= c 91) (= c 93)
       (= c 123) (= c 125) (= c 34) (= c 39) (= c 96) (= c 126) (= c 64) (= c 44) (= c 47)))
 
-;;; Whether F, a constant new to the program, names a live function this
-;;; submission defines again, or one that calls such a function however far
-;;; up (`dependents-through-calls`): what it computes at compile time may run
-;;; the function, which until the edit lands is the one the program has.
-(defn reaches-redefined? [(l (ptr Lowering)) (entries (ptr Table)) (f Code)] (-> bool)
-  (let [text (primitive/code-source f)
-        (mut found) false]
-    (for [i 0 (primitive/code-count (.submitted l))]
-      (let [r (primitive/code-nth (.submitted l) i)
-            module (primitive/code-nth r 0)
-            keys (primitive/code-nth r 1)]
-        (for [k 0 (primitive/code-count keys)]
-          (let [key (primitive/code-nth keys k)]
-            (when (and (not (load found))
-                       (primitive/code-sym? key)
-                       (entry? (entry-of entries module key)))
-              (when (names-name? text (primitive/code-source key)) (set! found true) 0)
-              (let [callers (dependents-through-calls entries (qualified module key))]
-                (for [c 0 (primitive/code-count callers)]
-                  (when (names-name? text (last-part (primitive/code-source (primitive/code-nth (primitive/code-nth callers c) 0))))
-                    (set! found true)
-                    0)))
-              0)))))
-    (load found)))
-
 ;;; The edit L lowers defines the constant NAME again, or deletes it: one left
 ;;; behind what computes it is so no longer, once it lands
 ;;; (`live.rt/const-settled!`).
 (defn settled! [(l (ptr Lowering)) (name Code)] (-> i64)
+  (settled-text! l (primitive/code-source name)))
+
+(defn settled-text! [(l (ptr Lowering)) (name (slice u8))] (-> i64)
   (primitive/code-list-push! (.updates l)
-                                           `(rt/const-settled! ~(primitive/code-nth `(~(primitive/code-source (.module l))) 0)
-                                                               ~(primitive/code-nth `(~(primitive/code-source name)) 0)))
+                             `(rt/const-settled! ~(literal (primitive/code-source (.module l))) ~(literal name)))
   0)
 
 ;;; Lower F, a constant. One the program has is defined again as F says, and
 ;;; what reads it is compiled again: a function, or a global, which keeps what
-;;; its cell holds. A type or another constant that reads it was made from the
-;;; value it had, and such an edit is refused.
+;;; its cell holds, or a constant, which is computed again (`constant-changed!`).
+;;; A type that reads it was made from the value it had, and such an edit is
+;;; refused.
 (defn lower-const! [(l (ptr Lowering)) (entries (ptr Table)) (f Code)] (-> i64)
   (let [name (primitive/code-nth f 1)
         target (qualified (.module l) name)
@@ -6608,32 +7172,14 @@
           (not defined)
             (do
               (primitive/code-list-push! (.out l) f)
-              (records-put! (.roots l) key `(~(.module l) ~name () ~f))
+              (after-landing! l entries key name f)
               (primitive/code-list-push! (.report l) `(defined ~name))
               (readers-again! l entries name)
-              ; what it computes at compile time with a function the edit
-              ; defines again runs the function the program has: computed
-              ; again once the edit has landed (research round 41)
-              (let [again (primitive/code-str "again " key)]
-                (when (and (match (get (load (.handled l)) again) (Some [_] false) (None [] true))
-                           (reaches-redefined? l entries f))
-                  (set! (.handled l) again 1)
-                  (primitive/code-list-push! (.updates l)
-                                             `(rt/const-again-later! ~(primitive/code-nth `(~(primitive/code-source (.module l))) 0)
-                                                                     ~(primitive/code-nth `(~(primitive/code-source name)) 0)))
-                  0))
               0)
           (and (entry? known) (same-text? (primitive/code-nth known 3) f) (stale-const? known))
             ; computed with a function as it was, sent again: computed again
             ; once the edit has landed, with the function as it is then
-            (let [again (primitive/code-str "again " key)]
-              (unless (match (get (load (.handled l)) again) (Some [_] true) (None [] false))
-                (set! (.handled l) again 1)
-                (primitive/code-list-push! (.updates l)
-                                           `(rt/const-again-later! ~(primitive/code-nth `(~(primitive/code-source (.module l))) 0)
-                                                                   ~(primitive/code-nth `(~(primitive/code-source name)) 0)))
-                0)
-              0)
+            (if (done? l (primitive/code-str "again " key)) 0 (const-later! l key known))
           (and (entry? known) (same-text? (primitive/code-nth known 3) f)) 0
           :else
             (let [owners
@@ -6645,7 +7191,7 @@
               (for [i 0 (primitive/code-count owners)]
                 (let [owner (primitive/code-nth (primitive/code-nth owners i) 0)
                       kind (made-from-constant (primitive/code-nth owners i))]
-                  (when (and (not (load refused)) (> (len kind) 0))
+                  (when (and (not (load refused)) (> (len kind) 0) (!= kind "constant"))
                     (set! refused true)
                     (primitive/code-session-condition! (not-implemented))
                     (primitive/report f
@@ -6657,13 +7203,31 @@
                                                           (primitive/code-source name)
                                                           "` had"))
                     0)))
+              ; nor is one that a type, a global or a declaration was made from, computed
+              ; from it, however far (research round 70)
+              (unless (load refused)
+                (let [records (dependents-through l entries `(~target) true)]
+                  (for [i 0 (primitive/code-count records)]
+                    (let [owner (primitive/code-nth (primitive/code-nth records i) 0)
+                          reader (if (and (not (load refused)) (constant? owner)) (type-reader owner) "")]
+                      (when (> (len reader) 0)
+                        (set! refused true)
+                        (primitive/code-session-condition! (not-implemented))
+                        (primitive/report f
+                                          (primitive/code-str "live does not support changing a constant that `"
+                                                              (primitive/code-source owner)
+                                                              "` is computed from yet, when something was made from the value that had: `"
+                                                              reader
+                                                              "`"))
+                        0))))
+                0)
               ; computed with a live function's code for the types as they were: it
               ; keeps its value until the edit has landed, and is computed then, as
               ; it is written now (research round 69)
               (when (and (not (load refused)) (lays-types? l) (names-live? entries f))
                 (set! refused true)
                 (set! (.handled l) (primitive/code-str "again " key) 1)
-                (records-put! (.roots l) key `(~(.module l) ~name () ~f (stale)))
+                (records-put! (.roots l) key `(~(.module l) ~name () ~f (anew)))
                 (primitive/code-list-push! (.updates l)
                                            `(rt/const-again-later! ~(literal (primitive/code-source (.module l)))
                                                                    ~(literal (primitive/code-source name))))
@@ -6671,7 +7235,7 @@
               (unless (load refused)
                 (primitive/code-list-push! (.out l) `(retire-const ~name))
                 (primitive/code-list-push! (.out l) f)
-                (records-put! (.roots l) key `(~(.module l) ~name () ~f))
+                (after-landing! l entries key name f)
                 (other-meaning! l)
                 (recheck-dependents! l entries target name (no-types))
                 ; a `defn*` that reads it has the old value in its code: it
@@ -6680,6 +7244,7 @@
                 (reshape-globals! l entries name target (no-types))
                 (primitive/code-list-push! (.report l) `(redefined ~name))
                 (settled! l name)
+                (constant-changed! l entries name target (no-types))
                 0)
               0))))
 
@@ -6961,10 +7526,8 @@
               (delete-form? f) (lower-deletion! (mut l) entries f m)
               (migrate-form? f) (lower-migration! (mut l) f i)
               (or (files-say-form? f) (frees-form? f)) 0
-              (and (primitive/code-list? f)
-                   (= (primitive/code-count f) 2)
-                   (primitive/code-eq (primitive/code-nth f 0) `live/const-again))
-                (lower-const-again! (mut l) entries f)
+              (headed? f `live/const-again) (lower-consts-again! (mut l) entries f)
+              (headed? f `live/consts-waiting) 0
               (global-form? f) (lower-global! (mut l) entries f)
               (const-form? f) (lower-const! (mut l) entries f)
               (or (member-form? f `live/init) (member-form? f `live/becomes)) 0
@@ -8936,7 +9499,8 @@
 ;;; neither what it held nor what it will (research round 8). The compiler
 ;;; says what each node names (`code-decl`).
 (defn refuse-rebuilt-reads! [(modules Code)] (-> i64)
-  (let [(mut rebuilt) (ArrayList::new [(slice u8)] (malloc-allocator))]
+  (let [(mut rebuilt) (ArrayList::new [(slice u8)] (malloc-allocator))
+        (mut bound) (ArrayList::new [(slice u8)] (malloc-allocator))]
     (for [mi 0 (primitive/code-count modules)]
       (let [m (primitive/code-nth modules mi)]
         (for [i 1 (primitive/code-count m)]
@@ -8948,9 +9512,10 @@
               end (if (own-module? m) (primitive/code-count m) 1)]
           (for [i 1 end]
             (let [f (primitive/code-nth m i)]
-              (when (reshape-impl? f) (rebuilt-reads! f f (mut rebuilt)) 0)))))
+              (when (reshape-impl? f) (rebuilt-reads! f f (mut rebuilt) (mut bound)) 0)))))
       0)
     (free! (mut rebuilt))
+    (free! (mut bound))
     0))
 
 ;;; The global NODE names, qualified, or "".
@@ -8989,8 +9554,14 @@
 
 ;;; Report each node of F, a form inside the Reshape impl IMPL, that names one
 ;;; of REBUILT.
-(defn rebuilt-reads! [(impl Code) (f Code) (rebuilt (ptr (ArrayList (slice u8))))] (-> i64)
-  (let [global (global-named f)]
+(defn rebuilt-reads! [(impl Code)
+                      (f Code)
+                      (rebuilt (ptr (ArrayList (slice u8))))
+                      ; the names bound around F: a field a `live/becomes` reads by
+                      ; its name is not the global of that name (research round 70)
+                      (bound (ptr (ArrayList (slice u8))))]
+  (-> i64)
+  (let [global (if (and (primitive/code-sym? f) (named? bound (primitive/code-source f))) "" (global-named f))]
     (if (and (> (len global) 0) (named? rebuilt global))
         (do
           (primitive/code-session-condition! (not-implemented))
@@ -9006,11 +9577,30 @@
                            (primitive/Declared [_ kind name _]
                                                (if (= (primitive/code-source name) "coil.primitive.field") 2 -1))
                            (primitive/DeclUnresolved [] -1)
-                           (primitive/DeclAmbiguous [] -1))]
+                           (primitive/DeclAmbiguous [] -1))
+                before (len (load bound))
+                ; an arm of a `match`, `(Variant [NAME…] …)`, or a `let`, whose
+                ; names are bound in what follows
+                binds (and (> (primitive/code-count f) 2)
+                           (primitive/code-vector? (primitive/code-nth f 1))
+                           (primitive/code-sym? (primitive/code-nth f 0)))
+                lets (and binds
+                          (let [head (last-part (primitive/code-source (primitive/code-nth f 0)))]
+                            (or (= head "let") (= head "let*"))))]
+            (when binds
+              (let [names (primitive/code-nth f 1)]
+                (for [i 0 (primitive/code-count names)]
+                  (let [n (primitive/code-nth names i)]
+                    (if (and lets (= (% i 2) 1))
+                        (rebuilt-reads! impl n rebuilt bound)
+                        (let [name (let-name n)] (when (> (len name) 0) (push! bound name) 0)))
+                    0)))
+              0)
             (for [i 0 (primitive/code-count f)]
-              (unless (= i field-at)
-                (rebuilt-reads! impl (primitive/code-nth f i) rebuilt)
-                0)))
+              (unless (or (= i field-at) (and binds (= i 1)))
+                (rebuilt-reads! impl (primitive/code-nth f i) rebuilt bound)
+                0))
+            (loop (if (<= (len (load bound)) before) (break) (do (pop! bound) 0))))
           0))
     0))
 
@@ -10442,6 +11032,7 @@
                           (let [item (primitive/code-nth items (.item site))
                                 said (carried-why item site)]
                             (name-site! (mut sites) s (primitive/code-nth item 0))
+                            (when generic (starts-again! module source parameters (.node site) (primitive/code-nth item 0) forms) 0)
                             (when (> (len said) 0)
                               (primitive/code-list-push! (.report t)
                                                          `(carried ~(primitive/code-nth source 1) ~(literal said)))
@@ -10554,6 +11145,29 @@
                                `(~module ~name ~accessor
                                    (def ~name (~cell :cell (~(primitive/code-nth node 0) ~(primitive/code-nth node 1))))))
     (unless (named? (field t walks) text) (push! (field t walks) text) 0)
+    0))
+
+;;; The accessor NAME of MODULE, of storage the generic function F keeps, is declared
+;;; again when what NODE starts it with is not what it was: an instance the program has
+;;; keeps its storage, as Coil keeps that of a name, and one made from now on starts as F
+;;; says now (research round 70).
+(defn starts-again! [(module Code) (f Code) (parameters Code) (node Code) (name Code) (forms CodeBuilder)] (-> i64)
+  (let [now (primitive/code-list-new)]
+    (make-accessor! f parameters node name now)
+    (let [made (primitive/code-list-done now)
+          first (primitive/code-nth made 1)
+          had (match (primitive/definition-source (qualified module (suffixed name "--first")))
+                (primitive/Answer [form] form)
+                (primitive/NotInProgram [] `())
+                (primitive/NoProgram [] `()))]
+      (when (and (entry? had)
+                 (!= (primitive/code-source (primitive/code-nth had (- (primitive/code-count had) 1)))
+                     (primitive/code-source (primitive/code-nth first (- (primitive/code-count first) 1)))))
+        (primitive/code-list-push! forms `(retire-defn ~name))
+        (primitive/code-list-push! forms `(retire-defn ~(suffixed name "--first")))
+        (primitive/code-list-push! forms (primitive/code-nth made 0))
+        (primitive/code-list-push! forms first)
+        0))
     0))
 
 ;;; The accessor NAME of the storage NODE asks for in the generic function F,

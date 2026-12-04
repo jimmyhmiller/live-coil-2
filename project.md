@@ -347,7 +347,8 @@ and each of its instances is built again.
   storage of another name had, or what it had before an earlier edit took it out,
   the reply says `(carried f "…")` (research round 65): nothing tells a name that
   is another from other storage that came as the first went. What it starts with
-  is read once: another value there is no edit to what it holds. An initializer
+  is read once: another value there is no edit to what it holds. A generic's for a type it
+  had none of starts with what the function says now (`starts-again!`; research round 70). An initializer
   that no longer is of the type pauses the function, and what the storage held is
   carried all the same. Storage a definition no longer asks for is kept, for when
   it is put back.
@@ -544,6 +545,19 @@ program's own), and code run at compile time. Each has the queue compiled first
 again is never left. One that cannot be compiled when it is called is waited for, as
 a paused function is.
 
+A thread that calls one waits for the compiler in the middle of its region, at a call
+nobody who wrote it knows to wait. It lets go of its region, as the compiler has to put the
+function in its cell, and only what is compiled so lands meanwhile (`quiet?`,
+`lands-left!`; research round 70): its region goes on with the program as it was, and an
+edit waits for it to end, as for any region.
+
+An expression is compiled for the program as it is, and has its turn from then
+(`expression-next!`): no edit lands before it has begun, nor does an expression compiled
+after it begin. An edit that has waited for the program and finds one when it has the
+session gives way to it (`give-way!`). So a call is answered as of when it was sent, not by
+what its connection sent after it, and never runs code compiled for values as they had
+been (research round 70).
+
 ### Changing a trait
 
 Send the trait again as it is to be. It is declared again, and with it every
@@ -719,10 +733,28 @@ functions or held in regions (research round 33). The note an edit that does
 wait gives says a fix that lands ahead of it is written for the program as it
 is now, before the waiting edit.
 
+A constant given another value takes with it, by an eval as by a sync, each constant
+computed from it, as it is written or in what its compile-time code calls, however far
+(`constant-changed!`; research round 70): with the edit when nothing live runs to compute
+it, and otherwise once the edit has landed. One that a type, a global or a signature was
+made from, however far from the constant sent, refuses the edit. A live function or method
+with a `comptime` in its own code holds what that came to, and is compiled again as a
+constant is computed again (`functions-again!`). What an edit sends beside other changes
+is compiled with the functions the program has: the submission that follows looks at what
+it came to be computed from, which only the compiler can say, and then, and computes it
+again when that is something the edit changed (`after-landing!`). Each is computed after
+what it is computed from, and once: one that waits for another of the same or another
+module (`live/consts-waiting`) goes in the submission after (`lower-consts-again!`). Two
+computed from each other, which an edit can make and no build has, are each computed from
+the other as it was. What is computed from a definition is looked for from both ends in
+turn, its callers and what anything computed depends on (`look-further!`), so an edit to
+what a whole program calls does not look at the program.
+
 A constant computed from a type, `(sizeof T)`, is defined again with it, and
-what reads it is compiled again. A constant computed at compile time by calling a live
+what reads it is compiled again; so is one computed by a function that uses the type. A
+constant computed at compile time by calling a live
 function, `(const S (comptime (fsum 6)))`, keeps its value when the function
-alone is defined again ("Keeps old value"). Sent again with it, unchanged as
+alone is defined again by an eval ("Keeps old value"). Sent again with it, unchanged as
 it is, it is computed again (research round 26): the compiler has it depend
 on the function its `comptime` is hoisted into, which calls `fsum`, and it is
 computed in a submission that follows the edit, `(live/const-again S)`, once
