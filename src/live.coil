@@ -2684,9 +2684,10 @@
 
 ;;; Say that a thread inside what calls TARGET, a function live doesn't call through a cell,
 ;;; may be inside TARGET: the body of one may be put in its caller, which is then all that is
-;;; on a stack of it. LLVM puts what it likes there, in a release, and any backend may what
-;;; says `:inline (Always)` or `(Hint)` (round 75). A live function's implementation is called
-;;; through its cell, and stays a function of its own.
+;;; on a stack of it. The compiler says whether the program's code may be built so
+;;; (`primitive/bodies-moved?`: LLVM, optimizing). One that says `:inline (Always)` or
+;;; `(Hint)` may be in any code, and one that says `(Never)` in none (round 75). A live function's implementation is called through its cell, and stays
+;;; a function of its own.
 (defn note-inlined! [(l (ptr Lowering)) (entries (ptr Table)) (target Code)] (-> i64)
   (when (and (may-inline? target) (note-once? l (primitive/code-str "inlined " (primitive/code-source target))))
     (let [users (dependents-of target)]
@@ -2715,8 +2716,9 @@
                             0)))
       (primitive/NotInProgram [] 0)
       (primitive/NoProgram [] 0))
+    ; what says `:inline (Always)` or `(Hint)` may be put there whatever the code is
     (cond (= (load policy) "(Never)") false
-          (= (len (load policy)) 0) (not (primitive/exact-tail-calls?))
+          (= (len (load policy)) 0) (primitive/bodies-moved?)
           :else true)))
 
 ;;; Whether the program has TARGET as a function.

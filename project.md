@@ -1019,9 +1019,10 @@ given the pointer among them.
 
 In a release a function's body may be in its caller, which is then all a stack shows of it:
 what calls a function live leaves as it is, one the edit waits for, is waited for too, unless
-it says `:inline (Never)` (`note-inlined!`). A debug build does so only for one that says
-`:inline (Always)` or `(Hint)`. A release whose metaprogram asks for exact tail calls is taken
-for a debug build here, as nothing tells the two apart (factory-bugs c9tqcrwsesp).
+it says `:inline (Never)` (`note-inlined!`). One that says nothing is waited for so where the
+compiler says that the program's code may be built so (`primitive/bodies-moved?`,
+factory-bugs c9tqcrwsesp: LLVM, optimizing; needs coil 174fb864 or newer), and one that says
+`:inline (Always)` or `(Hint)` everywhere.
 All of it is said before any of the edit is lowered (`note-holders!`), when the state
 still has what the compiler's answers name. A `defn*` whose address only another `defn*`
 takes is not found, nor is a `(fn …)`, which the compiler has no name for that says whose
