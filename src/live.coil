@@ -2311,9 +2311,12 @@
 
 ;;; `note-called!` of each function the definition NAME may have called and left nothing of
 ;;; itself on the stack: those the compiler says it calls in tail position
-;;; (`coil.meta/tail-calls`), an owner's drop among them. Both backends make a jump of no
-;;; other call in a live program, which asks that of LLVM as it is built
-;;; (`primitive/exact-tail-calls!`); in one whose state doesn't say so, each call counts.
+;;; (`coil.meta/tail-calls`), an owner's drop among them. The native backend makes a jump of
+;;; no other call, and the program's state says so (`primitive/exact-tail-calls?`). LLVM, in
+;;; a release, makes one of any call it finds nothing left to do after, so there each call
+;;; counts. It can be asked not to (`primitive/exact-tail-calls!`), and live doesn't: two
+;;; functions that take different things and call each other then use stack at each call,
+;;; and a recursion a release runs to any depth ends the program (round 74).
 ;;; `_` is a call through a pointer, a trait object or a generic's bound, or the drop of a
 ;;; value of the generic's own type parameter: no name says of what, and it may be any.
 ;;; Answers whether there is such a call.
@@ -9123,9 +9126,6 @@
     (primitive/code-list-like modules (primitive/code-list-done out))))
 
 (defn lower [(modules Code)] (-> Code)
-  ; LLVM then makes a jump of no call but those `meta/tail-calls` says, so what a thread
-  ; holds is found by those (`note-calls!`). Kept in the program's state.
-  (unless (primitive/code-session-active?) (primitive/exact-tail-calls!) 0)
   (lower-modules (with-traits-again (live-closures (plain-forms (serving modules))))))
 
 ; A trait whose methods name a struct or a sum in their signatures is of the type as it

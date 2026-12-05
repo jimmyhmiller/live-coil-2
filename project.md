@@ -963,12 +963,14 @@ what that calls, when it takes a pointer to something such a value has in it, at
 depth, as `(ptr i64)` is for a struct with an `i64` (`note-given!`, `points-inside?`;
 research round 73): a call in tail position leaves no frame of the holder, and what was
 called is all a thread shows of it. The compiler says which those are
-(`coil.meta/tail-calls`), an owner's drop among them, and they are all either backend
-makes a jump of: LLVM, in a release, would make one of any call it finds nothing left to
-do after, and live asks it not to as a program is built (`primitive/exact-tail-calls!`,
-round 74). Recursion goes as deep as before. So a thread inside a function that takes a
-`(ptr i64)` of its own is waited for only when a holder calls that function in tail
-position, and in a program whose state doesn't say it was asked, whenever one calls it.
+(`coil.meta/tail-calls`), an owner's drop among them, and they are all the native backend
+makes a jump of (`primitive/exact-tail-calls?`, round 74): a thread inside a function that
+takes a `(ptr i64)` of its own is waited for only when a holder calls that function in
+tail position. LLVM, in a release, makes a jump of any call it finds nothing left to do
+after, so in a release such a thread is waited for whenever a holder calls the function.
+LLVM can be asked not to (`primitive/exact-tail-calls!`), and live doesn't: functions that
+take different things and call each other in turn would run out of stack in a live
+release, after 100,000 calls or so, where Coil's own release goes on.
 `_` is a call through a pointer: any function whose address the program takes
 (`note-addressed!`), or any impl's method of the trait it goes through. Raw
 bytes count when the value has a byte in it, and otherwise not: a read buffer would be
