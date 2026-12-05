@@ -1012,9 +1012,16 @@ Who called what answers such a pointer is followed by name, and through a trait:
 a trait's method by a bound or a trait object names no impl, and may have called any
 (`note-trait-callers!`, round 75, c9rg5qfnu4z). A generic has no record of the trait that
 bounds it, and is told by its bounds. What live leaves as it is, a `defn*` or a `(fn …)`, is
-followed as a live function is (`note-fixed-holder!`). A call through a function pointer is
-not: Coil says who makes one from the install after f7688064f (`meta/pointer-callers`,
-factory-bugs c9st55incd9).
+followed as a live function is (`note-fixed-holder!`). So is what calls such a function
+through a pointer, as Coil says by the pointer's type (`meta/pointer-callers`,
+`note-pointer-callers!`; it needs the install after f7688064f), a library's function that is
+given the pointer among them.
+
+In a release a function's body may be in its caller, which is then all a stack shows of it:
+what calls a function live leaves as it is, one the edit waits for, is waited for too, unless
+it says `:inline (Never)` (`note-inlined!`). A debug build does so only for one that says
+`:inline (Always)` or `(Hint)`. A release whose metaprogram asks for exact tail calls is taken
+for a debug build here, as nothing tells the two apart (factory-bugs c9tqcrwsesp).
 All of it is said before any of the edit is lowered (`note-holders!`), when the state
 still has what the compiler's answers name. A `defn*` whose address only another `defn*`
 takes is not found, nor is a `(fn …)`, which the compiler has no name for that says whose
