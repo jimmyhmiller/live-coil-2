@@ -2237,7 +2237,9 @@
     (note-users! l entries target)
     (when (match (primitive/definition-source target)
             (primitive/Answer [f]
-                              (hands-out? (if (reload/rr-defn? f) f `(defn ~target ~@(reload/rr-body f 1 (primitive/code-count f))))))
+                              (let [form (function-form f (primitive/code-source target))]
+                                ; what isn't told as a function may hand anything out
+                                (or (not (entry? form)) (hands-out? form))))
             (_ false))
       (note-pointer-callers! l entries target)
       0)
@@ -2249,14 +2251,25 @@
 ;;; definition that calls a pointer that may be TARGET's, as the compiler says
 ;;; (`coil.meta/pointer-callers`; round 75, c9rg5qfnu4z).
 (defn note-pointer-callers! [(l (ptr Lowering)) (entries (ptr Table)) (target Code)] (-> i64)
-  (match (meta/pointer-callers target)
-    (primitive/Answer [owners]
-                      (do
+  (when (address-taken? target)
+    (match (meta/pointer-callers target)
+      (primitive/Answer [owners]
                         (for [i 0 (primitive/code-count owners)]
-                          (note-caller! l entries (primitive/code-nth owners i)))
-                        0))
-    (primitive/NotInProgram [] 0)
-    (primitive/NoProgram [] 0)))
+                          (note-caller! l entries (primitive/code-nth owners i))))
+      (primitive/NotInProgram [] 0)
+      (primitive/NoProgram [] 0))
+    0)
+  0)
+
+;;; Whether the program takes TARGET's address: as the compiler says, a definition depends on
+;;; it so. Every live function's stub takes its own, for the type its cell holds, and that
+;;; is no address the program has (`call-through`).
+(defn address-taken? [(target Code)] (-> bool)
+  (let [records (dependents-of target)
+        (mut found) false]
+    (for [i 0 (primitive/code-count records)]
+      (when (record-says? (primitive/code-nth records i) "address") (set! found true) 0))
+    (load found)))
 
 ;;; OWNER calls what hands out such a pointer: a live function, one live leaves as it is, or
 ;;; one of a library, as `coil.iter.fold` calls the function it is given. What calls a
@@ -2265,8 +2278,8 @@
   (let [e (entry-compiled-as entries owner)
         text (primitive/code-source owner)]
     (cond (entry? e) (note-holder! l entries e)
-          ; a live function's stub, which calls its own cell's
-          (live-owner? entries owner) 0
+          ; a live function's or method's stub, which calls its own cell's
+          (or (live-owner? entries owner) (live-method-stub? l entries text)) 0
           (left-as-written? owner) (note-fixed-holder! l entries owner)
           ; live's own
           (or (live-module? (primitive/datum->syntax owner (module-of-name text)))
@@ -2286,6 +2299,49 @@
                 0)
               0)
           :else 0)))
+
+;;; Whether Q, as the compiler names a method (`MODULE.TRAIT$TYPE$NAME`), is a live method's
+;;; stub.
+(defn live-method-stub? [(l (ptr Lowering)) (entries (ptr Table)) (q (slice u8))] (-> bool)
+  (let [(mut dollar) -1
+        (mut found) false]
+    (for [i 0 (len q)] (when (= (primitive/cast i64 (get q i)) 36) (set! dollar i) 0))
+    (when (>= (load dollar) 0)
+      (let [(mut at) (method-position entries (subslice q (+ (load dollar) 1) (len q)))]
+        (loop (if (or (load found) (< (load at) 0))
+                  (break)
+                  (let [e (get (.items entries) (load at))]
+                    (when (entry? e)
+                      (let [named (target-of l e)]
+                        (when (and (> (primitive/code-count named) 0) (= (primitive/code-source (primitive/code-nth named 0)) q))
+                          (set! found true)
+                          0)))
+                    (set! at (get (.same-method entries) (load at)))))))
+      0)
+    (load found)))
+
+;;; F, the form the compiler says defines the function Q, as a `defn` of its own: F itself, a
+;;; `(fn* …)` as one, or the method of an impl that Q names after its last `$`; `()` for
+;;; anything else.
+(defn function-form [(f Code) (q (slice u8))] (-> Code)
+  (cond (not (primitive/code-list? f)) `()
+        (reload/rr-defn? f) f
+        (and (> (primitive/code-count f) 2)
+             (primitive/code-sym? (primitive/code-nth f 0))
+             (or (= (primitive/code-source (primitive/code-nth f 0)) "fn*") (= (primitive/code-source (primitive/code-nth f 0)) "fn")))
+          `(defn ~(primitive/code-nth f 0) ~@(reload/rr-body f 1 (primitive/code-count f)))
+        (impl-form? f)
+          (let [(mut dollar) -1
+                (mut found) `()]
+            (for [i 0 (len q)] (when (= (primitive/cast i64 (get q i)) 36) (set! dollar i) 0))
+            (let [name (subslice q (+ (load dollar) 1) (len q))]
+              (for [i (impl-methods-at f) (primitive/code-count f)]
+                (let [part (primitive/code-nth f i)]
+                  (when (and (method-part? part) (= (primitive/code-source (primitive/code-nth part 0)) name))
+                    (set! found `(defn ~@(reload/rr-body part 0 (primitive/code-count part))))
+                    0))))
+            (load found))
+        :else `()))
 
 ;;; The live function or method that OWNER, as the compiler answers it, is the implementation
 ;;; of, or `()`.
