@@ -1,0 +1,191 @@
+;;; A trait is declared again with another method, and what is bounded by it is then used
+;;; for a type that is new (research round 73, r72/boundagain.py).
+
+;;@ scenario bounded-again.used: a generic that was used, and what it is defined as again
+;;@ edit
+(module app) (import "live")
+(deftrait Pk [Self] (pk [(s (ref Self))] (-> i64)))
+(defstruct A [(n i64)])
+(impl Pk A (pk [(s (ref A))] (-> i64) (.n s)))
+(defn g [(T Pk)] [(t (ref T))] (-> i64) (+ 1 (pk t)))
+(defn u [] (-> i64) (g (A :n 5)))
+;;@ expect (u) = 6
+;;@ edit
+(module app)
+(deftrait Pk [Self] (pk [(s (ref Self))] (-> i64)) (pk2 [(s (ref Self))] (-> i64)))
+(impl Pk A (pk [(s (ref A))] (-> i64) (.n s)) (pk2 [(s (ref A))] (-> i64) (+ 100 (.n s))))
+;;@ expect (u) = 6
+;;@ edit
+(module app)
+(defstruct N [(k i64)])
+(impl Pk N (pk [(s (ref N))] (-> i64) (* 2 (.k s))) (pk2 [(s (ref N))] (-> i64) (+ 100 (* 2 (.k s)))))
+;;@ expect (g (N :k 4)) = 9
+;;@ expect (pk2 (N :k 4)) = 108
+;;@ expect (u) = 6
+;;@ edit
+(module app)
+(defn g [(T Pk)] [(t (ref T))] (-> i64) (+ 2 (pk t)))
+;;@ expect (g (N :k 4)) = 10
+;;@ expect (u) = 7
+
+;;@ scenario bounded-again.unused: a generic nothing had used
+;;@ edit
+(module app) (import "live")
+(deftrait Pk [Self] (pk [(s (ref Self))] (-> i64)))
+(defstruct A [(n i64)])
+(impl Pk A (pk [(s (ref A))] (-> i64) (.n s)))
+(defn g [(T Pk)] [(t (ref T))] (-> i64) (+ 1 (pk t)))
+;;@ edit
+(module app)
+(deftrait Pk [Self] (pk [(s (ref Self))] (-> i64)) (pk2 [(s (ref Self))] (-> i64)))
+(impl Pk A (pk [(s (ref A))] (-> i64) (.n s)) (pk2 [(s (ref A))] (-> i64) (+ 100 (.n s))))
+;;@ edit
+(module app)
+(defstruct N [(k i64)])
+(impl Pk N (pk [(s (ref N))] (-> i64) (* 2 (.k s))) (pk2 [(s (ref N))] (-> i64) (+ 100 (* 2 (.k s)))))
+;;@ expect (g (N :k 4)) = 9
+;;@ expect (g (A :n 5)) = 6
+
+;;@ scenario bounded-again.put-back: the trait is put back as it was before the new type
+;;@ edit
+(module app) (import "live")
+(deftrait Pk [Self] (pk [(s (ref Self))] (-> i64)))
+(defstruct A [(n i64)])
+(impl Pk A (pk [(s (ref A))] (-> i64) (.n s)))
+(defn g [(T Pk)] [(t (ref T))] (-> i64) (+ 1 (pk t)))
+(defn u [] (-> i64) (g (A :n 5)))
+;;@ expect (u) = 6
+;;@ edit
+(module app)
+(deftrait Pk [Self] (pk [(s (ref Self))] (-> i64)) (pk2 [(s (ref Self))] (-> i64)))
+(impl Pk A (pk [(s (ref A))] (-> i64) (.n s)) (pk2 [(s (ref A))] (-> i64) (+ 100 (.n s))))
+;;@ expect (u) = 6
+;;@ edit
+(module app)
+(deftrait Pk [Self] (pk [(s (ref Self))] (-> i64)))
+(impl Pk A (pk [(s (ref A))] (-> i64) (.n s)))
+;;@ expect (u) = 6
+;;@ edit
+(module app)
+(defstruct N [(k i64)])
+(impl Pk N (pk [(s (ref N))] (-> i64) (* 2 (.k s))))
+;;@ expect (g (N :k 4)) = 9
+;;@ expect (u) = 6
+
+;;@ scenario bounded-again.requires: a generic bounded by a trait that requires it
+;;@ edit
+(module app) (import "live")
+(deftrait Pk [Self] (pk [(s (ref Self))] (-> i64)))
+(defstruct A [(n i64)])
+(impl Pk A (pk [(s (ref A))] (-> i64) (.n s)))
+(deftrait Q [Self] :requires [Pk] (qq [(s (ref Self))] (-> i64)))
+(impl Q A (qq [(s (ref A))] (-> i64) 7))
+(defn g [(T Q)] [(t (ref T))] (-> i64) (+ (qq t) (pk t)))
+;;@ expect (g (A :n 5)) = 12
+;;@ edit
+(module app)
+(deftrait Pk [Self] (pk [(s (ref Self))] (-> i64)) (pk2 [(s (ref Self))] (-> i64)))
+(impl Pk A (pk [(s (ref A))] (-> i64) (.n s)) (pk2 [(s (ref A))] (-> i64) (+ 100 (.n s))))
+;;@ expect (g (A :n 5)) = 12
+;;@ edit
+(module app)
+(defstruct N [(k i64)])
+(impl Pk N (pk [(s (ref N))] (-> i64) (* 2 (.k s))) (pk2 [(s (ref N))] (-> i64) (+ 100 (* 2 (.k s)))))
+(impl Q N (qq [(s (ref N))] (-> i64) 8))
+;;@ expect (g (N :k 4)) = 16
+
+;;@ scenario bounded-again.blanket: a blanket impl for what has it
+;;@ edit
+(module app) (import "live")
+(deftrait Pk [Self] (pk [(s (ref Self))] (-> i64)))
+(defstruct A [(n i64)])
+(impl Pk A (pk [(s (ref A))] (-> i64) (.n s)))
+(deftrait Q [Self] (qq [(s (ref Self))] (-> i64)))
+(impl [(T Pk)] Q T (qq [(s (ref T))] (-> i64) (+ 30 (pk s))))
+;;@ expect (qq (A :n 5)) = 35
+;;@ edit
+(module app)
+(deftrait Pk [Self] (pk [(s (ref Self))] (-> i64)) (pk2 [(s (ref Self))] (-> i64)))
+(impl Pk A (pk [(s (ref A))] (-> i64) (.n s)) (pk2 [(s (ref A))] (-> i64) (+ 100 (.n s))))
+;;@ expect (qq (A :n 5)) = 35
+;;@ edit
+(module app)
+(defstruct N [(k i64)])
+(impl Pk N (pk [(s (ref N))] (-> i64) (* 2 (.k s))) (pk2 [(s (ref N))] (-> i64) (+ 100 (* 2 (.k s)))))
+;;@ expect (qq (N :k 4)) = 38
+
+;;@ scenario bounded-again.generic-struct: an impl of a generic struct, bounded by it
+;;@ edit
+(module app) (import "live")
+(deftrait Pk [Self] (pk [(s (ref Self))] (-> i64)))
+(defstruct A [(n i64)])
+(impl Pk A (pk [(s (ref A))] (-> i64) (.n s)))
+(defstruct Bx [T] [(v T)])
+(impl [(T Pk)] (Bx T) (sum [(s (ref (Bx T)))] (-> i64) (+ 40 (pk (.v s)))))
+;;@ expect (sum (Bx :v (A :n 5))) = 45
+;;@ edit
+(module app)
+(deftrait Pk [Self] (pk [(s (ref Self))] (-> i64)) (pk2 [(s (ref Self))] (-> i64)))
+(impl Pk A (pk [(s (ref A))] (-> i64) (.n s)) (pk2 [(s (ref A))] (-> i64) (+ 100 (.n s))))
+;;@ expect (sum (Bx :v (A :n 5))) = 45
+;;@ edit
+(module app)
+(defstruct N [(k i64)])
+(impl Pk N (pk [(s (ref N))] (-> i64) (* 2 (.k s))) (pk2 [(s (ref N))] (-> i64) (+ 100 (* 2 (.k s)))))
+;;@ expect (sum (Bx :v (N :k 4))) = 48
+
+;;@ scenario bounded-again.nested: a generic that calls another
+;;@ edit
+(module app) (import "live")
+(deftrait Pk [Self] (pk [(s (ref Self))] (-> i64)))
+(defstruct A [(n i64)])
+(impl Pk A (pk [(s (ref A))] (-> i64) (.n s)))
+(defn g [(T Pk)] [(t (ref T))] (-> i64) (+ 1 (pk t)))
+(defn gg [(T Pk)] [(t (ref T))] (-> i64) (+ 1000 (g t)))
+;;@ expect (gg (A :n 5)) = 1006
+;;@ edit
+(module app)
+(deftrait Pk [Self] (pk [(s (ref Self))] (-> i64)) (pk2 [(s (ref Self))] (-> i64)))
+(impl Pk A (pk [(s (ref A))] (-> i64) (.n s)) (pk2 [(s (ref A))] (-> i64) (+ 100 (.n s))))
+;;@ expect (gg (A :n 5)) = 1006
+;;@ edit
+(module app)
+(defstruct N [(k i64)])
+(impl Pk N (pk [(s (ref N))] (-> i64) (* 2 (.k s))) (pk2 [(s (ref N))] (-> i64) (+ 100 (* 2 (.k s)))))
+;;@ expect (gg (N :k 4)) = 1009
+
+;;@ scenario bounded-again.number: a number has it afterwards
+;;@ edit
+(module app) (import "live")
+(deftrait Pk [Self] (pk [(s (ref Self))] (-> i64)))
+(defstruct A [(n i64)])
+(impl Pk A (pk [(s (ref A))] (-> i64) (.n s)))
+(defn g [(T Pk)] [(t (ref T))] (-> i64) (+ 1 (pk t)))
+;;@ expect (g (A :n 5)) = 6
+;;@ edit
+(module app)
+(deftrait Pk [Self] (pk [(s (ref Self))] (-> i64)) (pk2 [(s (ref Self))] (-> i64)))
+(impl Pk A (pk [(s (ref A))] (-> i64) (.n s)) (pk2 [(s (ref A))] (-> i64) (+ 100 (.n s))))
+;;@ edit
+(module app)
+(impl Pk i64 (pk [(s (ref i64))] (-> i64) (* 3 s)) (pk2 [(s (ref i64))] (-> i64) s))
+;;@ expect (g 4) = 13
+;;@ expect (g (A :n 5)) = 6
+
+;;@ scenario bounded-again.together: the trait, the new type and what uses the generic for it are one edit
+;;@ edit
+(module app) (import "live")
+(deftrait Pk [Self] (pk [(s (ref Self))] (-> i64)))
+(defstruct A [(n i64)])
+(impl Pk A (pk [(s (ref A))] (-> i64) (.n s)))
+(defn g [(T Pk)] [(t (ref T))] (-> i64) (+ 1 (pk t)))
+;;@ expect (g (A :n 5)) = 6
+;;@ edit
+(module app)
+(deftrait Pk [Self] (pk [(s (ref Self))] (-> i64)) (pk2 [(s (ref Self))] (-> i64)))
+(impl Pk A (pk [(s (ref A))] (-> i64) (.n s)) (pk2 [(s (ref A))] (-> i64) (+ 100 (.n s))))
+(defstruct N [(k i64)])
+(impl Pk N (pk [(s (ref N))] (-> i64) (* 2 (.k s))) (pk2 [(s (ref N))] (-> i64) (+ 100 (* 2 (.k s)))))
+(defn w [] (-> i64) (g (N :k 4)))
+;;@ expect (w) = 9
+;;@ expect (g (A :n 5)) = 6
