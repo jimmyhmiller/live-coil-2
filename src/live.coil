@@ -2260,30 +2260,126 @@
         (let [callers (dependent-entries entries (primitive/code-nth target 0))]
           (for [i 0 (primitive/code-count callers)]
             (note-holder! l entries (primitive/code-nth callers i))))
-        0))
+        0)
+      (note-trait-callers! l entries e))
     0)
   0)
 
 ;;; The compiler's name for the function or method E, `(NAME)`, or `()` for a
 ;;; method of an impl the program has no more.
 (defn target-of [(l (ptr Lowering)) (e Code)] (-> Code)
+  (if (method-entry? e)
+      (let [form (impl-form-of l e)]
+        (if (entry? form) (method-target form (primitive/code-nth (entry-source e) 1)) `()))
+      (if (version? e) `() `(~(qualified (entry-module e) (entry-name e))))))
+
+;;; Whether E is a method's.
+(defn method-entry? [(e Code)] (-> bool)
+  (match (find (primitive/code-source (entry-name e)) " of ") (Some [_] true) (None [] false)))
+
+;;; The impl that the method E is of, as the program has it, or `()` when it has it no more.
+(defn impl-form-of [(l (ptr Lowering)) (e Code)] (-> Code)
   (let [key (primitive/code-source (entry-name e))
+        name (primitive/code-nth (entry-source e) 1)
+        kept (records-list (.kept l))
         (mut found) `()]
-    (match (find key " of ")
-      (None [] (if (version? e) `() `(~(qualified (entry-module e) (entry-name e)))))
-      (Some [_]
-        (let [kept (records-list (.kept l))]
-          (for [i 0 (primitive/code-count kept)]
-            (let [record (primitive/code-nth kept i)
-                  form (primitive/code-nth record 1)
-                  name (primitive/code-nth (entry-source e) 1)]
-              (when (and (= (primitive/code-count (load found)) 0)
-                         (impl-form? form)
-                         (same-text? (primitive/code-nth record 0) (entry-module e))
-                         (= (primitive/code-source (method-key form name)) key))
-                (set! found (method-target form name))
-                0)))
-          (load found))))))
+    (for [i 0 (primitive/code-count kept)]
+      (let [record (primitive/code-nth kept i)
+            form (primitive/code-nth record 1)]
+        (when (and (= (primitive/code-count (load found)) 0)
+                   (impl-form? form)
+                   (same-text? (primitive/code-nth record 0) (entry-module e))
+                   (= (primitive/code-source (method-key form name)) key))
+          (set! found form)
+          0)))
+    (load found)))
+
+;;; `note-holder!` of each live function that may call E, a trait's method: by its name, or
+;;; through a bound or a trait object, where no name says of whose type (round 75,
+;;; c9rg5qfnu4z). A function that calls only other types' methods of the trait is not one.
+(defn note-trait-callers! [(l (ptr Lowering)) (entries (ptr Table)) (e Code)] (-> i64)
+  (let [form (if (method-entry? e) (impl-form-of l e) `())]
+    (when (and (entry? form) (not (inherent? form)))
+      (let [at (impl-header-at form)
+            type (primitive/code-nth form (+ at 1))
+            head (primitive/code-source (if (and (primitive/code-list? type) (> (primitive/code-count type) 0)) (primitive/code-nth type 0) type))
+            parameter (has-symbol? (if (primitive/code-vector? (primitive/code-nth form 1)) (primitive/code-nth form 1) `()) head)
+            name (primitive/code-source (primitive/code-nth (entry-source e) 1))
+            traits (traits-called l (entry-module e) (primitive/code-source (primitive/code-nth form at)))]
+        (for [t 0 (primitive/code-count traits)]
+          (let [trait (primitive/code-nth traits t)
+                q (primitive/code-source trait)
+                users (dependent-entries entries trait)]
+            (for [i 0 (primitive/code-count users)]
+              (let [u (primitive/code-nth users i)
+                    records (dependencies-of (qualified-implementation u))]
+                (when (or parameter
+                          (not (calls-impl? records q))
+                          (has-record? records (primitive/code-str q "-dyn"))
+                          (calls-method-of? l (entry-module e) records q head name))
+                  (note-holder! l entries u)
+                  0)))
+            ; what is bound by it calls its methods, and has no record of it
+            (for [i 0 (len (.items entries))]
+              (let [u (get (.items entries) i)]
+                (when (and (entry? u) (bound-by? l (entry-module u) (entry-source u) q)) (note-holder! l entries u) 0))))))
+      0)
+    0))
+
+;;; Whether a type parameter of F, a function of MODULE, is bound by the trait Q.
+(defn bound-by? [(l (ptr Lowering)) (module Code) (f Code) (q (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (when (generic? f)
+      (let [bounds (primitive/code-nth f (header-end f))]
+        (for [i 0 (primitive/code-count bounds)]
+          (let [b (primitive/code-nth bounds i)]
+            (when (primitive/code-list? b)
+              (for [k 1 (primitive/code-count b)]
+                (when (denotes? l module (primitive/code-source (primitive/code-nth b k)) q) (set! found true) 0))
+              0))))
+      0)
+    (load found)))
+
+;;; The traits of the program that TEXT, written in MODULE, is the name of: one.
+(defn traits-called [(l (ptr Lowering)) (module Code) (text (slice u8))] (-> Code)
+  (let [out (primitive/code-list-new)]
+    (match (meta/definitions-of-kind (primitive/Trait))
+      (primitive/Answer [names]
+                        (for [i 0 (primitive/code-count names)]
+                          (let [q (primitive/code-nth names i)]
+                            (when (denotes? l module text (primitive/code-source q)) (primitive/code-list-push! out q) 0))))
+      (primitive/NotInProgram [] 0)
+      (primitive/NoProgram [] 0))
+    (primitive/code-list-done out)))
+
+;;; Whether RECORDS, a definition's dependencies, have the method NAME of the trait Q for the
+;;; type TYPE, as MODULE writes it, or an instance of that: `Q$TYPE$NAME`.
+(defn calls-method-of? [(l (ptr Lowering)) (module Code) (records Code) (q (slice u8)) (type (slice u8)) (name (slice u8))]
+  (-> bool)
+  (let [start (primitive/code-str q "$")
+        (mut found) false]
+    (for [i 0 (primitive/code-count records)]
+      (let [text (primitive/code-source (primitive/code-nth (primitive/code-nth records i) 1))]
+        (when (starts-with text start)
+          (let [rest (subslice text (len start) (len text))]
+            (match (find rest "$")
+              (Some [dollar]
+                    (let [of (subslice rest 0 dollar)
+                          method (subslice rest (+ dollar 1) (len rest))]
+                      (when (and (or (= method name) (starts-with method (primitive/code-str name "__")))
+                                 (or (= of type) (denotes? l module type of)))
+                        (set! found true)
+                        0)))
+              (None [] 0)))
+          0)))
+    (load found)))
+
+;;; Whether RECORDS, a definition's dependencies, have one of Q.
+(defn has-record? [(records Code) (q (slice u8))] (-> bool)
+  (let [(mut found) false]
+    (for [i 0 (primitive/code-count records)]
+      (when (= (primitive/code-source (primitive/code-nth (primitive/code-nth records i) 1)) q) (set! found true) 0))
+    (load found)))
 
 ;;; Say that a thread inside what E, a live function that holds such a value, calls may hold
 ;;; a pointer into it as well, when it is given what may be one (`takes-in?`), and so on
