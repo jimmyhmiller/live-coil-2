@@ -65,7 +65,10 @@ the server):
   (`live/reaching`). `(comptime …)` computes with such a function. One that the
   program has is not given again while it runs, whatever the new one does: its
   cell was never published, and an edit that writes it would publish it with the
-  function it starts with. The edit is refused, and a note names the function.
+  function it starts with. The edit is refused, and a note names the function. The
+  compiler could say since round 74 which functions these are
+  (`primitive/compile-time-only`), and the user decided that the refusal stays
+  (2026-12-04, c8bimhjx9rx).
 - An expression runs on a thread of its own, with the program to itself: no
   thread of the program is inside a region while it runs (it waits for the
   frame to end, as an edit does), so it may read and change what the program
