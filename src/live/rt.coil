@@ -3477,8 +3477,9 @@
 ;;; point where that is afterwards. A thread in a blocking call may have read one, and its
 ;;; copy would be left pointing at what nothing reads: whether one is inside a function that
 ;;; may have (`copies-named!`). The edit then stands aside, as when the program cannot be
-;;; had (`publish-begin!`), and waits for the thread too. Where nobody submits it again, it
-;;; is refused, and says why.
+;;; had (`publish-begin!`), and waits for the thread too. Where nobody submits it again,
+;;; nobody reads the threads' frames either, and `publish-begin!` has waited for each of them
+;;; before this: should one be left all the same, the edit is refused, and says why.
 (defn copies-held? [(w (ptr Walk))] (-> bool)
   (let [g (gate)
         e (edit)

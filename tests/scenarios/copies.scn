@@ -1,0 +1,37 @@
+;;; A global keeps a pointer into what an edit builds again, and a thread in a blocking call
+;;; has a copy of it (research round 72, c95pqqg6f9r; tests/running/tail_held.py has more).
+
+;;@ scenario copies.global: the edit waits for the thread, and what that writes is there
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(import "coil.time" :as time)
+(import "coil.thread" :as thread)
+(import "coil.var" :use [Var var-static])
+(defstruct P [(x i64) (y i64)])
+(def p (var-static P (P :x 1 :y 2)))
+(def go (var-static i64 0))
+(def at (var-static (ptr i64) (primitive/cast (ptr i64) 0)))
+(defn y-now [] (-> i64) (.y (.cell p)))
+(defn state [] (-> i64) (primitive/load (.cell go)))
+(defn* nap [(ms i64)] (-> i64) (match (time/Duration::millis ms) (Ok [d] (match (time/sleep d) (Ok [_] 0) (Err [_] 0))) (Err [_] 0)))
+(defn one [] (-> i64)
+  (let [q (primitive/load (.cell at))]
+    (do (primitive/store! (.cell go) 1) (live/blocking (nap 3000)) (primitive/store! q 50) (primitive/store! (.cell go) 2) 0)))
+(defn* run :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8)) (do (live/steady (one)) argument))
+(defn begun [] (-> i64) (do (nap 200) (state)))
+(defn start [] (-> i64)
+  (let [(mut t) (primitive/zeroed thread/Thread)]
+    (primitive/store! (.cell at) (primitive/field (.cell p) y))
+    (thread/Thread::spawn (mut t) (primitive/fnptr-of run) (primitive/cast (ptr i8) 0))
+    0))
+;;@ expect (start) = 0
+;;@ expect (begun) = 1
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 100) (x i64) (y i64)])
+;;@ reports (changed P)
+;;@ expect (state) = 2
+;;@ expect (y-now) = 50
+;;@ expect (.z (.cell p)) = 100
