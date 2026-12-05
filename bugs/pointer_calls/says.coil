@@ -1,0 +1,21 @@
+;;; Says what the compiler has of each function of `app`.
+(module says)
+(import "coil.primitive" :as primitive)
+(import "coil.meta" :as meta)
+(import "coil.str" :use [starts-with])
+(defn text [(a primitive/ProgramAnswer)] (-> (slice u8)) (match a (primitive/Answer [r] (primitive/code-source r)) (_ "none")))
+(defn say-all [(modules Code)] (-> Code)
+  (do
+    (for [i 0 (primitive/code-count modules)]
+      (let [m (primitive/code-nth modules i)]
+        (when (= (primitive/code-source (primitive/code-nth m 0)) "app")
+          (for [k 1 (primitive/code-count m)]
+            (let [f (primitive/code-nth m k)]
+              (when (and (primitive/code-list? f) (starts-with (primitive/code-source (primitive/code-nth f 0)) "defn") (> (primitive/code-count f) 2))
+                (let [q (primitive/syntax->datum (primitive/code-symbol (primitive/code-str "app." (primitive/code-source (primitive/code-nth f 1)))))]
+                  (eprintln "{}: {} | tail {}" (primitive/code-source q) (text (meta/dependencies q)) (text (meta/tail-calls q))))
+                0)
+              0)))
+        0))
+    `(do)))
+(checker say-all)

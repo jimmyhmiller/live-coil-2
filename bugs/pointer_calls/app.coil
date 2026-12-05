@@ -1,0 +1,17 @@
+;;; Which functions call a pointer of a given type: the compiler doesn't say, but for a call in
+;;; tail position (`_` of `meta/tail-calls`).
+;;;
+;;;     cd bugs/pointer_calls
+;;;     coil build app.coil --use says -o app
+(module app)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(defstruct P [(x i64) (y i64)])
+(defn p [] (-> (ptr P)) (primitive/alloc-static P (P :x 1 :y 2)))
+(defn yp [] (-> (ptr i64)) (primitive/field (p) y))
+(defn kept [] (-> (ptr (fnptr (cc/C) [] (ptr i64)))) (primitive/alloc-static (fnptr (cc/C) [] (ptr i64))))
+(defn fill [] (-> i64) (do (primitive/store! (kept) (primitive/fnptr-of yp)) 0))
+(defn calls [] (-> i64) (let [q (primitive/call-ptr (primitive/load (kept)))] (do (primitive/store! q 50) (primitive/load q))))
+(defn reads [] (-> i64) (let [q (primitive/call-ptr (primitive/load (kept)))] (primitive/load q)))
+(defn copies [] (-> i64) (let [f (primitive/load (kept))] (if (= (primitive/cast i64 (primitive/cast (ptr i8) f)) 0) 0 1)))
+(defn main [] (-> i64) (do (fill) (+ (calls) (+ (reads) (copies)))))
