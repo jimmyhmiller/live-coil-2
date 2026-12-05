@@ -91,6 +91,11 @@ CASES = [
     ("a buffer a holder is given too", "(defn rd [(b (ptr u8)) (k i64)] (-> i64) (held))\n(defn also [] (-> i64) (do (set! (.y (.cell p)) 3) (rd (bytes) 3)))", "(rd (bytes) 4)", ANEW, None),
     ("a slice a holder logs too", "(defn log [(s (slice u8))] (-> i64) (held))\n(defn also [] (-> i64) (do (set! (.y (.cell p)) 3) (log \"y\")))", '(log "hi")', ANEW, None),
     ("a generic at a number and at text", "(defn show [T] [(v T)] (-> i64) (held))\n(defn also [] (-> i64) (do (set! (.y (.cell p)) 3) (show 3)))", '(show "hi")', ANEW, None),
+    ("by a generic defn*, to a method of its type parameter's trait", f"(deftrait Put [Self] (put [(self (ptr Self)) (q (ptr i64))] (-> i64)))\n(defstruct M [(k i64)])\n(impl Put M (put [(self (ptr M)) (q (ptr i64))] (-> i64) {WRITE}))\n(def m (var-static M (M :k 1)))\n(defn* on [(T Put)] [(v (ptr T)) (q (ptr i64))] (-> i64) (put v q))\n(defn work [] (-> i64) (on (.cell m) (yp)))", "(work)", ANEW, "(y-now)"),
+    ("by a generic impl's method, to a method of its type parameter's trait", f"(deftrait Put [Self] (put [(self (ptr Self)) (q (ptr i64))] (-> i64)))\n(defstruct M [(k i64)])\n(impl Put M (put [(self (ptr M)) (q (ptr i64))] (-> i64) {WRITE}))\n(defstruct Box1 [T] [(v (ptr T))])\n(impl [(T Put)] (Box1 T) (hand [(self (Box1 T)) (q (ptr i64))] (-> i64) (put (.v self) q)))\n(def m (var-static M (M :k 1)))\n(defn work [] (-> i64) (hand (Box1 [M] :v (.cell m)) (yp)))", "(work)", ANEW, "(y-now)"),
+    # a holder calls what the thread is in, and is on its stack for as long as that call lasts
+    ("what a holder calls too, with something left to do after", "(defn g [(q (ptr i64))] (-> i64) (do (held) (primitive/load q)))\n(defn also [] (-> i64) (+ 1 (g (yp))))", "(g (.cell n))", ANEW, None),
+    ("what a holder calls too, through another", "(defn g [(q (ptr i64))] (-> i64) (do (held) (primitive/load q)))\n(defn on [(q (ptr i64))] (-> i64) (+ 1 (g q)))\n(defn also [] (-> i64) (on (yp)))", "(g (.cell n))", ANEW, None),
     ("a struct that isn't in it", "(defn rdr [(r (ptr R))] (-> i64) (held))\n(defn also [] (-> i64) (do (set! (.y (.cell p)) 3) (rdr (.cell r))))", "(rdr (.cell r))", ANEW, None),
 ]
 

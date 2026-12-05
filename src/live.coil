@@ -2290,40 +2290,51 @@
 ;;; into, as `(ptr i64)` for a field's address doesn't (research round 73).
 (defn note-given! [(l (ptr Lowering)) (entries (ptr Table)) (e Code)] (-> i64)
   (when (first-time? l (primitive/code-str "gives " (key-of (entry-module e) (entry-name e))))
-    (let [source (entry-source e)]
-      (note-calls! l entries (qualified-implementation e))
-      ; a generic's call of a method of its type parameter's trait leaves no record
-      (when (generic? source)
-        (let [bounds (primitive/code-nth source (header-end source))]
-          (for [i 0 (primitive/code-count bounds)]
-            (let [b (primitive/code-nth bounds i)]
-              (when (primitive/code-list? b)
-                (for [k 1 (primitive/code-count b)]
-                  (note-implementors! l entries (last-part (primitive/code-source (primitive/code-nth b k)))))
-                0))))
-        0))
+    (when (note-calls! l entries (qualified-implementation e)) (note-bounds! l entries (entry-source e)) 0)
     0)
   0)
 
-;;; `note-called!` of each function the definition NAME calls. The compiler says which calls
-;;; are in tail position (`coil.meta/tail-calls`), and that is all the native backend makes
-;;; a jump; LLVM, in a release, makes one of any call it finds nothing left to do after. So
-;;; each counts. What it says besides is what no record has: an owner's drop, and `_`, a
-;;; call through a pointer.
-(defn note-calls! [(l (ptr Lowering)) (entries (ptr Table)) (name Code)] (-> i64)
+;;; What F, a function, calls of its own type parameters in tail position leaves no record:
+;;; a method of a trait one is bound by, or the drop of a value of one.
+(defn note-bounds! [(l (ptr Lowering)) (entries (ptr Table)) (f Code)] (-> i64)
+  (when (generic? f)
+    (note-implementors! l entries "Drop")
+    (let [bounds (primitive/code-nth f (header-end f))]
+      (for [i 0 (primitive/code-count bounds)]
+        (let [b (primitive/code-nth bounds i)]
+          (when (primitive/code-list? b)
+            (for [k 1 (primitive/code-count b)]
+              (note-implementors! l entries (last-part (primitive/code-source (primitive/code-nth b k)))))
+            0))))
+    0)
+  0)
+
+;;; `note-called!` of each function the definition NAME may have called and left nothing of
+;;; itself on the stack: those the compiler says it calls in tail position
+;;; (`coil.meta/tail-calls`), an owner's drop among them. Both backends make a jump of no
+;;; other call in a live program, which asks that of LLVM as it is built
+;;; (`primitive/exact-tail-calls!`); in one whose state doesn't say so, each call counts.
+;;; `_` is a call through a pointer, a trait object or a generic's bound, or the drop of a
+;;; value of the generic's own type parameter: no name says of what, and it may be any.
+;;; Answers whether there is such a call.
+(defn note-calls! [(l (ptr Lowering)) (entries (ptr Table)) (name Code)] (-> bool)
   (let [records (dependencies-of name)
         calls
           (match (meta/tail-calls name)
             (primitive/Answer [names] names)
             (primitive/NotInProgram [] `())
-            (primitive/NoProgram [] `()))]
+            (primitive/NoProgram [] `()))
+        exact (primitive/exact-tail-calls?)
+        (mut unnamed) (not exact)]
+    (for [i 0 (primitive/code-count calls)]
+      (when (= (primitive/code-source (primitive/code-nth calls i)) "_") (set! unnamed true) 0))
     (for [i 0 (primitive/code-count records)]
       (let [record (primitive/code-nth records i)
             kind (primitive/code-source (primitive/code-nth record 0))
             target (primitive/code-nth record 1)]
-        (cond (= kind "function") (note-called! l entries target)
+        (cond (= kind "function") (if exact 0 (note-called! l entries target))
               ; through a trait object: whichever impl's it is
-              (and (= kind "trait") (not (calls-impl? records (primitive/code-source target))))
+              (and (load unnamed) (= kind "trait") (not (calls-impl? records (primitive/code-source target))))
                 (note-implementors! l entries (last-part (primitive/code-source target)))
               :else 0)))
     (for [i 0 (primitive/code-count calls)]
@@ -2332,7 +2343,7 @@
             ; a pointer the program keeps: whatever it takes the address of
             (note-addressed! l entries)
             (note-called! l entries target))))
-    0))
+    (load unnamed)))
 
 ;;; `note-taker!` of each function whose address the program takes: a live one's, and of one
 ;;; live leaves as it is where a live function or a global takes it.
@@ -2482,7 +2493,11 @@
 (defn note-fixed-taker! [(l (ptr Lowering)) (entries (ptr Table)) (target Code)] (-> i64)
   (when (first-time? l (primitive/code-str "gives " (primitive/code-source target)))
     (note-text! l (primitive/code-source target))
-    (note-calls! l entries target)
+    (when (note-calls! l entries target)
+      (match (primitive/definition-source target)
+        (primitive/Answer [f] (note-bounds! l entries f))
+        (_ 0))
+      0)
     0)
   0)
 
@@ -9091,6 +9106,9 @@
     (primitive/code-list-like modules (primitive/code-list-done out))))
 
 (defn lower [(modules Code)] (-> Code)
+  ; LLVM then makes a jump of no call but those `meta/tail-calls` says, so what a thread
+  ; holds is found by those (`note-calls!`). Kept in the program's state.
+  (unless (primitive/code-session-active?) (primitive/exact-tail-calls!) 0)
   (lower-modules (with-traits-again (live-closures (plain-forms (serving modules))))))
 
 ; A trait whose methods name a struct or a sum in their signatures is of the type as it
