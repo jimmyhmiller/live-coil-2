@@ -2225,6 +2225,7 @@
 ;;; `note-holder!` of TARGET, a function live leaves as it is.
 (defn note-fixed-holder! [(l (ptr Lowering)) (entries (ptr Table)) (target Code)] (-> i64)
   (note-text! l (primitive/code-source target))
+  (note-inlined! l entries target)
   (note-fixed-taker! l entries target)
   (when (and (note-once? l (primitive/code-str "holder " (primitive/code-source target)))
              (match (primitive/definition-source target)
@@ -2272,6 +2273,7 @@
           (note-once? l (primitive/code-str "library " text))
             (do
               (note-text! l text)
+              (note-inlined! l entries owner)
               (when (match (primitive/definition-source owner)
                       (primitive/Answer [f] (and (reload/rr-defn? f) (hands-out? f)))
                       (_ false))
@@ -2671,6 +2673,7 @@
 (defn note-fixed-taker! [(l (ptr Lowering)) (entries (ptr Table)) (target Code)] (-> i64)
   (when (note-once? l (primitive/code-str "gives " (primitive/code-source target)))
     (note-text! l (primitive/code-source target))
+    (note-inlined! l entries target)
     (when (note-calls! l entries target)
       (match (primitive/definition-source target)
         (primitive/Answer [f] (note-bounds! l entries f))
@@ -2678,6 +2681,50 @@
       0)
     0)
   0)
+
+;;; Say that a thread inside what calls TARGET, a function live doesn't call through a cell,
+;;; may be inside TARGET: the body of one may be put in its caller, which is then all that is
+;;; on a stack of it. LLVM puts what it likes there, in a release, and any backend may what
+;;; says `:inline (Always)` or `(Hint)` (round 75). A live function's implementation is called
+;;; through its cell, and stays a function of its own.
+(defn note-inlined! [(l (ptr Lowering)) (entries (ptr Table)) (target Code)] (-> i64)
+  (when (and (may-inline? target) (note-once? l (primitive/code-str "inlined " (primitive/code-source target))))
+    (let [users (dependents-of target)]
+      (for [i 0 (primitive/code-count users)]
+        (let [owner (primitive/code-nth (primitive/code-nth users i) 0)
+              e (entry-compiled-as entries owner)]
+          (cond (entry? e) (note-text! l (spelling-of e))
+                (live-owner? entries owner) 0
+                (function? owner)
+                  (do
+                    (note-text! l (primitive/code-source owner))
+                    (note-inlined! l entries owner))
+                :else 0))))
+    0)
+  0)
+
+;;; Whether TARGET's body may be put in what calls it.
+(defn may-inline? [(target Code)] (-> bool)
+  (let [(mut policy) ""]
+    (match (meta/annotations target)
+      (primitive/Answer [pairs]
+                        (for [i 0 (primitive/code-count pairs)]
+                          (when (and (primitive/code-eq (primitive/code-nth pairs i) `:inline)
+                                     (< (+ i 1) (primitive/code-count pairs)))
+                            (set! policy (primitive/code-source (primitive/code-nth pairs (+ i 1))))
+                            0)))
+      (primitive/NotInProgram [] 0)
+      (primitive/NoProgram [] 0))
+    (cond (= (load policy) "(Never)") false
+          (= (len (load policy)) 0) (not (primitive/exact-tail-calls?))
+          :else true)))
+
+;;; Whether the program has TARGET as a function.
+(defn function? [(target Code)] (-> bool)
+  (match (primitive/definition-kind target)
+    (primitive/KindIs [kind] (match kind (primitive/Function [] true) (primitive/Generic [] true) (_ false)))
+    (primitive/KindNotInProgram [] false)
+    (primitive/KindNoProgram [] false)))
 
 ;;; Say, for the edit's entry to pass on, that a thread inside what is spelled TEXT may
 ;;; hold what the edit lays out anew.
