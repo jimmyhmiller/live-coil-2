@@ -1,0 +1,5 @@
+;;; Asks for exact tail calls, and says what is said of them afterwards.
+(module asks)
+(import "coil.primitive" :as primitive)
+(defn ask! [(modules Code)] (-> Code) (do (primitive/exact-tail-calls!) (eprintln "exact: {}" (primitive/exact-tail-calls?)) `(do)))
+(checker ask!)

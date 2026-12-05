@@ -1,0 +1,16 @@
+;;; A function's body may be put in its caller, and nothing says whether the program's code is
+;;; built so: `exact-tail-calls?` is of jumps alone.
+;;;
+;;;     cd bugs/inlined_bodies
+;;;     coil build app.coil --release --use asks -o app && otool -tV app
+;;;
+;;; `main` is the only function there, and calls `getpid` itself: nothing of `ask` or `one` is
+;;; on a stack while it does.
+(module app)
+(import "coil.primitive" :as primitive)
+(import "coil.cc" :as cc)
+(extern getpid :cc (cc/C) [] (-> i32))
+(defn ask [] (-> i64) (+ 1 (primitive/cast i64 (getpid))))
+(defn one [(k i64)] (-> i64) (* k (ask)))
+(defn kept [] (-> (ptr (fnptr (cc/C) [i64] i64))) (primitive/alloc-static (fnptr (cc/C) [i64] i64)))
+(defn main [] (-> i64) (do (primitive/store! (kept) (primitive/fnptr-of one)) (if (> (primitive/call-ptr (primitive/load (kept)) 2) 0) 0 1)))
