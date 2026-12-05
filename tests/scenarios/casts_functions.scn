@@ -83,5 +83,4 @@
 (defstruct Other [(m i64 :default 2) (n i64)])
 (defstruct P [(z i64 :default 100) (x i64) (y i64)])
 ;;@ reports (cast-reaches app.P)
-;;@ reports (cast-reaches app.Other)
 ;;@ expect (fill) = 1

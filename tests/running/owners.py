@@ -54,6 +54,19 @@ PLAIN
 (def maybe (Var :cell (primitive/alloc-static (Option D))))
 (def wrap (Var :cell (primitive/alloc-static W)))
 (def other (var-static Other (Other :x 5)))
+(def keyed (Var :cell (primitive/alloc-static (HashMap D i64))))
+(defn key! [] (-> i64)
+  (primitive/store! (.cell keyed) (HashMap::new-scalar [D i64] (malloc-allocator)))
+  (set! (.cell keyed) (D :id 70) 7)
+  0)
+(defn keyed-sum [] (-> i64)
+  (let [(mut t) 0 m (.cell keyed)]
+    (for [i 0 (primitive/load (primitive/field m cap))]
+      (let [e (primitive/index (primitive/load (primitive/field m slots)) i)]
+        (when (= (primitive/load (primitive/field e state)) 1)
+          (set! t (+ (load t) (+ (.id (primitive/field e key)) (primitive/load (primitive/field e val)))))
+          0)))
+    (load t)))
 
 (defn id-of [(d (ref D))] (-> i64) (.id d))
 (defn make! [] (-> i64)
@@ -154,6 +167,12 @@ def main() -> int:
         run("one taken out by the program", start + [
             (d_more, ["(changed D)"]), ("(do (pop! (.cell many)) 0)", "0"), ("(get drops)", "1"), ("(get last-dropped)", "14"), ("(list-sum)", "46"),
             ("(do (remove! (.cell named) 2) 0)", "0"), ("(get drops)", "2"), ("(get last-dropped)", "22")])
+        # a map keyed by one: its entries are not built again, so the edit is refused with
+        # live's reason, and an empty one is laid out anew; neither drops the program's key
+        run("an owner as a map's key", [
+            ("(key!)", "0"), ("(keyed-sum)", "77"), *none, (d_more, ["whose keys are of app.D, which the edit lays out anew"]), *none, ("(keyed-sum)", "77"),
+            ("(do (clear! (.cell keyed)) 0)", "0"), ("(get drops)", "1"), (d_more, ["(changed D)"]), ("(get drops)", "1"),
+            ("(key!)", "0"), ("(keyed-sum)", "77")])
         run("shown through a pointer, and a list of them", start + [
             ("(.cell cell)", ["1"]), *none, ("(.cell wrap)", ["50"]), *none, ("(.cell many)", ["14"]), *none, ("(.cell maybe)", ["40"]), *none,
             ("(.cell four)", ["(ptr (array app.D 4))"]), *none, ("many", []), ("named", []), *none, *asks])

@@ -65,7 +65,10 @@ the server):
   (`live/reaching`). `(comptime …)` computes with such a function. One that the
   program has is not given again while it runs, whatever the new one does: its
   cell was never published, and an edit that writes it would publish it with the
-  function it starts with. The edit is refused, and a note names the function.
+  function it starts with. The edit is refused, and a note names the function. The
+  compiler could say since round 74 which functions these are
+  (`primitive/compile-time-only`), and the user decided that the refusal stays
+  (2026-12-04, c8bimhjx9rx).
 - An expression runs on a thread of its own, with the program to itself: no
   thread of the program is inside a region while it runs (it waits for the
   frame to end, as an edit does), so it may read and change what the program
@@ -719,10 +722,13 @@ deleted it lets what was paused for want of it go on (`readers-again!`).
 
 A new `defn*`, or any definition live leaves as written, is reported
 `(defined NAME)` by live itself; sync no longer adds its own record.
-Coil keeps no warnings for a submission it accepts. That gap is filed in the
-`live-coil-factory-bugs` pad, with a repro in `bugs/accepted_warnings/`. So
-the warning that a thread's entry calls live code outside every region
-(`say-outside!`) is also put in the edit's reply as `(warning TEXT)`. In a
+What the compiler warns of in an edit that lands, a macro's `primitive/warn` or a lint's,
+is in its reply as `(warning TEXT)`, with its place, and in a save's report. An
+expression's are sent before its value, as what it wrote to standard error. Only what is
+in the code that was sent counts: an edit compiles others of the program's functions
+again, and their warnings were said before (`live.nrepl/kept-warnings`,
+`tests/running/said_warnings.py`, round 74). live's own warning that a thread's entry calls live
+code outside every region (`say-outside!`) is such a record too. In a
 session, the live functions it checks for are the state's entries, because
 an edit's modules do not carry `live--live`. The `live` CLI shows a warning
 record as a note (research round 38b).
@@ -751,7 +757,17 @@ other is, and what it holds is looked at as a global's is. Only an address cast 
 another type cannot be in a global's definition: that storage is an accessor's, as a
 generic's is, which live does not walk or build again, so an edit that lays out anew
 its type, or one that it has a pointer to, is refused unless it says how
-(`starts-with-code?`, `tests/running/code_storage.py`).
+(`starts-with-code?`, `tests/running/code_storage.py`). So is one that lays out anew a
+type the function at that address takes or answers by value, though the storage has
+nothing of it: called through the address, the function is as it was (`casts?`, round 74,
+c9ehps5z8x4). What calls it casts the address back first, and names the type to do so;
+where nothing of the program does, the edit lands and it is said (`cast-back?`). An
+address put there later is behind a cast, and is said too (`cast-reaches`). A function
+that is given a pointer to the type, or a value that owns nothing, reads it itself, and
+counts as none of these.
+
+What live keeps of a map's keys while an edit lands is their bytes, and never a key: one
+that has `Drop` is the program's alone (`live.rt/keys-snapshot`, round 74, c9fl5ecabu7).
 
 A thread that holds a pointer into what an edit lays out anew is found by the
 frames of its stack, and those by the names of implementations (`touched?`). A stub
@@ -953,15 +969,29 @@ what that calls, when it takes a pointer to something such a value has in it, at
 depth, as `(ptr i64)` is for a struct with an `i64` (`note-given!`, `points-inside?`;
 research round 73): a call in tail position leaves no frame of the holder, and what was
 called is all a thread shows of it. The compiler says which those are
-(`coil.meta/tail-calls`), and it is all the native backend makes such; but LLVM, in a
-release, makes one of any call it finds nothing left to do after. So each call counts,
-and a thread inside a function that takes a `(ptr i64)` of its own is waited for when a
-holder calls that function too. What `tail-calls` says besides is an owner's drop, and
-`_` for a call through a pointer: that is any function whose address the program takes
-(`note-addressed!`). Through a pointer LLVM alone makes a jump of, none is found. Raw
+(`coil.meta/tail-calls`), an owner's drop among them, and they are all the native backend
+makes a jump of (`primitive/exact-tail-calls?`, round 74): a thread inside a function that
+takes a `(ptr i64)` of its own is waited for only when a holder calls that function in
+tail position. LLVM, in a release, makes a jump of any call it finds nothing left to do
+after, so in a release such a thread is waited for whenever a holder calls the function.
+LLVM can be asked not to (`primitive/exact-tail-calls!`), and live doesn't: functions that
+take different things and call each other in turn would run out of stack in a live
+release, after 100,000 calls or so, where Coil's own release goes on.
+`_` is a call through a pointer: any function whose address the program takes
+(`note-addressed!`), or any impl's method of the trait it goes through. Raw
 bytes count when the value has a byte in it, and otherwise not: a read buffer would be
 taken for a pointer cast from one, and an edit would wait for each thread that reads. A
 global's definition again moves what it holds to another cell, and is looked at alike.
+A method is told on a stack by its module and name alone, since a thread may be in one an
+earlier edit replaced: a thread in another type's method of that name is waited for too.
+
+A global may keep such a pointer, and its type need not say so, as `(ptr i64)` doesn't. What
+reads that global then has a copy, which points at the value as it was once the edit has
+built it again, though the global itself is repointed. Which globals keep one, only the
+edit's survey finds. So the edit's entry says who uses each global that may
+(`note-copies!`), and once the survey has found one that does, a thread in a blocking call
+inside such a function is waited for: the edit gives the program back and is sent again
+(`live.rt/copies-held?`, round 74, c95pqqg6f9r).
 All of it is said before any of the edit is lowered (`note-holders!`), when the state
 still has what the compiler's answers name. A `defn*` whose address only another `defn*`
 takes is not found, nor is a `(fn …)`, which the compiler has no name for that says whose
@@ -989,6 +1019,14 @@ An edit that waits can be stopped (`interrupt`; round 59), by its id, or by none
 when the session serves nothing else: it waits no longer, nothing of it lands,
 its client is answered `interrupted`, and the edits behind it have their turn. A
 sync's client is told what its edit waits for, as an eval's is.
+
+A program may compile in a `coil.jit` session of its own. Coil compiles for one thread
+of a process at a time, and refuses another's at once (`jit-busy?`). Live rests a
+millisecond and sends the same again, until it is compiled or its client interrupts it
+(`live.nrepl/again-when-free?`, `tests/running/busy_compiler.py`; round 74). An edit that
+has the program to itself by then gives it back: what the program compiles may wait for a
+thread the edit keeps from going on. The program's own compile is refused in the same way
+while live's runs, and it has to try again too.
 
 Requests that edit take turns, in the order they came (`Turns`; research round
 63). One that waits for its turn is told so after a second, and every five, and

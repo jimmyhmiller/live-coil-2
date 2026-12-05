@@ -1,0 +1,13 @@
+;;; An import in a module that a transform-once gives back declares nothing, as Coil's
+;;; compiler-tests/parity/transform-once-import-inert.coil says. Once a transform changes
+;;; that module, a build that keeps its state looks for the import's module.
+;;;
+;;;     cd bugs/state_inert_import
+;;;     coil build app.coil --use adds -o app                        : builds
+;;;     coil build app.coil --use adds -o app --emit-state app.state : "namespace 'no.such.module' was not found"
+(module app)
+(import "coil.primitive" :as primitive)
+(defn add-mod [(modules Code)] (-> Code)
+  (primitive/code-concat modules `((madeup (import "no.such.module" :as nsm) (defn* f [] (-> i64) 1)))))
+(transform-once add-mod)
+(defn main [] (-> i64) 0)

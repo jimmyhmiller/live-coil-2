@@ -58,6 +58,9 @@ MORE
 ANEW = "(defstruct P [(z i64 :default 77) (x i64) (y i64)])"
 WRITE = "(do (held) (primitive/store! q 50) (primitive/load q))"
 
+AT = ("(def at (var-static (ptr i64) (primitive/cast (ptr i64) 0)))\n"
+      "(defn fill [] (-> i64) (do (primitive/store! (.cell at) (yp)) 0))\n")
+
 # name, what is defined, what the thread runs, the edit, and what is asked after it and is to be 50;
 # None: the edit is to land while the thread is in its call
 CASES = [
@@ -91,10 +94,25 @@ CASES = [
     ("a buffer a holder is given too", "(defn rd [(b (ptr u8)) (k i64)] (-> i64) (held))\n(defn also [] (-> i64) (do (set! (.y (.cell p)) 3) (rd (bytes) 3)))", "(rd (bytes) 4)", ANEW, None),
     ("a slice a holder logs too", "(defn log [(s (slice u8))] (-> i64) (held))\n(defn also [] (-> i64) (do (set! (.y (.cell p)) 3) (log \"y\")))", '(log "hi")', ANEW, None),
     ("a generic at a number and at text", "(defn show [T] [(v T)] (-> i64) (held))\n(defn also [] (-> i64) (do (set! (.y (.cell p)) 3) (show 3)))", '(show "hi")', ANEW, None),
+    ("by a generic defn*, to a method of its type parameter's trait", f"(deftrait Put [Self] (put [(self (ptr Self)) (q (ptr i64))] (-> i64)))\n(defstruct M [(k i64)])\n(impl Put M (put [(self (ptr M)) (q (ptr i64))] (-> i64) {WRITE}))\n(def m (var-static M (M :k 1)))\n(defn* on [(T Put)] [(v (ptr T)) (q (ptr i64))] (-> i64) (put v q))\n(defn work [] (-> i64) (on (.cell m) (yp)))", "(work)", ANEW, "(y-now)"),
+    ("by a generic impl's method, to a method of its type parameter's trait", f"(deftrait Put [Self] (put [(self (ptr Self)) (q (ptr i64))] (-> i64)))\n(defstruct M [(k i64)])\n(impl Put M (put [(self (ptr M)) (q (ptr i64))] (-> i64) {WRITE}))\n(defstruct Box1 [T] [(v (ptr T))])\n(impl [(T Put)] (Box1 T) (hand [(self (Box1 T)) (q (ptr i64))] (-> i64) (put (.v self) q)))\n(def m (var-static M (M :k 1)))\n(defn work [] (-> i64) (hand (Box1 [M] :v (.cell m)) (yp)))", "(work)", ANEW, "(y-now)"),
+    # it read the pointer from a global, whose type says nothing of P (c95pqqg6f9r)
+    ("a copy of a pointer a global keeps", AT + f"(defn one [] (-> i64) (let [q (primitive/load (.cell at))] {WRITE}))", "(do (fill) (+ 0 (one)))", ANEW, "(y-now)"),
+    ("a copy of one, given to another function", AT + f"(defn g [(q (ptr i64))] (-> i64) {WRITE})\n(defn one [] (-> i64) (g (primitive/load (.cell at))))", "(do (fill) (one))", ANEW, "(y-now)"),
+    ("a copy of one, by another function that answers it", AT + f"(defn at-now [] (-> (ptr i64)) (primitive/load (.cell at)))\n(defn one [] (-> i64) (let [q (at-now)] {WRITE}))", "(do (fill) (+ 0 (one)))", ANEW, "(y-now)"),
+    ("a copy of one in a struct a global keeps", f"(defstruct Cur [(k i64) (q (ptr i64))])\n(def cur (var-static Cur (Cur :k 0 :q (primitive/cast (ptr i64) 0))))\n(defn fill [] (-> i64) (do (set! (.q (.cell cur)) (yp)) 0))\n(defn one [] (-> i64) (let [q (.q (.cell cur))] {WRITE}))", "(do (fill) (+ 0 (one)))", ANEW, "(y-now)"),
+    ("a copy of one into a global defined again", AT.replace("(yp)", "(.cell n)") + f"(defn one [] (-> i64) (let [q (primitive/load (.cell at))] {WRITE}))", "(do (fill) (+ 0 (one)))", "(def n (var-static i64 9))", "(n-now)"),
+    ("a copy of one that points elsewhere", AT.replace("(yp)", "(.cell n)") + "(defn one [] (-> i64) (let [q (primitive/load (.cell at))] (do (held) (primitive/load q))))", "(do (fill) (+ 0 (one)))", ANEW, None),
+    # a holder calls what the thread is in, and is on its stack for as long as that call lasts:
+    # not in a release, where LLVM may make a jump of the call all the same, and the edit waits
+    ("what a holder calls too, with something left to do after", "(defn g [(q (ptr i64))] (-> i64) (do (held) (primitive/load q)))\n(defn also [] (-> i64) (+ 1 (g (yp))))", "(g (.cell n))", ANEW, None),
+    ("what a holder calls too, through another", "(defn g [(q (ptr i64))] (-> i64) (do (held) (primitive/load q)))\n(defn on [(q (ptr i64))] (-> i64) (+ 1 (g q)))\n(defn also [] (-> i64) (on (yp)))", "(g (.cell n))", ANEW, None),
     ("a struct that isn't in it", "(defn rdr [(r (ptr R))] (-> i64) (held))\n(defn also [] (-> i64) (do (set! (.y (.cell p)) 3) (rdr (.cell r))))", "(rdr (.cell r))", ANEW, None),
 ]
 
 
+# what is only so where the compiler says each jump (`exact-tail-calls?`)
+DEBUG_ONLY = {"what a holder calls too, with something left to do after", "what a holder calls too, through another"}
 # `--release` builds each case so: LLVM then makes a jump of more calls than are in tail position
 RELEASE = ["--release"] if "--release" in sys.argv[1:] else []
 NAMES = [a for a in sys.argv[1:] if a != "--release"]
@@ -111,6 +129,9 @@ def main() -> int:
 
     for name, more, work, edit, asked in CASES:
         if NAMES and name not in NAMES:
+            continue
+        if RELEASE and name in DEBUG_ONLY:
+            print(f"skip {name}: a release waits for it")
             continue
         with tempfile.TemporaryDirectory() as tmp:
             at = Path(tmp).resolve()

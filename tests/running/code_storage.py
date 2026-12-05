@@ -61,6 +61,44 @@ CASES = [
     ("a pointer beside a cast address, what it points at laid out anew", OPS,
      [("(point!)", "0", "(pointed)", "4"), (P2, "needs-migration", "(pointed)", "4"),
       ("(defn one [(k i64)] (-> i64) (+ k 2))", "(redefined one)", "(use)", "18")]),
+    # nothing in it is of the struct, and the function is called as it was (research round 73,
+    # c9ehps5z8x4): with the function's address put there again, it is called as it is
+    ("the cast address of a function that returns the struct laid out anew",
+     "(defstruct Raw [(f (ptr i8)) (n i64)])\n(defstruct Away [(k i64)])\n"
+     + "(defn make [(k i64)] (-> P) (P :x k :y (+ k 1)))\n"
+     + "(defn raw [] (-> (ptr Raw)) (primitive/alloc-static Raw (Raw :f (primitive/cast (ptr i8) (primitive/fnptr-of make)) :n 5)))\n"
+     + f"(defn use [] (-> i64) (.y (primitive/call-ptr (primitive/cast {F} (.f (raw))) (.n (raw)))))\n"
+     + "(defn again! [] (-> i64) (do (set! (.f (raw)) (primitive/cast (ptr i8) (primitive/fnptr-of make))) 0))\n",
+     [("0", "0", "(use)", "6"), (P2, "needs-migration", "(use)", "6"), (P2, "takes or answers `app.P`", "(use)", "6"),
+      ("(defstruct Away [(j i64 :default 1) (k i64)])", "(changed Away)", "(use)", "6"),
+      (P2 + "\n(live/migrate (again!))", "(changed P)", "(use)", "6"),
+      (P1 + "\n(live/unreached P)", "(changed P)", "(do (again!) (use))", "6")]),
+    # what it answers has the struct in it (c9glewuydqp)
+    ("the cast address of a function that returns an option of the struct",
+     "(defstruct Raw [(f (ptr i8)) (n i64)])\n"
+     + "(defn make [(k i64)] (-> (Option P)) (Some (P :x k :y (+ k 1))))\n"
+     + "(defn raw [] (-> (ptr Raw)) (primitive/alloc-static Raw (Raw :f (primitive/cast (ptr i8) (primitive/fnptr-of make)) :n 5)))\n"
+     + "(defn use [] (-> i64) (match (primitive/call-ptr (primitive/cast (fnptr (cc/C) [i64] (Option P)) (.f (raw))) (.n (raw))) (Some [v] (.y v)) (None [] -1)))\n",
+     [("0", "0", "(use)", "6"), (P2, "needs-migration", "(use)", "6")]),
+    ("the cast address of a function that returns a generic of the struct",
+     "(defstruct Raw [(f (ptr i8)) (n i64)])\n(defstruct Two [T] [(a T) (b T)])\n"
+     + "(defn make [(k i64)] (-> (Two P)) (Two [P] :a (P :x k :y 1) :b (P :x 2 :y (+ k 1))))\n"
+     + "(defn raw [] (-> (ptr Raw)) (primitive/alloc-static Raw (Raw :f (primitive/cast (ptr i8) (primitive/fnptr-of make)) :n 5)))\n"
+     + "(defn use [] (-> i64) (let [t (primitive/call-ptr (primitive/cast (fnptr (cc/C) [i64] (Two P)) (.f (raw))) (.n (raw)))] (.y (.b t))))\n",
+     [("0", "0", "(use)", "6"), (P2, "needs-migration", "(use)", "6")]),
+    # it is given where one is, and reads it itself, as it is: nothing is refused
+    ("the cast address of a function that is given a pointer to the struct",
+     "(defstruct Raw [(f (ptr i8)) (n i64)])\n(def p (Var :cell (primitive/alloc-static P (P :x 3 :y 4))))\n"
+     + "(defn read [(v (ptr P))] (-> i64) (.y v))\n"
+     + "(defn raw [] (-> (ptr Raw)) (primitive/alloc-static Raw (Raw :f (primitive/cast (ptr i8) (primitive/fnptr-of read)) :n 5)))\n"
+     + "(defn use [] (-> i64) (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr P)] i64) (.f (raw))) (.cell p)))\n",
+     [("0", "0", "(use)", "4"), (P2, "(changed P)", "(use)", "4"), (P1, "(changed P)", "(use)", "4")]),
+    # nothing casts the address back, so nothing calls it: it is said, and no more
+    ("the cast address of a function nothing calls through it",
+     "(defn make [(k i64)] (-> P) (P :x k :y (+ k 1)))\n"
+     + "(defn raw [] (-> (ptr (ptr i8))) (primitive/alloc-static (ptr i8) (primitive/cast (ptr i8) (primitive/fnptr-of make))))\n"
+     + "(defn use [] (-> i64) (if (= (primitive/cast i64 (primitive/load (raw))) 0) 0 (.y (make 5))))\n",
+     [("0", "0", "(use)", "6"), (P2, "(cast-reaches app.P)", "(use)", "6")]),
 ]
 
 

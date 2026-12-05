@@ -97,6 +97,7 @@
         affects!
         lays-out?
         replaces-named!
+        copies-named!
         survey!
         Repoint
         Of
@@ -182,6 +183,8 @@
         interrupt!
         interrupt-point!
         cancel-compile!
+        cancel-asked?
+        say-interrupted-busy!
         compile-ended!
         set-cancel-poll!
         set-compile-time!
@@ -708,6 +711,13 @@
         "live: it was interrupted as it waited for the program: nothing of it landed\n")
     "" "" "" ""))
 
+;;; A submission that waited for the program's own compile to end was interrupted. Sent
+;;; again it would compile, as `interrupted-landing?` says by how this begins.
+(defn say-interrupted-busy! [] (-> i64)
+  (say-compile-time-why!
+    "live: it was interrupted as it waited for the program, which compiles something of its own: nothing of it was done\n"
+    "" "" "" ""))
+
 ;;; Whether the last submission was stopped as it was about to land
 ;;; (`publish-allowed!`), or as it waited for the program (`give-up!`): it
 ;;; compiles, and would land sent again.
@@ -907,7 +917,14 @@
    ; thread parked on it holds what the edit lays out anew (ruling 3)
    (fixes (ArrayList Fix))
    (named (ArrayList (slice u8)))
-   (types (ArrayList (slice u8)))])
+   (types (ArrayList (slice u8)))
+   ; who may have a copy of a pointer a global keeps into what the edit moves, once the
+   ; survey finds that the global keeps one (`copies-held?`)
+   (copies (ArrayList Copied))])
+
+;;; A thread inside the function NAME may have a copy of a pointer the global ROOT keeps.
+;;; NAMED: it is among the edit's `named` by now.
+(defstruct Copied [(root (slice u8)) (name (slice u8)) (named bool)])
 
 (defn edit [] (-> (ptr Edit))
   (let [e (primitive/alloc-static Edit)]
@@ -917,6 +934,7 @@
       (set! (.fixes e) (ArrayList::new [Fix] (alloc/malloc-allocator)))
       (set! (.named e) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
       (set! (.types e) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
+      (set! (.copies e) (ArrayList::new [Copied] (alloc/malloc-allocator)))
       (set! (.ready e) true)
       0)
     e))
@@ -954,6 +972,11 @@
     (clear! (field e fixes))
     (drop-texts! (field e named))
     (drop-texts! (field e types))
+    (for [i 0 (len (.copies e))]
+      (let [c (get (.copies e) i)]
+        (alloc/free (alloc/malloc-allocator) (.root c))
+        (alloc/free (alloc/malloc-allocator) (.name c))))
+    (clear! (field e copies))
     (unlock-gate! g)))
 
 ;;; The edit lays the type NAME out anew.
@@ -981,6 +1004,14 @@
   (let [g (gate)]
     (lock-gate! g)
     (push! (field (edit) named) (kept-text name))
+    (unlock-gate! g)))
+
+;;; A thread inside the function NAME may have a copy of a pointer that the global ROOT
+;;; keeps: one into what the edit moves, if the survey finds it there (`copies-held?`).
+(defn copies-named! [(root (slice u8)) (name (slice u8))] (-> i64)
+  (let [g (gate)]
+    (lock-gate! g)
+    (push! (field (edit) copies) (Copied :root (kept-text root) :name (kept-text name) :named false))
     (unlock-gate! g)))
 
 ;;; The edit defines again NAME, a paused function of MODULE, as SOURCE.
@@ -2273,6 +2304,15 @@
         false)
       (do (set! (.published g) true) true)))
 
+;;; Whether an interrupt cancelled the session's compile (`cancel-compile!`), which has
+;;; not ended yet.
+(defn cancel-asked? [] (-> bool)
+  (let [g (ready-gate)]
+    (lock-gate! g)
+    (let [asked (.cancelling g)]
+      (unlock-gate! g)
+      asked)))
+
 ;;; The session's compile has ended: a cancel of it (`cancel-compile!`) is
 ;;; over. Whether it was cancelled, which it may be and still have compiled:
 ;;; nothing it ran looked.
@@ -3433,20 +3473,65 @@
   (push! (field (walk) unreached) (tag-of [T]))
   0)
 
+;;; The globals the survey found to keep a pointer into what the edit moves, which it makes
+;;; point where that is afterwards. A thread in a blocking call may have read one, and its
+;;; copy would be left pointing at what nothing reads: whether one is inside a function that
+;;; may have (`copies-named!`). The edit then stands aside, as when the program cannot be
+;;; had (`publish-begin!`), and waits for the thread too. Where nobody submits it again,
+;;; nobody reads the threads' frames either, and `publish-begin!` has waited for each of them
+;;; before this: should one be left all the same, the edit is refused, and says why.
+(defn copies-held? [(w (ptr Walk))] (-> bool)
+  (let [g (gate)
+        e (edit)
+        a (aside)
+        (mut held) false]
+    (lock-gate! g)
+    (when (> (.blocked g) 0)
+      (for [i 0 (len (.copies e))]
+        (let [c (elem (field e copies) i)
+              (mut keeps) false]
+          (for [k 0 (len (.found w))]
+            (let [f (get (.found w) k)]
+              (when (and (not (load keeps)) (not (.named c)) (= (.root f) (.root c)))
+                (match (placement-of w (.at f) (.tag f) true)
+                  (Placed [_] (do (set! keeps true) 0))
+                  (_ 0))
+                0)))
+          (when (load keeps)
+            (push! (field e named) (kept-text (.name c)))
+            (set! (.named c) true)
+            0)))
+      (set! held (any-holding? g))
+      0)
+    (when (and (load held) (.armed g))
+      (set! (.stood a) true)
+      (set! (.reshapes a) true)
+      (when (> (len (.split a)) 0) (alloc/free (alloc/malloc-allocator) (.split a)) 0)
+      (set! (.split a) "")
+      0)
+    (when (and (load held) (not (.armed g)))
+      (stale-in! "" "a pointer into a value the edit builds again, and a thread in a blocking call may have a copy of it, which would point at the value as it was. Send the edit again once the thread is out of that call")
+      0)
+    (unlock-gate! g)
+    (load held)))
+
 ;;; The survey is done: whether it found a pointer that refuses the edit. Then
 ;;; the edit writes nothing, and its reason is kept for whoever submitted it
-;;; (`refusal-of-program`).
+;;; (`refusal-of-program`). So it does, with no reason, when it stands aside for a thread
+;;; (`copies-held?`).
 (defn walk-refuses? [] (-> bool)
-  (let [w (walk)]
+  (let [w (walk)
+        (mut waits) false]
     (for [i 0 (len (.found w))]
       (judge! w (get (.found w) i)))
+    (unless (.refused w) (set! waits (copies-held? w)) 0)
     (clear! (field w found))
     (when (> (len (.refusal w)) 0)
       (alloc/free (alloc/malloc-allocator) (.refusal w))
       0)
-    (if (.refused w)
+    (if (or (.refused w) (load waits))
         (do
-          (set! (.refusal w) (finish! (field w stale)))
+          (set! (.refusal w) (if (.refused w) (finish! (field w stale)) ""))
           (set! (.mode w) 0)
           (clear! (field w spans))
           true)
@@ -3813,24 +3898,30 @@
       0)
     0))
 
-;;; INTO, a set of keys' bytes (a `(HashMap K i64)` found by bytes, in memory
-;;; of its own) or null for a new one, with the keys of the map at AT, a
-;;; `(HashMap K V)`.
+;;; The bytes of the value AT holds, where they lie.
+(defn bytes-at [T] [(at (ptr T))] (-> (slice u8))
+  (slice::new (primitive/cast (ptr u8) at) (primitive/cast i64 (primitive/sizeof T))))
+
+;;; INTO, a set of keys' bytes (a `(HashMap (slice u8) i64)`, with memory of its
+;;; own) or null for a new one, with the keys of the map at AT, a `(HashMap K V)`.
+;;; It holds bytes and no K: a key may own something, and is the program's alone.
 (defn keys-snapshot [K V] [(at (ptr u8)) (into (ptr u8))] (-> (ptr u8))
   (let [m (primitive/load (primitive/cast (ptr (HashMap K V)) at))
         set (if (= (primitive/cast i64 into) 0)
-                (alloc/box! (alloc/malloc-allocator) (HashMap K i64) (HashMap::new-scalar [K i64] (alloc/malloc-allocator)))
-                (primitive/cast (ptr (HashMap K i64)) into))]
+                (alloc/box! (alloc/malloc-allocator)
+                            (HashMap (slice u8) i64)
+                            (HashMap::new [(slice u8) i64] (alloc/malloc-allocator) (keyops)))
+                (primitive/cast (ptr (HashMap (slice u8) i64)) into))]
     (for [i 0 (.cap m)]
       (let [e (primitive/index (.slots m) i)]
         (when (= (primitive/load (primitive/field e state)) 1)
-          (set! set (primitive/load (primitive/field e key)) 1)
+          (set! set (bytes-at (primitive/field e key)) 1)
           0)))
     (primitive/cast (ptr u8) set)))
 
 ;;; SET, a set `keys-snapshot` made, given back.
-(defn keys-drop [K] [(set (ptr u8))] (-> i64)
-  (let [s (primitive/cast (ptr (HashMap K i64)) set)]
+(defn keys-drop [(set (ptr u8))] (-> i64)
+  (let [s (primitive/cast (ptr (HashMap (slice u8) i64)) set)]
     (free! s)
     (alloc/destroy (alloc/malloc-allocator) s)
     0))
@@ -3841,21 +3932,19 @@
 ;;; so that a lookup with the key as it is does not find it.
 (defn keys-stale [(K Reshape) V] [(at (ptr u8)) (snapshot (ptr u8))] (-> i64)
   (let [m (primitive/load (primitive/cast (ptr (HashMap K V)) at))
-        set (primitive/cast (ptr (HashMap K i64)) snapshot)
-        size (primitive/cast i64 (primitive/sizeof K))
+        set (primitive/cast (ptr (HashMap (slice u8) i64)) snapshot)
         slot (primitive/alloc-stack K)
         (mut stale) 0]
     (for [i 0 (.cap m)]
       (let [e (primitive/index (.slots m) i)]
         (when (= (primitive/load (primitive/field e state)) 1)
-          (let [key (primitive/load (primitive/field e key))]
+          (let [; where it lies in the map, which keeps it: no copy of it is made
+                key (bytes-at (primitive/field e key))]
             (match (get (load set) key)
               (Some [_]
-                    (let [(mut held) key]
-                      (reshape! slot (primitive/cast (ptr u8) (mut held)))
-                      (unless (mem/eql (primitive/cast (ptr u8) slot)
-                                          (primitive/cast (ptr u8) (mut held))
-                                          size)
+                    (do
+                      (reshape! slot (data key))
+                      (unless (mem/eql (primitive/cast (ptr u8) slot) (data key) (len key))
                         (set! stale (+ (load stale) 1))
                         0)
                       0))

@@ -1,0 +1,18 @@
+;;; In a build that keeps its state, `coil.meta/definition-kind` asked by a checker of the
+;;; program being built answers that each function is not in the program.
+;;;
+;;;     cd bugs/state_definition_kind
+;;;     coil build app.coil -o app                        : says nothing
+;;;     coil build app.coil -o app --emit-state app.state : "a function is not in the program"
+(module app)
+(import "coil.primitive" :as primitive)
+(import "coil.meta" :as meta)
+(defn plain [(n i64)] (-> i64) n)
+(defn verify [(modules Code)] (-> Code)
+  (match (meta/definition-kind `app.plain)
+    (primitive/KindIs [_] 0)
+    (primitive/KindNotInProgram [] (primitive/error "a function is not in the program"))
+    (primitive/KindNoProgram [] (primitive/error "there is no program")))
+  `0)
+(checker verify)
+(defn main [] (-> i64) 0)
