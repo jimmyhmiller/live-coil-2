@@ -341,6 +341,12 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1 | sed 's/^/release: /'
   [ "$rc" = 0 ] || fail=1
 fi
+# What Coil warns of in code that lands is said to who sent it, once.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/said_warnings.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # A live release recurses as deep as Coil's own.
 if [ $# = 0 ]; then
   out=$(COIL="$COIL" python3 tests/running/deep_release.py 2>&1); rc=$?

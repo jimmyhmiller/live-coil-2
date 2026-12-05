@@ -1836,6 +1836,7 @@
               (when (= status 0) (retired! s ns) 0)
               status))
         report (if (= status 0) (copy (rt/last-report)) (copy ""))
+        warnings (if (= status 0) (warnings-of s a offset (+ offset (len code)) report) (copy ""))
         kind (jit/jit-condition-kind (field s session))
         ; its client interrupted it as it compiled: nothing of it landed
         cancelled (and (!= status 0) (.interrupted s))
@@ -1883,7 +1884,11 @@
               (interrupted! c id session why))
           (and (.fixing s) (!= status 0) (= kind 2)) 0
           ; with what the migrations left of maps they were to build again
-          (= status 0) (answer! c id session ns (rt/with-stale-keys (if (> (len (.followed s)) 0) (.followed s) report)))
+          (= status 0)
+            (let [all (with-warnings a (if (> (len (.followed s)) 0) (.followed s) report) warnings)]
+              (answer! c id session ns (rt/with-stale-keys all))
+              (alloc/free a all)
+              0)
           refused (refuse! c id session "needs-migration" why)
           old-code (refuse! c id session "old-code-in-use" why)
           ; the condition live's transform gives an edit of a kind it does not
@@ -1897,6 +1902,7 @@
               (when (> (len stray) 0) (note! c id session stray) 0)
               (refuse! c id session "does-not-compile" why)))
     (alloc/free a stray)
+    (alloc/free a warnings)
     (alloc/free a report)
     (alloc/free a why)
     ; an edit tried ahead of one that waits, which does more than define
@@ -1913,6 +1919,62 @@
             from (if (and (> (len rest) 0) (= (get rest 0) 32)) 1 0)]
         (text3 (alloc/malloc-allocator) "(" (subslice rest from (len rest)) ""))
       whole))
+
+;;; What the session's last submission, which compiled, was warned of between its bytes FROM
+;;; and TO, what a client sent (a macro's `primitive/warn`, a lint): each once, as Coil
+;;; writes it, after its `warning: `. An edit compiles others of the program's functions
+;;; again, and what is said of those was said before. SAID is the edit's own records, which
+;;; have live's warnings already.
+(defn kept-warnings [(s (ptr Server)) (from i64) (to i64) (said (slice u8))] (-> (ArrayList (slice u8)))
+  (let [(mut out) (ArrayList::new [(slice u8)] (alloc/malloc-allocator))
+        session (field s session)]
+    (for [d 0 (jit/jit-diagnostic-count session)]
+      (let [at (jit/jit-diagnostic-offset session d)]
+        (when (and (not (jit/jit-diagnostic-error? session d)) (and (>= at from) (< at to)))
+          (let [whole (jit/jit-diagnostic-text session d)
+                text (if (starts-with whole "warning: ") (subslice whole 9 (len whole)) whole)
+                trimmed (if (and (> (len text) 0) (= (cast i64 (get text (- (len text) 1))) 10))
+                            (subslice text 0 (- (len text) 1))
+                            text)
+                first (match (find trimmed "\n") (Some [end] (subslice trimmed 0 end)) (None [] trimmed))
+                (mut had) (match (find said first) (Some [_] true) (None [] false))]
+            (for [i 0 (len out)] (when (= (get out i) trimmed) (set! had true) 0))
+            (unless (load had) (push! (mut out) trimmed) 0)
+            0)
+          0)))
+    (load out)))
+
+;;; Add to OUT, a list of records being written, `(warning TEXT)` for each of
+;;; `kept-warnings`.
+(defn push-warnings! [(out (ptr StrBuf)) (s (ptr Server)) (from i64) (to i64) (said (slice u8))] (-> i64)
+  (let [(mut warnings) (kept-warnings s from to said)]
+    (for [i 0 (len warnings)]
+      (open-record! out "(warning ")
+      (push-quoted! out (get warnings i))
+      (push-str! out ")"))
+    (free! (mut warnings))
+    0))
+
+;;; The records of `push-warnings!`, as a list, or "" for none. Owned by A.
+(defn warnings-of [(s (ptr Server)) (a (dyn Allocator)) (from i64) (to i64) (said (slice u8))] (-> (slice u8))
+  (let [(mut out) (StrBuf::new a)]
+    (push-str! (mut out) "(")
+    (push-warnings! (mut out) s from to said)
+    (if (= (len (str (load out))) 1)
+        (do (free! (mut out)) (copy ""))
+        (do (push-str! (mut out) ")") (finish! (mut out))))))
+
+;;; REPORT, an edit's records, with those of WARNINGS, a list of records as well, or "" for
+;;; none. Owned by A.
+(defn with-warnings [(a (dyn Allocator)) (report (slice u8)) (warnings (slice u8))] (-> (slice u8))
+  (if (= (len warnings) 0)
+      (text3 a report "" "")
+      (let [(mut out) (StrBuf::new a)]
+        (push-str! (mut out) "(")
+        (push-records! (mut out) report)
+        (push-records! (mut out) warnings)
+        (push-str! (mut out) ")")
+        (finish! (mut out)))))
 
 ;;; The edit that landed last is followed by the submissions that compute again
 ;;; what it left to (`live.rt/again-source`): a constant computed at compile
@@ -2081,8 +2143,9 @@
 
 ;;; What compiling an expression's submission answered: what `jit-compile!`
 ;;; answers, and, when it failed, whether an error of it is in the
-;;; expression's own code rather than in what live wrote around it.
-(defstruct Compiled [(status i64) (in-code bool)])
+;;; expression's own code rather than in what live wrote around it. That code is
+;;; the submission's bytes from START to END.
+(defstruct Compiled [(status i64) (in-code bool) (start i64) (end i64)])
 
 ;;; Compile, in the module NS, an expression's submission: IMPORTS, the
 ;;; expression's own, then RETIRED, then HEAD, CODE and TAIL, each on lines of
@@ -2147,7 +2210,7 @@
             0)
           (free! (mut places))
           (free! (mut source))
-          (Compiled :status status :in-code (load in-code)))))))))
+          (Compiled :status status :in-code (load in-code) :start start :end end))))))))
 
 ;;; The next expression's function name, owned by A.
 (defn expression-name! [(s (ptr Server)) (a (dyn Allocator))] (-> (slice u8))
@@ -2342,7 +2405,14 @@
                     (push! (mut (.finished s)) (copy ns))
                     (push! (mut (.finished s)) (copy printed))
                     (no-code! c id session ns imports imports-origin code origin into after-name tail))
-                  (run! c id session ns printed runs))))
+                  (do
+                    (let [(mut warnings) (kept-warnings s (.start compiled) (.end compiled) "")]
+                      (for [i 0 (len warnings)]
+                        (let [said (text3 a "warning: " (get warnings i) "\n")]
+                          (note! c id session said)
+                          (alloc/free a said)))
+                      (free! (mut warnings)))
+                    (run! c id session ns printed runs)))))
     (alloc/free a tail)
     (alloc/free a printed)
     0))
@@ -3706,6 +3776,10 @@
                       (for [r 0 (len retiring)] (retired! s (get retiring r)))
                       ; the edit's own records, then what each file now has
                       (push-records! (mut report) (rt/last-report))
+                      (when (> (len items) 0)
+                        (push-warnings! (mut report) s (.start (get items 0)) (.end (get items (- (len items) 1)))
+                                        (rt/last-report))
+                        0)
                       (alloc/free a (load edit-said))
                       (set! edit-said (copy (rt/last-report)))
                       (for [k 0 (len parts)]

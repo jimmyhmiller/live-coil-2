@@ -719,10 +719,13 @@ deleted it lets what was paused for want of it go on (`readers-again!`).
 
 A new `defn*`, or any definition live leaves as written, is reported
 `(defined NAME)` by live itself; sync no longer adds its own record.
-Coil keeps no warnings for a submission it accepts. That gap is filed in the
-`live-coil-factory-bugs` pad, with a repro in `bugs/accepted_warnings/`. So
-the warning that a thread's entry calls live code outside every region
-(`say-outside!`) is also put in the edit's reply as `(warning TEXT)`. In a
+What the compiler warns of in an edit that lands, a macro's `primitive/warn` or a lint's,
+is in its reply as `(warning TEXT)`, with its place, and in a save's report. An
+expression's are sent before its value, as what it wrote to standard error. Only what is
+in the code that was sent counts: an edit compiles others of the program's functions
+again, and their warnings were said before (`live.nrepl/kept-warnings`,
+`tests/running/said_warnings.py`, round 74). live's own warning that a thread's entry calls live
+code outside every region (`say-outside!`) is such a record too. In a
 session, the live functions it checks for are the state's entries, because
 an edit's modules do not carry `live--live`. The `live` CLI shows a warning
 record as a note (research round 38b).
