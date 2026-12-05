@@ -2232,8 +2232,68 @@
                ; a `(fn …)`, which nothing calls by its name
                (_ false)))
     (note-users! l entries target)
+    (when (match (primitive/definition-source target)
+            (primitive/Answer [f]
+                              (hands-out? (if (reload/rr-defn? f) f `(defn ~target ~@(reload/rr-body f 1 (primitive/code-count f))))))
+            (_ false))
+      (note-pointer-callers! l entries target)
+      0)
     0)
   0)
+
+;;; Whoever calls TARGET, a function that hands out what may point into what the edit lays out
+;;; anew, through a pointer the program keeps, has what it answers and need not name it: each
+;;; definition that calls a pointer that may be TARGET's, as the compiler says
+;;; (`coil.meta/pointer-callers`; round 75, c9rg5qfnu4z).
+(defn note-pointer-callers! [(l (ptr Lowering)) (entries (ptr Table)) (target Code)] (-> i64)
+  (match (meta/pointer-callers target)
+    (primitive/Answer [owners]
+                      (do
+                        (for [i 0 (primitive/code-count owners)]
+                          (note-caller! l entries (primitive/code-nth owners i)))
+                        0))
+    (primitive/NotInProgram [] 0)
+    (primitive/NoProgram [] 0)))
+
+;;; OWNER calls what hands out such a pointer: a live function, one live leaves as it is, or
+;;; one of a library, as `coil.iter.fold` calls the function it is given. What calls a
+;;; library's has what that answers.
+(defn note-caller! [(l (ptr Lowering)) (entries (ptr Table)) (owner Code)] (-> i64)
+  (let [e (entry-compiled-as entries owner)
+        text (primitive/code-source owner)]
+    (cond (entry? e) (note-holder! l entries e)
+          ; a live function's stub, which calls its own cell's
+          (live-owner? entries owner) 0
+          (left-as-written? owner) (note-fixed-holder! l entries owner)
+          ; live's own
+          (or (live-module? (primitive/datum->syntax owner (module-of-name text)))
+              (starts-with text "live."))
+            0
+          (note-once? l (primitive/code-str "library " text))
+            (do
+              (note-text! l text)
+              (when (match (primitive/definition-source owner)
+                      (primitive/Answer [f] (and (reload/rr-defn? f) (hands-out? f)))
+                      (_ false))
+                (let [users (dependents-of owner)]
+                  (for [i 0 (primitive/code-count users)]
+                    (note-caller! l entries (primitive/code-nth (primitive/code-nth users i) 0))))
+                (note-pointer-callers! l entries owner)
+                0)
+              0)
+          :else 0)))
+
+;;; The live function or method that OWNER, as the compiler answers it, is the implementation
+;;; of, or `()`.
+(defn entry-compiled-as [(t (ptr Table)) (owner Code)] (-> Code)
+  (let [(mut found) `()
+        (mut at) (match (get (.by-spelling t) (primitive/code-source owner)) (Some [position] position) (None [] -1))]
+    (loop (if (or (entry? (load found)) (< (load at) 0))
+              (break)
+              (let [e (get (.items t) (load at))]
+                (when (and (entry? e) (names? owner (entry-module e) (entry-implementation e))) (set! found e) 0)
+                (set! at (get (.same-spelling t) (load at))))))
+    (load found)))
 
 ;;; `note-inside!` of what the global KNOWN is the record of holds in its storage: each type
 ;;; its own type, as the state keeps it, names (`with-root-types`), or whatever there is
@@ -2276,6 +2336,7 @@
     (let [target (target-of l e)]
       (when (> (primitive/code-count target) 0)
         (note-users! l entries (primitive/code-nth target 0))
+        (note-pointer-callers! l entries (primitive/code-nth target 0))
         0)
       (note-trait-callers! l entries e))
     0)
