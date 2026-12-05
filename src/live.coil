@@ -9552,6 +9552,7 @@
                                                      (impl-form? f) (plain-impl m f)
                                                      :else f))))
                 (primitive/code-list-like m (primitive/code-list-done forms)))))))
+    (table-free! (mut entries))
     (primitive/code-list-like modules (primitive/code-list-done out))))
 
 (defn lower [(modules Code)] (-> Code)
@@ -10514,6 +10515,7 @@
           (records-free! (mut roots))
           (records-free! (mut types))
           (records-free! (mut kept))
+          (records-free! (mut deleted))
           (free! (mut changed))
           (free! (mut reordered))
           (free! (mut retyped))
