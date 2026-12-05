@@ -415,6 +415,12 @@ and each of its instances is built again.
   memory the object had is left as it is: nothing says who owns it (Jimmy,
   2026-11-28: it stays so, and what points at the object is made to point
   where it is now).
+- A trait object's object may be within a value the edit builds again, as a field or an
+  element is: the object then points where that is now, whether or not the edit changes a
+  type the trait is for (`live.rt/redyn-point!`; round 75, c9rg5qm23sk). So each trait the
+  program defines has its objects' impls of `Reshape` and `Repoint` from the start: what is
+  compiled with an object of it, as a global's walk is, asks them. What such an object holds
+  is looked into only when the edit lays out anew a type the trait is for.
 
 #### Pointers
 
@@ -1001,6 +1007,14 @@ edit's survey finds. So the edit's entry says who uses each global that may
 (`note-copies!`), and once the survey has found one that does, a thread in a blocking call
 inside such a function is waited for: the edit gives the program back and is sent again
 (`live.rt/copies-held?`, round 74, c95pqqg6f9r).
+
+Who called what answers such a pointer is followed by name, and through a trait: what calls
+a trait's method by a bound or a trait object names no impl, and may have called any
+(`note-trait-callers!`, round 75, c9rg5qfnu4z). A generic has no record of the trait that
+bounds it, and is told by its bounds. What live leaves as it is, a `defn*` or a `(fn …)`, is
+followed as a live function is (`note-fixed-holder!`). A call through a function pointer is
+not: Coil says who makes one from the install after f7688064f (`meta/pointer-callers`,
+factory-bugs c9st55incd9).
 All of it is said before any of the edit is lowered (`note-holders!`), when the state
 still has what the compiler's answers name. A `defn*` whose address only another `defn*`
 takes is not found, nor is a `(fn …)`, which the compiler has no name for that says whose
