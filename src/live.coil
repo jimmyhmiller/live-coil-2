@@ -6385,11 +6385,13 @@
       (say-generic-static! l f record item "" (get (load names) (load own)))
       0)
     ; nor is it of one, and it starts with the address of a function that takes or answers
-    ; one by value, cast to another type: that address is of the function as it was
+    ; one by value, cast to another type: that address is of the function as it was. What
+    ; calls it casts it back first (`cast-back?`); where nothing does, it is only said
+    ; (`report-casts!`)
     (when (and code (< (load own) 0))
       (for [n 0 (len (load names))]
         (let [q (get (load names) n)]
-          (when (and (not (load refused)) (not (trait-name? l q)) (casts? target q) (not (answered? l q)))
+          (when (and (not (load refused)) (not (trait-name? l q)) (casts? target q) (cast-back? l q) (not (answered? l q)))
             (set! refused true)
             (say-code-static! f record item q)
             0)))
@@ -7749,6 +7751,9 @@
           (when (= (primitive/code-source (primitive/code-nth cast k)) q)
             (set! found true)
             0))
+        (when (and (not (trait-name? l q)) (casters? l entries name q true))
+          (set! (.handled l) (primitive/code-str "cast back " q) 1)
+          0)
         (when (and (not (load found)) (not (trait-name? l q)) (cast-by-program? l entries name q))
           (set! found true)
           0)
@@ -7765,6 +7770,17 @@
 ;;; compiler says (`cast` in a record). What live writes isn't the program's: it casts
 ;;; each live function's address into its cell, and back in its stub.
 (defn cast-by-program? [(l (ptr Lowering)) (entries (ptr Table)) (name Code) (q (slice u8))] (-> bool)
+  (casters? l entries name q false))
+
+;;; Whether a definition of the program casts to what reaches a Q, as `report-casts!` found
+;;; it before any of the edit was lowered. Such a cast names the type, so the compiler says
+;;; `body` of it too; one that only takes the address of a function that answers a Q
+;;; names the function, and is `cast` alone.
+(defn cast-back? [(l (ptr Lowering)) (q (slice u8))] (-> bool)
+  (match (get (load (.handled l)) (primitive/code-str "cast back " q)) (Some [_] true) (None [] false)))
+
+;;; `cast-by-program?`; NAMING: of one that names the type in its body as well.
+(defn casters? [(l (ptr Lowering)) (entries (ptr Table)) (name Code) (q (slice u8)) (naming bool)] (-> bool)
   (let [(mut found) false]
     (match (meta/dependents (qualified-symbol name q))
       (primitive/Answer [records]
@@ -7773,6 +7789,7 @@
                                 owner (primitive/code-nth record 0)]
                             (when (and (not (load found))
                                        (record-says? record "cast")
+                                       (or (not naming) (record-says? record "body"))
                                        (or (implementation? entries owner)
                                            (code-storage? owner)
                                            (fixed-function? l entries owner)))

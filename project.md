@@ -754,7 +754,11 @@ its type, or one that it has a pointer to, is refused unless it says how
 (`starts-with-code?`, `tests/running/code_storage.py`). So is one that lays out anew a
 type the function at that address takes or answers by value, though the storage has
 nothing of it: called through the address, the function is as it was (`casts?`, round 74,
-c9ehps5z8x4). An address put there later is behind a cast, and is said (`cast-reaches`).
+c9ehps5z8x4). What calls it casts the address back first, and names the type to do so;
+where nothing of the program does, the edit lands and it is said (`cast-back?`). An
+address put there later is behind a cast, and is said too (`cast-reaches`). A function
+that is given a pointer to the type, or a value that owns nothing, reads it itself, and
+counts as none of these.
 
 What live keeps of a map's keys while an edit lands is their bytes, and never a key: one
 that has `Drop` is the program's alone (`live.rt/keys-snapshot`, round 74, c9fl5ecabu7).
@@ -959,12 +963,14 @@ what that calls, when it takes a pointer to something such a value has in it, at
 depth, as `(ptr i64)` is for a struct with an `i64` (`note-given!`, `points-inside?`;
 research round 73): a call in tail position leaves no frame of the holder, and what was
 called is all a thread shows of it. The compiler says which those are
-(`coil.meta/tail-calls`), and it is all the native backend makes such; but LLVM, in a
-release, makes one of any call it finds nothing left to do after. So each call counts,
-and a thread inside a function that takes a `(ptr i64)` of its own is waited for when a
-holder calls that function too. What `tail-calls` says besides is an owner's drop, and
-`_` for a call through a pointer: that is any function whose address the program takes
-(`note-addressed!`). Through a pointer LLVM alone makes a jump of, none is found. Raw
+(`coil.meta/tail-calls`), an owner's drop among them, and they are all either backend
+makes a jump of: LLVM, in a release, would make one of any call it finds nothing left to
+do after, and live asks it not to as a program is built (`primitive/exact-tail-calls!`,
+round 74). Recursion goes as deep as before. So a thread inside a function that takes a
+`(ptr i64)` of its own is waited for only when a holder calls that function in tail
+position, and in a program whose state doesn't say it was asked, whenever one calls it.
+`_` is a call through a pointer: any function whose address the program takes
+(`note-addressed!`), or any impl's method of the trait it goes through. Raw
 bytes count when the value has a byte in it, and otherwise not: a read buffer would be
 taken for a pointer cast from one, and an edit would wait for each thread that reads. A
 global's definition again moves what it holds to another cell, and is looked at alike.
