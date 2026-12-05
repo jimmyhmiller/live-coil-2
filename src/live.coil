@@ -1609,7 +1609,9 @@
    (used (ptr (ArrayList i64)))
    ; whether the submission is a sync's, whose files say what the program is
    ; to be (`live/files-say`)
-   (files-say bool :default false)])
+   (files-say bool :default false)
+   ; the global whose pointers the notes being made are of (`note-copies!`), or ""
+   (copied (slice u8) :default "")])
 
 ;;; The updates that put IMPLEMENTATION in the cell named CELL of a live
 ;;; function whose definition is F: one store, or for a generic one for each
@@ -2182,27 +2184,30 @@
 ;;; before it changes the type.
 (defn note-holders! [(l (ptr Lowering)) (entries (ptr Table))] (-> i64)
   (when (first-time? l "holders said")
-    (when (> (len (load (.changed l))) 0)
-      (let [(mut names) (ArrayList::new [(slice u8)] (malloc-allocator))]
-        (for [i 0 (len (load (.changed l)))] (push! (mut names) (get (load (.changed l)) i)))
-        (add-holders! l (mut names))
-        (for [i 0 (len names)] (note-inside! l (get names i)))
-        (for [i 0 (len names)] (note-users! l entries (qualified-symbol (.module l) (get names i))))
-        (free! (mut names)))
-      0)
-    ; a global defined again carries what it holds into another cell
-    (for [i 0 (primitive/code-count (.submitted l))]
-      (let [r (primitive/code-nth (.submitted l) i)
-            module (primitive/code-nth r 0)
-            globals (primitive/code-nth r 3)]
-        (for [k 0 (primitive/code-count globals)]
-          (let [f (primitive/code-nth globals k)
-                name (primitive/code-nth f 1)
-                known (records-get (.roots l) (key-of module name))]
-            (when (and (entry? known) (not (same-text? (primitive/code-nth known 3) f)))
-              (note-cell-inside! l known)
-              (note-users! l entries (qualified-symbol (.module l) (primitive/code-source (qualified module name))))
-              0)))))
+    (let [(mut moves) (> (len (load (.changed l))) 0)]
+      (when (load moves)
+        (let [(mut names) (ArrayList::new [(slice u8)] (malloc-allocator))]
+          (for [i 0 (len (load (.changed l)))] (push! (mut names) (get (load (.changed l)) i)))
+          (add-holders! l (mut names))
+          (for [i 0 (len names)] (note-inside! l (get names i)))
+          (for [i 0 (len names)] (note-users! l entries (qualified-symbol (.module l) (get names i))))
+          (free! (mut names)))
+        0)
+      ; a global defined again carries what it holds into another cell
+      (for [i 0 (primitive/code-count (.submitted l))]
+        (let [r (primitive/code-nth (.submitted l) i)
+              module (primitive/code-nth r 0)
+              globals (primitive/code-nth r 3)]
+          (for [k 0 (primitive/code-count globals)]
+            (let [f (primitive/code-nth globals k)
+                  name (primitive/code-nth f 1)
+                  known (records-get (.roots l) (key-of module name))]
+              (when (and (entry? known) (not (same-text? (primitive/code-nth known 3) f)))
+                (note-cell-inside! l known)
+                (note-users! l entries (qualified-symbol (.module l) (primitive/code-source (qualified module name))))
+                (set! moves true)
+                0)))))
+      (when (load moves) (note-copies! l entries) 0))
     0)
   0)
 
@@ -2243,24 +2248,21 @@
 ;;; function or method, may hold what the edit lays out anew
 ;;; (`live.rt/touched?`).
 (defn note-holder! [(l (ptr Lowering)) (entries (ptr Table)) (e Code)] (-> i64)
-  (let [looked (primitive/code-str "holder " (key-of (entry-module e) (entry-name e)))]
-    (note-text! l (spelling-of e))
-    ; what it gives a pointer may be all there is of it on a stack
-    (note-given! l entries e)
-    ; what calls it may hold a pointer into such a value, whatever its type
-    ; says it points at (research round 60)
-    (when (match (get (load (.handled l)) looked) (Some [_] false) (None [] true))
-      (set! (.handled l) looked 1)
-      (when (hands-out? (entry-source e))
-        (let [target (target-of l e)]
-          (when (> (primitive/code-count target) 0)
-            (let [callers (dependent-entries entries (primitive/code-nth target 0))]
-              (for [i 0 (primitive/code-count callers)]
-                (note-holder! l entries (primitive/code-nth callers i))))
-            0))
-        0)
-      0)
-    0))
+  (note-text! l (spelling-of e))
+  ; what it gives a pointer may be all there is of it on a stack
+  (note-given! l entries e)
+  ; what calls it may hold a pointer into such a value, whatever its type
+  ; says it points at (research round 60)
+  (when (and (note-once? l (primitive/code-str "holder " (key-of (entry-module e) (entry-name e))))
+             (hands-out? (entry-source e)))
+    (let [target (target-of l e)]
+      (when (> (primitive/code-count target) 0)
+        (let [callers (dependent-entries entries (primitive/code-nth target 0))]
+          (for [i 0 (primitive/code-count callers)]
+            (note-holder! l entries (primitive/code-nth callers i))))
+        0))
+    0)
+  0)
 
 ;;; The compiler's name for the function or method E, `(NAME)`, or `()` for a
 ;;; method of an impl the program has no more.
@@ -2289,7 +2291,7 @@
 ;;; called is then all a thread shows of E, and its own types need not say what it points
 ;;; into, as `(ptr i64)` for a field's address doesn't (research round 73).
 (defn note-given! [(l (ptr Lowering)) (entries (ptr Table)) (e Code)] (-> i64)
-  (when (first-time? l (primitive/code-str "gives " (key-of (entry-module e) (entry-name e))))
+  (when (note-once? l (primitive/code-str "gives " (key-of (entry-module e) (entry-name e))))
     (when (note-calls! l entries (qualified-implementation e)) (note-bounds! l entries (entry-source e)) 0)
     0)
   0)
@@ -2351,7 +2353,7 @@
 ;;; `note-taker!` of each function whose address the program takes: a live one's, and of one
 ;;; live leaves as it is where a live function or a global takes it.
 (defn note-addressed! [(l (ptr Lowering)) (entries (ptr Table))] (-> i64)
-  (when (first-time? l "addressed")
+  (when (note-once? l "addressed")
     (for [i 0 (len (.items entries))]
       (let [e (get (.items entries) i)]
         (when (entry? e)
@@ -2494,7 +2496,7 @@
   0)
 
 (defn note-fixed-taker! [(l (ptr Lowering)) (entries (ptr Table)) (target Code)] (-> i64)
-  (when (first-time? l (primitive/code-str "gives " (primitive/code-source target)))
+  (when (note-once? l (primitive/code-str "gives " (primitive/code-source target)))
     (note-text! l (primitive/code-source target))
     (when (note-calls! l entries target)
       (match (primitive/definition-source target)
@@ -2507,10 +2509,49 @@
 ;;; Say, for the edit's entry to pass on, that a thread inside what is spelled TEXT may
 ;;; hold what the edit lays out anew.
 (defn note-text! [(l (ptr Lowering)) (text (slice u8))] (-> i64)
-  (when (first-time? l (primitive/code-str "fixed " text))
-    (primitive/code-list-push! (.notes l) `(rt/replaces-named! ~(primitive/code-nth `(~text) 0)))
+  (when (note-once? l (primitive/code-str "fixed " text))
+    (primitive/code-list-push! (.notes l)
+                               (if (= (len (.copied l)) 0)
+                                   `(rt/replaces-named! ~(primitive/code-nth `(~text) 0))
+                                   `(rt/copies-named! ~(primitive/code-nth `(~(.copied l)) 0) ~(primitive/code-nth `(~text) 0))))
     0)
   0)
+
+;;; `first-time?`, of a note on who holds what. One made for a global's pointers
+;;; (`note-copies!`) is that global's alone, and isn't made when it holds for any.
+(defn note-once? [(l (ptr Lowering)) (key (slice u8))] (-> bool)
+  (cond (= (len (.copied l)) 0) (first-time? l key)
+        (done? l key) false
+        :else (first-time? l (primitive/code-str "copied " (.copied l) " " key))))
+
+;;; Say which functions may have a copy of a pointer that a global keeps into what this
+;;; edit lays out anew. The global's type need not name it, as `(ptr i64)` doesn't for a
+;;; field's address, and then nothing of its users does either. The edit's survey finds
+;;; which globals keep one, and only a thread inside one of those is waited for
+;;; (`live.rt/copies-held?`, round 74, c95pqqg6f9r). Called once `note-holders!` has noted
+;;; what is inside what moves.
+(defn note-copies! [(l (ptr Lowering)) (entries (ptr Table))] (-> i64)
+  (let [roots (records-list (.roots l))]
+    (for [i 0 (primitive/code-count roots)]
+      (let [r (primitive/code-nth roots i)]
+        (when (and (entry? r) (not (primitive/code-list? (primitive/code-nth r 2))) (root-points-inside? l r))
+          (let [q (primitive/code-source (qualified (primitive/code-nth r 0) (primitive/code-nth r 1)))]
+            (set! (.copied l) q)
+            (note-users! l entries (qualified-symbol (.module l) q))
+            (set! (.copied l) ""))
+          0)))
+    0))
+
+;;; `points-inside?` of what the global R is the record of holds, by its type as the state
+;;; keeps it (`with-root-types`); it may, when it keeps none.
+(defn root-points-inside? [(l (ptr Lowering)) (r Code)] (-> bool)
+  (if (and (> (primitive/code-count r) 4)
+           (primitive/code-list? (primitive/code-nth r 4))
+           (= (primitive/code-count (primitive/code-nth r 4)) 2)
+           (= (primitive/code-source (primitive/code-nth (primitive/code-nth r 4) 0)) "type"))
+      (let [read (primitive/code-read (primitive/code-str (primitive/code-nth (primitive/code-nth r 4) 1)) `(reader-config))]
+        (or (!= (primitive/code-count read) 1) (points-inside? l (primitive/code-nth read 0))))
+      true))
 
 ;;; Whether MODULE, a symbol, is one live has made live.
 (defn live-module? [(module Code)] (-> bool)
