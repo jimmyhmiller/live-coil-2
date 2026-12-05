@@ -7892,16 +7892,17 @@
       0)
     ; what its object holds is walked by the method that makes it again
     ; (`live.rt/moved!`)
-    (let [of (primitive/gensym)
+    (let [trait (primitive/code-nth `(~(primitive/code-source (qualified (.module l) name))) 0)
+          of (primitive/gensym)
           at (primitive/gensym)
           offset (primitive/gensym)
           whole (primitive/gensym)]
       (primitive/code-list-push! (.out l)
                                  `(impl rt/Repoint ~object
                                     (repoint! [(~of (rt/Of ~object)) (~at (ptr u8))] (-> i64)
-                                      (rt/redyn-walk! ~at))
+                                      (if (rt/lays-out? ~trait) (rt/redyn-walk! ~at) (rt/redyn-point! ~at)))
                                     (repoint-was! [(~of (rt/Of ~object)) (~at (ptr u8))] (-> i64)
-                                      (rt/redyn-walk! ~at))
+                                      (if (rt/lays-out? ~trait) (rt/redyn-walk! ~at) (rt/redyn-point! ~at)))
                                     (moved-offset [(~of (rt/Of ~object)) (~offset i64) (~whole i64)] (-> i64)
                                       (if (and (= ~offset 0) (= ~whole (rt/tag-of [~object]))) 0 -2))
                                     (ends [(~of (rt/Of ~object))] (-> i64) (rt/tag-of [~object]))
@@ -8152,7 +8153,12 @@
                       (primitive/code-str "new-trait " (key-of (.module l) name)))
             (Some [_] true)
             (None [] false))]
-    (cond new (do (primitive/code-list-push! (.out l) (lowered-trait f)) 0)
+    (cond new
+            (do
+              (primitive/code-list-push! (.out l) (lowered-trait f))
+              ; what compiles with an object of it, as a global's walk, asks these
+              (when (again-trait? f) (remake-impls! l name `(dyn ~name) (primitive/gensym)) 0)
+              0)
           (entry? known)
             ; one whose methods name a type this edit lays out anew is declared
             ; again as it is (`with-traits-again`)

@@ -120,6 +120,7 @@
         counted-behind!
         spans-whole!
         redyn-walk!
+        redyn-point!
         repoint-map!
         survey-map!
         built-at!
@@ -2852,6 +2853,12 @@
   (set! (field (moves) to) (primitive/cast i64 from) (primitive/cast i64 to))
   0)
 
+;;; OLD as the walk under way leaves a pointer to it (`visit!`).
+(defn pointed [(T Reshape Repoint)] [(old (ptr T))] (-> (ptr T))
+  (let [(mut at) (primitive/cast (ptr u8) old)]
+    (visit! [T] (mut at))
+    (primitive/cast (ptr T) (load at))))
+
 ;;; OLD, an object that a trait object points at, as the landing edit leaves
 ;;; it: where it is, when the edit does not change its type; where the edit
 ;;; has built it again already, as a global's cell; and otherwise built again,
@@ -2863,14 +2870,23 @@
         ; the edit's methods are in their cells
         (= (.mode (walk)) 1)
           (do
-            (spans-whole! (primitive/cast (ptr u8) old) (was-size old))
-            (repoint! (Of [T]) (primitive/cast (ptr u8) old))
+            ; one of a type the edit leaves as it is may be within a value that it builds
+            ; again, as a field is, and is found as a pointer to it would be
+            (unless (lays-out? (named (Of [T]))) (pointed [T] old) 0)
+            (unless (.pointing (walk))
+              (push! (field (walk) wholes) (Whole :from (primitive/cast (ptr u8) old) :size (was-size old)))
+              (repoint! (Of [T]) (primitive/cast (ptr u8) old))
+              0)
             old)
-        ; the rewrite: the object is as the edit has built it
+        ; the rewrite: the object is as the edit has built it, or where the value it is
+        ; within has been built
         (= (.mode (walk)) 2)
-          (do
-            (repoint! (Of [T]) (primitive/cast (ptr u8) old))
-            old)
+          (let [now (if (or (reshapes? old) (lays-out? (named (Of [T])))) old (pointed [T] old))]
+            ; what is within such a value was walked with it
+            (unless (or (.pointing (walk)) (!= (primitive/cast i64 now) (primitive/cast i64 old)))
+              (repoint! (Of [T]) (primitive/cast (ptr u8) now))
+              0)
+            now)
         (not (reshapes? old)) old
         :else
       (match (get (.to (moves)) (primitive/cast i64 old))
@@ -3302,6 +3318,9 @@
 (defstruct Found
   [(at i64) (tag i64) (changes bool) (name (slice u8)) (root (slice u8)) (key bool)])
 
+;;; An object a trait object points at, SIZE bytes at FROM.
+(defstruct Whole [(from (ptr u8)) (size i64)])
+
 ;;; The walk of the landing edit: MODE 0 when none is under way, 1 while it
 ;;; surveys and checks, 2 while it rewrites. ROOT names the global being
 ;;; walked, for what is said of it. A pointer that refuses the edit is said in
@@ -3331,6 +3350,11 @@
    (keyed (ArrayList Keyed))
    (keyed-maps (ArrayList KeyedMap))
    (empties (ArrayList EmptyMap))
+   ; the objects of trait objects the survey came to, which are spans of their own where they
+   ; are within no other (`walk-refuses?`), and whether only where an object is is asked
+   ; (`redyn-point!`)
+   (wholes (ArrayList Whole))
+   (pointing bool)
    (unreached (ArrayList i64))
    (refusal (slice u8))
    ; the globals the rewrite made a pointer of point elsewhere, each once
@@ -3347,6 +3371,7 @@
     (unless (.ready w)
       (set! (.spans w) (ArrayList::new [Span] (alloc/malloc-allocator)))
       (set! (.found w) (ArrayList::new [Found] (alloc/malloc-allocator)))
+      (set! (.wholes w) (ArrayList::new [Whole] (alloc/malloc-allocator)))
       (set! (.stale w) (StrBuf::new (alloc/malloc-allocator)))
       (set! (.unreached w) (ArrayList::new [i64] (alloc/malloc-allocator)))
       (set! (.reached w) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
@@ -3368,6 +3393,7 @@
   (let [w (walk)]
     (clear! (field w spans))
     (clear! (field w found))
+    (clear! (field w wholes))
     (clear! (field w unreached))
     (clear! (field w reached))
     (clear! (field w envs))
@@ -3547,6 +3573,10 @@
 (defn walk-refuses? [] (-> bool)
   (let [w (walk)
         (mut waits) false]
+    ; whatever an object is within has been surveyed by now
+    (for [i 0 (len (.wholes w))]
+      (let [one (get (.wholes w) i)] (spans-whole! (.from one) (.size one))))
+    (clear! (field w wholes))
     (for [i 0 (len (.found w))]
       (judge! w (get (.found w) i)))
     (unless (.refused w) (set! waits (copies-held? w)) 0)
@@ -3739,8 +3769,27 @@
 ;;; gives its trait (`dyn-again`) is called, with nowhere of the program's to
 ;;; write to, and its object is walked (`moved!`).
 (defn redyn-walk! [(at (ptr u8))] (-> i64)
-  (let [scratch (primitive/alloc-stack (array u8 16))]
-    (redyn! (bytes-of scratch) at)))
+  (let [scratch (primitive/alloc-stack (array u8 16))
+        data (primitive/cast (ptr (ptr u8)) (bytes-of scratch))
+        was (primitive/cast (ptr (ptr u8)) at)]
+    (redyn! (bytes-of scratch) at)
+    ; its object is within a value that was built elsewhere
+    (when (and (= (.mode (walk)) 2)
+               (!= (primitive/cast i64 (primitive/load data)) (primitive/cast i64 (primitive/load was))))
+      (primitive/store! was (primitive/load data))
+      0)
+    0))
+
+;;; `redyn-walk!`, of an object of a trait none of whose types the landing edit lays out
+;;; anew: only where its object is can be another place, when that is within a value the edit
+;;; builds again, as a field is (round 75, c9rg5qm23sk). The object isn't looked into, as what
+;;; any other pointer points at is not.
+(defn redyn-point! [(at (ptr u8))] (-> i64)
+  (let [w (walk)]
+    (set! (.pointing w) true)
+    (redyn-walk! at)
+    (set! (.pointing w) false)
+    0))
 
 ;;; What was at FROM is built at TO now: the span the survey found for it.
 (defn built-at! [(from (ptr u8)) (to (ptr u8))] (-> i64)

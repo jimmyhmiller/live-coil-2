@@ -1,0 +1,147 @@
+;;; A trait object's object may be a field, or an element, of a value that an edit builds
+;;; again: the object then points where that is (research round 74, c9rg5qm23sk).
+
+;;@ scenario object-inside.field: of a number in a struct
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.arraylist" :use *)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.var" :use [Var var-static])
+(defstruct Q [(n i64)])
+(defstruct P [(x i64) (y i64) (q Q)])
+(def p (var-static P (P :x 1 :y 2 :q (Q :n 4))))
+(deftrait Pk [Self] (pk [(s (ptr Self)) (v i64)] (-> i64)))
+(impl Pk i64 (pk [(s (ptr i64)) (v i64)] (-> i64) (do (primitive/store! s v) 0)))
+(impl Pk Q (pk [(s (ptr Q)) (v i64)] (-> i64) (do (set! (.n s) v) 0)))
+(def at (var-static (dyn Pk) (primitive/zeroed (dyn Pk))))
+(defn fill [] (-> i64) (do (primitive/store! (.cell at) (primitive/make-dyn Pk (primitive/field (.cell p) y))) 0))
+(defn put [(v i64)] (-> i64) (do (pk (primitive/load (.cell at)) v) (.y (.cell p))))
+;;@ expect (fill) = 0
+;;@ expect (put 3) = 3
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 77) (x i64) (y i64) (q Q)])
+;;@ reports (repointed app.at)
+;;@ expect (put 50) = 50
+;;@ edit
+(module app)
+(defstruct P [(y i64) (x i64) (q Q)])
+;;@ expect (put 51) = 51
+;;@ expect (.n (primitive/field (.cell p) q)) = 4
+
+;;@ scenario object-inside.struct: of a struct in a struct
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.arraylist" :use *)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.var" :use [Var var-static])
+(defstruct Q [(n i64)])
+(defstruct P [(x i64) (y i64) (q Q)])
+(def p (var-static P (P :x 1 :y 2 :q (Q :n 4))))
+(deftrait Pk [Self] (pk [(s (ptr Self)) (v i64)] (-> i64)))
+(impl Pk i64 (pk [(s (ptr i64)) (v i64)] (-> i64) (do (primitive/store! s v) 0)))
+(impl Pk Q (pk [(s (ptr Q)) (v i64)] (-> i64) (do (set! (.n s) v) 0)))
+(def at (var-static (dyn Pk) (primitive/zeroed (dyn Pk))))
+(defn fill [] (-> i64) (do (primitive/store! (.cell at) (primitive/make-dyn Pk (primitive/field (.cell p) q))) 0))
+(defn put [(v i64)] (-> i64) (do (pk (primitive/load (.cell at)) v) (.n (primitive/field (.cell p) q))))
+;;@ expect (fill) = 0
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 77) (x i64) (y i64) (q Q)])
+;;@ expect (put 50) = 50
+;;@ expect (.y (.cell p)) = 2
+
+;;@ scenario object-inside.implements: of a number in a struct that has an impl of the trait too
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.arraylist" :use *)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.var" :use [Var var-static])
+(defstruct Q [(n i64)])
+(defstruct P [(x i64) (y i64) (q Q)])
+(def p (var-static P (P :x 1 :y 2 :q (Q :n 4))))
+(deftrait Pk [Self] (pk [(s (ptr Self)) (v i64)] (-> i64)))
+(impl Pk i64 (pk [(s (ptr i64)) (v i64)] (-> i64) (do (primitive/store! s v) 0)))
+(impl Pk Q (pk [(s (ptr Q)) (v i64)] (-> i64) (do (set! (.n s) v) 0)))
+(def at (var-static (dyn Pk) (primitive/zeroed (dyn Pk))))
+(impl Pk P (pk [(s (ptr P)) (v i64)] (-> i64) (do (set! (.x s) v) 0)))
+(defn fill [] (-> i64) (do (primitive/store! (.cell at) (primitive/make-dyn Pk (primitive/field (.cell p) y))) 0))
+(defn put [(v i64)] (-> i64) (do (pk (primitive/load (.cell at)) v) (.y (.cell p))))
+;;@ expect (fill) = 0
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 77) (x i64) (y i64) (q Q)])
+;;@ expect (put 50) = 50
+;;@ expect (.x (.cell p)) = 1
+
+;;@ scenario object-inside.whole: of the struct itself, which the edit builds again
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.arraylist" :use *)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.var" :use [Var var-static])
+(defstruct Q [(n i64)])
+(defstruct P [(x i64) (y i64) (q Q)])
+(def p (var-static P (P :x 1 :y 2 :q (Q :n 4))))
+(deftrait Pk [Self] (pk [(s (ptr Self)) (v i64)] (-> i64)))
+(impl Pk i64 (pk [(s (ptr i64)) (v i64)] (-> i64) (do (primitive/store! s v) 0)))
+(impl Pk Q (pk [(s (ptr Q)) (v i64)] (-> i64) (do (set! (.n s) v) 0)))
+(def at (var-static (dyn Pk) (primitive/zeroed (dyn Pk))))
+(impl Pk P (pk [(s (ptr P)) (v i64)] (-> i64) (do (set! (.x s) v) 0)))
+(defn fill [] (-> i64) (do (primitive/store! (.cell at) (primitive/make-dyn Pk (.cell p))) 0))
+(defn put [(v i64)] (-> i64) (do (pk (primitive/load (.cell at)) v) (.x (.cell p))))
+;;@ expect (fill) = 0
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 77) (x i64) (y i64) (q Q)])
+;;@ expect (put 50) = 50
+;;@ expect (.y (.cell p)) = 2
+
+;;@ scenario object-inside.list: in a list of objects, one of them of memory of its own
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.arraylist" :use *)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.var" :use [Var var-static])
+(defstruct Q [(n i64)])
+(defstruct P [(x i64) (y i64) (q Q)])
+(def p (var-static P (P :x 1 :y 2 :q (Q :n 4))))
+(deftrait Pk [Self] (pk [(s (ptr Self)) (v i64)] (-> i64)))
+(impl Pk i64 (pk [(s (ptr i64)) (v i64)] (-> i64) (do (primitive/store! s v) 0)))
+(impl Pk Q (pk [(s (ptr Q)) (v i64)] (-> i64) (do (set! (.n s) v) 0)))
+(def all (var-static (ArrayList (dyn Pk)) (primitive/zeroed (ArrayList (dyn Pk)))))
+(def own (var-static i64 7))
+(defn fill [] (-> i64) (do (primitive/store! (.cell all) (ArrayList::new [(dyn Pk)] (malloc-allocator))) (push! (.cell all) (primitive/make-dyn Pk (.cell own))) (push! (.cell all) (primitive/make-dyn Pk (primitive/field (.cell p) y))) 0))
+(defn put [(v i64)] (-> i64) (do (pk (get (.cell all) 0) (+ v 1)) (pk (get (.cell all) 1) v) (+ (* 1000 (primitive/load (.cell own))) (.y (.cell p)))))
+;;@ expect (fill) = 0
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 77) (x i64) (y i64) (q Q)])
+;;@ expect (put 50) = 51050
+
+;;@ scenario object-inside.removed: of a field the edit takes away: refused
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.arraylist" :use *)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.var" :use [Var var-static])
+(defstruct Q [(n i64)])
+(defstruct P [(x i64) (y i64) (q Q)])
+(def p (var-static P (P :x 1 :y 2 :q (Q :n 4))))
+(deftrait Pk [Self] (pk [(s (ptr Self)) (v i64)] (-> i64)))
+(impl Pk i64 (pk [(s (ptr i64)) (v i64)] (-> i64) (do (primitive/store! s v) 0)))
+(impl Pk Q (pk [(s (ptr Q)) (v i64)] (-> i64) (do (set! (.n s) v) 0)))
+(def at (var-static (dyn Pk) (primitive/zeroed (dyn Pk))))
+(defn fill [] (-> i64) (do (primitive/store! (.cell at) (primitive/make-dyn Pk (primitive/field (.cell p) y))) 0))
+;;@ expect (fill) = 0
+;;@ reject `app.at` holds
+(module app)
+(defstruct P [(x i64) (q Q)])
+(def p (var-static P (P :x 1 :q (Q :n 4))))
+;;@ expect (.y (.cell p)) = 2
