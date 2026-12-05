@@ -979,6 +979,16 @@ release, after 100,000 calls or so, where Coil's own release goes on.
 bytes count when the value has a byte in it, and otherwise not: a read buffer would be
 taken for a pointer cast from one, and an edit would wait for each thread that reads. A
 global's definition again moves what it holds to another cell, and is looked at alike.
+A method is told on a stack by its module and name alone, since a thread may be in one an
+earlier edit replaced: a thread in another type's method of that name is waited for too.
+
+A global may keep such a pointer, and its type need not say so, as `(ptr i64)` doesn't. What
+reads that global then has a copy, which points at the value as it was once the edit has
+built it again, though the global itself is repointed. Which globals keep one, only the
+edit's survey finds. So the edit's entry says who uses each global that may
+(`note-copies!`), and once the survey has found one that does, a thread in a blocking call
+inside such a function is waited for: the edit gives the program back and is sent again
+(`live.rt/copies-held?`, round 74, c95pqqg6f9r).
 All of it is said before any of the edit is lowered (`note-holders!`), when the state
 still has what the compiler's answers name. A `defn*` whose address only another `defn*`
 takes is not found, nor is a `(fn …)`, which the compiler has no name for that says whose
