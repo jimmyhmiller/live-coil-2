@@ -2211,11 +2211,29 @@
     0)
   0)
 
-;;; Each live function that depends on TARGET may hold what the edit lays out anew of it.
+;;; Each function that depends on TARGET may hold what the edit lays out anew of it: a live
+;;; one, and one live leaves as it is, as a `defn*` or a `(fn …)`.
 (defn note-users! [(l (ptr Lowering)) (entries (ptr Table)) (target Code)] (-> i64)
-  (let [users (dependent-entries entries target)]
+  (let [users (dependent-entries entries target)
+        owners (dependents-of target)]
     (for [k 0 (primitive/code-count users)] (note-holder! l entries (primitive/code-nth users k)))
+    (for [k 0 (primitive/code-count owners)]
+      (let [owner (primitive/code-nth (primitive/code-nth owners k) 0)]
+        (when (and (not (live-owner? entries owner)) (left-as-written? owner)) (note-fixed-holder! l entries owner) 0)))
     0))
+
+;;; `note-holder!` of TARGET, a function live leaves as it is.
+(defn note-fixed-holder! [(l (ptr Lowering)) (entries (ptr Table)) (target Code)] (-> i64)
+  (note-text! l (primitive/code-source target))
+  (note-fixed-taker! l entries target)
+  (when (and (note-once? l (primitive/code-str "holder " (primitive/code-source target)))
+             (match (primitive/definition-source target)
+               (primitive/Answer [f] (or (not (reload/rr-defn? f)) (hands-out? f)))
+               ; a `(fn …)`, which nothing calls by its name
+               (_ false)))
+    (note-users! l entries target)
+    0)
+  0)
 
 ;;; `note-inside!` of what the global KNOWN is the record of holds in its storage: each type
 ;;; its own type, as the state keeps it, names (`with-root-types`), or whatever there is
@@ -2257,9 +2275,7 @@
              (hands-out? (entry-source e)))
     (let [target (target-of l e)]
       (when (> (primitive/code-count target) 0)
-        (let [callers (dependent-entries entries (primitive/code-nth target 0))]
-          (for [i 0 (primitive/code-count callers)]
-            (note-holder! l entries (primitive/code-nth callers i))))
+        (note-users! l entries (primitive/code-nth target 0))
         0)
       (note-trait-callers! l entries e))
     0)
