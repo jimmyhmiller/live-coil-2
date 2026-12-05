@@ -754,13 +754,16 @@ one way is lowered in one, before anything else (`plain-forms`): an impl of an
 alias of a trait, a method with `:inline`, what follows a struct's fields. Some
 functions live leaves as they are written, as it does a `defn*`, since a pointer
 cannot call them and live calls a function through its cell: one with a
-parameter pack or an `(out T)` parameter, a method with a `:cc`, and one given to
+parameter pack, a method with a `:cc`, and one given to
 C (`export-c`) with a struct or a sum by value, which C passes another way than
 Coil. An edit to one is refused, and says so. What live does not do: tell a trait
 and a type of one name apart (it refuses a module with both), and, with a
 compiler older than the one after db86d380, run a tail recursion to any depth. A
 module that registers a checker or a transform is the program's as any other is.
-A module may declare an extern twice, as it is. A lint that goes through
+A module may declare an extern twice, as it is. A function with an `(out T)`
+parameter is live from round 75: its stub passes the place on as `(out NAME)`, which
+says to a call through a pointer that the place is filled, as nothing of the pointer's
+type does (factory-bugs c8mulqjj987). A lint that goes through
 `coil.meta/user-forms` sees the program's functions in a live build and in an edit: an
 implementation is made like its author's form (`implementation-of`), which a compiler
 from 3ba907583 on counts as the author's (`bugs/author_of_rewritten`). With an older one
