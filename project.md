@@ -1019,6 +1019,13 @@ followed as a live function is (`note-fixed-holder!`). So is what calls such a f
 through a pointer, as Coil says by the pointer's type (`meta/pointer-callers`,
 `note-pointer-callers!`; it needs the install after f7688064f), a library's function that is
 given the pointer among them.
+A thread in such a caller is waited for whichever function it was given: Coil says who may
+call a pointer of a type, and a call site's pointer may be any function of that type whose
+address the program takes. So a `coil.iter.fold`, or a function of the program that calls a
+pointer it's given, waits when it is given one that holds nothing while elsewhere it is given
+one that hands out a pointer into what moves (research round 75, overlib.py). That is a wait
+too many, never a lost write. Telling them apart would need what each call passes, in each
+instance and context, which is more than the compiler can say, so live doesn't ask it.
 
 In a release a function's body may be in its caller, which is then all a stack shows of it:
 what calls a function live leaves as it is, one the edit waits for, is waited for too, unless
