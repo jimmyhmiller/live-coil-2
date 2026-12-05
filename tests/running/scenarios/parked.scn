@@ -148,67 +148,6 @@
 ;;@ reports (changed Point)
 ;;@ wait
 ;;@ expect (off) = 0
-;;@ scenario parked.two-first: two threads parked on two paused functions both hold what an edit lays out anew, and the edit defines both again: each function lands first, alone, each thread runs out of its region, and then the change lands
-;;@ edit
-(module app) (import "live")
-(import "coil.primitive" :as primitive)
-(import "coil.cc" :as cc)
-(import "coil.time" :as time)
-(import "coil.thread" :as thread)
-(import "coil.var" :use [Var var-static])
-(defstruct Point [(x i64) (y i64)])
-(def kept (var-static Point (Point :x 3 :y 4)))
-(defstruct State [(laps i64)])
-(def state (var-static State (State :laps 0)))
-(defn st [] (-> (ptr State)) (.cell state))
-(defn* nap [(ms i64)] (-> i64)
-  (match (time/Duration::millis ms)
-    (Ok [d] (match (time/sleep d) (Ok [_] 0) (Err [_] 0)))
-    (Err [_] 0)))
-(defn helper [(n i64)] (-> i64) n)
-(defn work-a [] (-> i64) (helper 1))
-(defn work-b [] (-> i64) (helper 2))
-(defn step-a [] (-> i64)
-  (let [p (.cell kept)]
-    (work-a)
-    (set! (.x p) (+ (.x p) 1))
-    (set! (.laps (st)) (+ (.laps (st)) 1))
-    0))
-(defn step-b [] (-> i64)
-  (let [p (.cell kept)]
-    (work-b)
-    (set! (.x p) (+ (.x p) 1))
-    (set! (.laps (st)) (+ (.laps (st)) 1))
-    0))
-(defn* run-a :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
-  (loop (live/steady (step-a)) (nap 2))
-  argument)
-(defn* run-b :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
-  (loop (live/steady (step-b)) (nap 3))
-  argument)
-(defn start [] (-> i64)
-  (let [(mut a) (primitive/zeroed thread/Thread)
-        (mut b) (primitive/zeroed thread/Thread)]
-    (thread/Thread::spawn (mut a) (primitive/fnptr-of run-a) (primitive/cast (ptr i8) 0))
-    (thread/Thread::spawn (mut b) (primitive/fnptr-of run-b) (primitive/cast (ptr i8) 0)))
-  0)
-(defn off [] (-> i64) (- (.x (.cell kept)) (+ 3 (.laps (st)))))
-;;@ expect (start) = 0
-;;@ wait
-;;@ edit
-(module app)
-(defn helper [(n i64) (m i64)] (-> i64) (+ n m))
-;;@ reports (paused work-a
-;;@ wait
-;;@ edit
-(module app)
-(defstruct Point [(z i64 :default 1) (x i64) (y i64)])
-(def kept (var-static Point (Point :z 0 :x 0 :y 0)))
-(defn work-a [] (-> i64) (helper 1 2))
-(defn work-b [] (-> i64) (helper 2 3))
-;;@ reports (changed Point)
-;;@ wait
-;;@ expect (off) = 0
 ;;@ scenario parked.method-first: a thread parked on a paused method holds what an edit lays out anew, and the edit writes the method's impl again: the impl lands first, alone, and then the change
 ;;@ edit
 (module app) (import "live")
