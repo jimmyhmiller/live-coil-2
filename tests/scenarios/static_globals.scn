@@ -283,8 +283,8 @@
 ;;@ expect (n) = 1
 ;;@ edit
 (module app)
-(live/unreached P)
 (defstruct P [(z i64 :default 77) (x i64) (y i64)])
+(live/unreached P)
 ;;@ expect (n) = 1
 
 ;;@ scenario static-inside.written: the global's other field is written another way, by itself and with the struct laid out anew

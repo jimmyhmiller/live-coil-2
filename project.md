@@ -343,6 +343,15 @@ and each of its instances is built again.
   what its cell held is carried into the new one. Defining any global again is
   an edit like any other: a cell (`var-static`, `alloc-static`) keeps its
   value, and a constant is what its source says now.
+- A global may be its storage itself, `(def g (primitive/alloc-static T))`, and
+  is carried as a `Var` is (`static-global?`; round 75, c9rg5q8gvc7). Static
+  storage in a field of a global's value, `(def s (S :c (primitive/alloc-static
+  T)))`, is found in the checked program with the fields that lead to it
+  (`statics-of!`) and carried to the same field of the new value. An array or a
+  variant has no such path: an edit that lays out anew what is in its storage is
+  refused, unless it says how. So is one that also writes the global another way
+  when a macro asks for the storage, as nothing says then which is which. Without
+  a type laid out anew, that storage starts anew, and the reply says `(reset g "…")`.
 - Storage a function owns, `(primitive/alloc-static T)` with or without what it
   starts with, written in the body of a function or a method or by a macro it
   calls (`coil.var/var-static` is one), is a definition of the module's under a
