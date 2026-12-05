@@ -1,0 +1,183 @@
+;;; A global that is its storage itself, `(def g (primitive/alloc-static T))`, keeps what it
+;;; holds across every edit, as one that is a `Var` does (research round 74, c9rg5q8gvc7).
+
+;;@ scenario static-global.struct: a struct laid out anew, and then as it was
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct P [(x i64) (y i64)])
+(def at (primitive/alloc-static P))
+(defn set-it [] (-> i64) (do (primitive/store! at (P :x 1 :y 5)) 0))
+(defn y-now [] (-> i64) (.y at))
+;;@ expect (set-it) = 0
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 77) (x i64) (y i64)])
+;;@ reports (changed P)
+;;@ expect (y-now) = 5
+;;@ expect (.x at) = 1
+;;@ expect (.z at) = 77
+;;@ edit
+(module app)
+(defstruct P [(x i64) (y i64)])
+;;@ expect (y-now) = 5
+
+;;@ scenario static-global.starts: one with a first value holds what was written since, not that
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct P [(x i64) (y i64)])
+(def at (primitive/alloc-static P (P :x 1 :y 5)))
+(defn set-it [] (-> i64) (do (set! (.y at) 6) 0))
+;;@ expect (.y at) = 5
+;;@ expect (set-it) = 0
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 77) (x i64) (y i64)])
+;;@ expect (.y at) = 6
+
+;;@ scenario static-global.array: an array of them
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct P [(x i64) (y i64)])
+(def at (primitive/alloc-static (array P 3)))
+(defn nth [(i i64)] (-> (ptr P)) (primitive/index (primitive/cast (ptr P) at) i))
+(defn set-it [] (-> i64) (do (primitive/store! (nth 2) (P :x 1 :y 5)) 0))
+;;@ expect (set-it) = 0
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 77) (x i64) (y i64)])
+;;@ expect (.y (nth 2)) = 5
+;;@ expect (.z (nth 1)) = 77
+
+;;@ scenario static-global.inside: a struct that has one in it
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct P [(x i64) (y i64)])
+(defstruct W [(p P) (n i64)])
+(def at (primitive/alloc-static W))
+(defn set-it [] (-> i64) (do (primitive/store! at (W :p (P :x 1 :y 5) :n 9)) 0))
+;;@ expect (set-it) = 0
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 77) (x i64) (y i64)])
+;;@ expect (.y (.p at)) = 5
+;;@ expect (.n at) = 9
+
+;;@ scenario static-global.pointer: one that holds a pointer to a Var's struct points where that is afterwards
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct P [(x i64) (y i64)])
+(def p (var-static P (P :x 1 :y 2)))
+(def at (primitive/alloc-static (ptr P)))
+(defn set-it [] (-> i64) (do (primitive/store! at (.cell p)) (set! (.y (.cell p)) 5) 0))
+(defn through [] (-> i64) (do (set! (.y (primitive/load at)) 6) (.y (.cell p))))
+;;@ expect (set-it) = 0
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 77) (x i64) (y i64)])
+;;@ expect (.y (primitive/load at)) = 5
+;;@ expect (through) = 6
+
+;;@ scenario static-global.field: one that holds a pointer to a field, whose type says nothing of the struct
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct P [(x i64) (y i64)])
+(def p (var-static P (P :x 1 :y 2)))
+(def at (primitive/alloc-static (ptr i64)))
+(defn set-it [] (-> i64) (do (primitive/store! at (primitive/field (.cell p) y)) 0))
+(defn through [] (-> i64) (do (primitive/store! (primitive/load at) 6) (.y (.cell p))))
+;;@ expect (set-it) = 0
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 77) (x i64) (y i64)])
+;;@ reports (repointed app.at)
+;;@ expect (through) = 6
+
+;;@ scenario static-global.pointed-at: a Var that points into it points where it is afterwards
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct P [(x i64) (y i64)])
+(def at (primitive/alloc-static P))
+(def to (var-static (ptr i64) (primitive/cast (ptr i64) 0)))
+(defn set-it [] (-> i64) (do (primitive/store! at (P :x 1 :y 5)) (primitive/store! (.cell to) (primitive/field at y)) 0))
+(defn through [] (-> i64) (do (primitive/store! (primitive/load (.cell to)) 6) (.y at)))
+;;@ expect (set-it) = 0
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 77) (x i64) (y i64)])
+;;@ expect (.y at) = 5
+;;@ expect (through) = 6
+
+;;@ scenario static-global.again: defined again with another first value, as of any global
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct P [(x i64) (y i64)])
+(def n (primitive/alloc-static i64 3))
+(defn bump [] (-> i64) (do (primitive/store! n (+ 1 (primitive/load n))) (primitive/load n)))
+;;@ expect (bump) = 4
+;;@ edit
+(module app)
+(def n (primitive/alloc-static i64 9))
+;;@ expect (bump) = 5
+
+;;@ scenario static-global.another-type: defined again as another type, it starts as its definition says
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct P [(x i64) (y i64)])
+(def n (primitive/alloc-static i64 3))
+(defn now [] (-> i64) (primitive/load n))
+;;@ expect (now) = 3
+;;@ edit
+(module app)
+(def n (primitive/alloc-static P (P :x 1 :y 8)))
+(defn now [] (-> i64) (.y n))
+;;@ expect (now) = 8
+
+;;@ scenario static-global.deleted: deleted and defined again, it starts as its definition says
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct P [(x i64) (y i64)])
+(def n (primitive/alloc-static i64 3))
+(defn bump [] (-> i64) (do (primitive/store! n 8) (primitive/load n)))
+;;@ expect (bump) = 8
+;;@ edit
+(module app)
+(live/delete bump)
+(live/delete n)
+;;@ edit
+(module app)
+(def n (primitive/alloc-static i64 3))
+;;@ expect (primitive/load n) = 3
+
+;;@ scenario static-global.constant: a null pointer and a pointer made from a number stay what they are
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(import "coil.var" :use [Var var-static])
+(defstruct P [(x i64) (y i64)])
+(def none (primitive/cast (ptr P) 0))
+(def far (primitive/cast (ptr P) 4096))
+;;@ edit
+(module app)
+(defstruct P [(z i64 :default 77) (x i64) (y i64)])
+;;@ expect (primitive/cast i64 none) = 0
+;;@ expect (primitive/cast i64 far) = 4096

@@ -157,6 +157,11 @@
         forget-refusal-of-program
         survey-from!
         repoint-root!
+        static-address
+        relay-static!
+        refill-static!
+        survey-static!
+        repoint-static!
         put!
         reserve!
         release-reserved!
@@ -3210,6 +3215,26 @@
                         (reshape! (.cell self) (data held))
                         (alloc/free-bytes a held 16)
                         (forward! was was))))))))
+
+;;; The same of a global that is its storage itself, `(def g (primitive/alloc-static T))`,
+;;; whose value is the pointer to it: what it holds is carried as a cell's is (round 75,
+;;; c9rg5q8gvc7).
+(defn static-address [T] [(cell (ptr T))] (-> (ptr u8))
+  (primitive/cast (ptr u8) cell))
+
+(defn relay-static! [(T Reshape Repoint)] [(cell (ptr T)) (was (ptr u8))] (-> i64)
+  (let [g (Var :cell cell)] (relay-from! g was)))
+
+(defn refill-static! [(T Reshape Repoint)] [(cell (ptr T)) (from (ptr T))] (-> i64)
+  (let [g (Var :cell cell)
+        f (Var :cell from)]
+    (refill! g f)))
+
+(defn survey-static! [(T Reshape Repoint)] [(cell (ptr T)) (was (ptr u8))] (-> i64)
+  (let [g (Var :cell cell)] (survey-from! g was)))
+
+(defn repoint-static! [(T Reshape Repoint)] [(cell (ptr T))] (-> i64)
+  (let [g (Var :cell cell)] (repoint-root! g)))
 
 ; ---- pointers across an edit that moves values ---------------------------------
 ; An edit that lays values out anew builds them again in storage of their new
