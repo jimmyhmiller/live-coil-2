@@ -347,6 +347,13 @@ if [ $# = 0 ]; then
   printf '%s\n' "$out" | tail -1
   [ "$rc" = 0 ] || fail=1
 fi
+# A program that compiles in a session of its own is edited all the same: live waits
+# while Coil compiles for it.
+if [ $# = 0 ]; then
+  out=$(COIL="$COIL" python3 tests/running/busy_compiler.py 2>&1); rc=$?
+  printf '%s\n' "$out" | tail -1
+  [ "$rc" = 0 ] || fail=1
+fi
 # A function an edit pauses goes on once an edit undoes that one.
 if [ $# = 0 ]; then
   out=$(COIL="$COIL" python3 tests/running/undo.py 2>&1); rc=$?

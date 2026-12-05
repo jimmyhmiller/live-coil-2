@@ -996,6 +996,14 @@ when the session serves nothing else: it waits no longer, nothing of it lands,
 its client is answered `interrupted`, and the edits behind it have their turn. A
 sync's client is told what its edit waits for, as an eval's is.
 
+A program may compile in a `coil.jit` session of its own. Coil compiles for one thread
+of a process at a time, and refuses another's at once (`jit-busy?`). Live rests a
+millisecond and sends the same again, until it is compiled or its client interrupts it
+(`live.nrepl/again-when-free?`, `tests/running/busy_compiler.py`; round 74). An edit that
+has the program to itself by then gives it back: what the program compiles may wait for a
+thread the edit keeps from going on. The program's own compile is refused in the same way
+while live's runs, and it has to try again too.
+
 Requests that edit take turns, in the order they came (`Turns`; research round
 63). One that waits for its turn is told so after a second, and every five, and
 can be interrupted there. One whose client has gone lands when its turn comes, as any

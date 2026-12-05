@@ -182,6 +182,8 @@
         interrupt!
         interrupt-point!
         cancel-compile!
+        cancel-asked?
+        say-interrupted-busy!
         compile-ended!
         set-cancel-poll!
         set-compile-time!
@@ -706,6 +708,13 @@
     (if ahead
         "live: it was interrupted as it waited for the program: what a paused function lacked had landed first, for the thread that waited on it, and nothing else of it landed\n"
         "live: it was interrupted as it waited for the program: nothing of it landed\n")
+    "" "" "" ""))
+
+;;; A submission that waited for the program's own compile to end was interrupted. Sent
+;;; again it would compile, as `interrupted-landing?` says by how this begins.
+(defn say-interrupted-busy! [] (-> i64)
+  (say-compile-time-why!
+    "live: it was interrupted as it waited for the program, which compiles something of its own: nothing of it was done\n"
     "" "" "" ""))
 
 ;;; Whether the last submission was stopped as it was about to land
@@ -2272,6 +2281,15 @@
         (unless reserved (disown! g) (wake! g) 0)
         false)
       (do (set! (.published g) true) true)))
+
+;;; Whether an interrupt cancelled the session's compile (`cancel-compile!`), which has
+;;; not ended yet.
+(defn cancel-asked? [] (-> bool)
+  (let [g (ready-gate)]
+    (lock-gate! g)
+    (let [asked (.cancelling g)]
+      (unlock-gate! g)
+      asked)))
 
 ;;; The session's compile has ended: a cancel of it (`cancel-compile!`) is
 ;;; over. Whether it was cancelled, which it may be and still have compiled:

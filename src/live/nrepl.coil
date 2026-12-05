@@ -483,7 +483,12 @@
           (Some [bytes]
             (let [(mut session) (jit/jit-session-new a)]
               (jit/jit-session-set-quiet! (mut session) true)
-              (if (= (jit/jit-session-adopt! (mut session) bytes) 0)
+              (if (= (loop
+                       (let [status (jit/jit-session-adopt! (mut session) bytes)]
+                         ; the program compiles something of its own
+                         (when (or (not (jit/jit-busy? (mut session))) (asker-cancelled? s)) (break status))
+                         (rest-while-busy!)))
+                     0)
                   ; the session has what it keeps of the state in memory of its
                   ; own
                   (do (unmap-state! bytes)
@@ -1274,6 +1279,54 @@
       (when cancelled (set! (.interrupted s) true) 0)
       cancelled)))
 
+;;; Coil compiles for one thread of a process at a time, and refuses another's at once
+;;; (`jit-busy?`). How long live rests before it asks again, for a compile of the
+;;; program's own to end.
+(const BUSY-LOOK-MS 1)
+
+(defn rest-while-busy! [] (-> i64)
+  (time/sleep (must "live.nrepl: a wait could not be timed" (time/Duration::millis BUSY-LOOK-MS)))
+  0)
+
+;;; Whether the submission `submitting!` announced, which has been tried, is to be tried
+;;; again: it was refused only because the program was compiling something of its own, and
+;;; nothing of it was done. This has rested by then. The program, if it was kept for the
+;;; edit (`rt/reserve!`), goes: what it compiles may wait for a thread of its own that
+;;; waits for the program. False when an interrupt cancelled the submission meanwhile.
+;;; Called with the server's lock held.
+(defn again-when-free? [(s (ptr Server))] (-> bool)
+  (if (not (jit/jit-busy? (field s session)))
+      false
+      (do
+        (rt/release-reserved!)
+        (rest-while-busy!)
+        (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
+        ; an interrupt from here on cancels the next try, and one that came before has said so
+        (set! (.ticket (field s compiling)) (jit/jit-next-ticket (field s session)))
+        (let [cancelled (rt/cancel-asked?)]
+          (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))
+          (when cancelled (rt/say-interrupted-busy!) 0)
+          (not cancelled)))))
+
+;;; Whether the request this thread serves was interrupted (`cancel-asker!`).
+(defn asker-cancelled? [(s (ptr Server))] (-> bool)
+  (let [self (thread/current-id)
+        (mut cancelled) false]
+    (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
+    (for [i 0 (len (.askers s))]
+      (let [asker (get (.askers s) i)]
+        (when (and (= (.thread asker) self) (.cancelled asker)) (set! cancelled true) 0)))
+    (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))
+    (load cancelled)))
+
+;;; Answer the request ID that the session could not be made ready for (`ready?`).
+(defn unready! [(c (ptr Connection)) (id (slice u8)) (session (slice u8))] (-> i64)
+  (let [s (server)]
+    (if (asker-cancelled? s)
+        (interrupted! c id session
+                      "live: the request was interrupted as it waited for the program, which compiles something of its own: nothing of it was done\n")
+        (refuse! c id session "state-unavailable" (.unavailable s)))))
+
 ;;; Whether the session's last submission, which an interrupt stopped, was
 ;;; running the program's own code at compile time, which would run on again: a
 ;;; macro or a comptime that loops. Coil says where it was. Live's own lowering
@@ -1627,7 +1680,11 @@
 
 (defn send-ahead! [(s (ptr Server)) (a (dyn Allocator)) (source (slice u8)) (ordinary bool)] (-> i64)
   (submitting! s)
-  (let [status (if ordinary (edit/compile! (field s session) a source) (edit/compile-fix! (field s session) a source))]
+  (let [status (loop
+                 (let [status (if ordinary
+                                  (edit/compile! (field s session) a source)
+                                  (edit/compile-fix! (field s session) a source))]
+                   (unless (again-when-free? s) (break status))))]
     (submitted! s false)
     status))
 
@@ -1695,9 +1752,11 @@
       (place! s places)
       (rt/wanted-first?)
       (submitting! s)
-      (set! status (cond (.fixing s) (edit/compile-fix! (field s session) a source)
-                         whole (edit/compile-whole! (field s session) a source)
-                         :else (edit/compile! (field s session) a source)))
+      (loop
+        (set! status (cond (.fixing s) (edit/compile-fix! (field s session) a source)
+                           whole (edit/compile-whole! (field s session) a source)
+                           :else (edit/compile! (field s session) a source)))
+        (unless (again-when-free? s) (break)))
       (submitted! s (= (load status) 0))
       ; what it would call is left to be compiled: that is compiled, and it is sent
       ; again
@@ -1723,7 +1782,9 @@
   (-> i64)
   (place! s places)
   (submitting! s)
-  (let [status (jit/jit-prepare-with-entry! (field s session) source "(live/commit-whole)")]
+  (let [status (loop
+                 (let [status (jit/jit-prepare-with-entry! (field s session) source "(live/commit-whole)")]
+                   (unless (again-when-free? s) (break status))))]
     ; a check that passed has nothing left to stop, as an edit that landed has
     (let [interrupted (submitted! s (= status 0))]
       (when (jit/jit-prepared? (field s session))
@@ -1882,7 +1943,9 @@
                          (free! (mut none)))
                        (rt/wanted-first?)
                        (submitting-for! s (not (rt/again-looking?)))
-                       (let [status (edit/compile! (field s session) a text)]
+                       (let [status (loop
+                                      (let [status (edit/compile! (field s session) a text)]
+                                        (unless (again-when-free? s) (break status))))]
                          (submitted! s false)
                          status))
               first (and (!= status 0) (rt/wanted-first?))
@@ -2064,9 +2127,11 @@
         (let [status (do
                        (place! s (mut places))
                        (submitting! s)
-                       (let [status (if (= (len entry) 0)
-                                        (jit/jit-compile! (field s session) (str (load source)))
-                                        (jit/jit-compile-with-entry! (field s session) (str (load source)) entry))]
+                       (let [status (loop
+                                      (let [status (if (= (len entry) 0)
+                                                       (jit/jit-compile! (field s session) (str (load source)))
+                                                       (jit/jit-compile-with-entry! (field s session) (str (load source)) entry))]
+                                        (unless (again-when-free? s) (break status))))]
                          (submitted! s false)
                          status))
               (mut in-code) false]
@@ -4153,7 +4218,7 @@
     (if (not (ready? s))
         (do
           (give-turn! s)
-          (refuse! c (.id request) (.session request) "state-unavailable" (.unavailable s)))
+          (unready! c (.id request) (.session request)))
         ; `converge!` lets go of the turn
         (let [report (converge! s a (.file request) false (asks-retry? request))]
           (answer! c (.id request) (.session request) (.module s) report)
@@ -4175,7 +4240,7 @@
     (if (not (ready? s))
         (do
           (give-turn! s)
-          (refuse! c (.id request) (.session request) "state-unavailable" (.unavailable s)))
+          (unready! c (.id request) (.session request)))
         (do
           (set! (.held s) true)
           (write-status! s a)
@@ -4198,7 +4263,7 @@
     (if (not (ready? s))
         (do
           (give-turn! s)
-          (refuse! c (.id request) (.session request) "state-unavailable" (.unavailable s)))
+          (unready! c (.id request) (.session request)))
         (do
           (set! (.held s) false)
           ; `converge!` lets go of the turn; it holds the files again when
@@ -4306,7 +4371,7 @@
               (when edits
                 (give-turn! s)
                 0)
-              (refuse! c id session "state-unavailable" (.unavailable s)))
+              (unready! c id session))
           ; `edit!` lets go of the turn
           edits (edit! c id session ns (.code request) origin true)
           :else
