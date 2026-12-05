@@ -67,7 +67,7 @@ CASES = [
 (defn consume [(l Leaf)] (-> i64) (.value l))
 (defn show [] (-> i64) (let [(mut l) (Leaf :value 1) a (consume l)] (fill (mut l) 4) (+ a (.value l))))""", "(show)",
      [("(defn consume [(l Leaf)] (-> i64) (* 10 (.value l)))", "(redefined consume)", "(show)", "14"),
-      ("(defn fill [(slot (out Leaf)) (v i64)] (-> void) (set! slot (Leaf :value (+ v 1))))", "ERR not-implemented", "(show)", "14")]),
+      ("(defn fill [(slot (out Leaf)) (v i64)] (-> void) (set! slot (Leaf :value (+ v 1))))", "(redefined fill)", "(show)", "15")]),
     ("a pack of parameters", """(defn add2 :cc (cc/C) [(a i64) (b i64)] (-> i64) (+ a b))
 (defn relay [Args... R] [(f (fnptr (cc/C) [Args...] R)) (args Args...) ...] (-> R) (call-ptr f args...))
 (defn both [] (-> i64) (relay (fnptr-of add2) 3 4))""", "(both)",

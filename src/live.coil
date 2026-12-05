@@ -721,21 +721,13 @@
     (load found)))
 
 ;;; Whether a pointer cannot carry a call of what has the parameters PARAMS: a pack of
-;;; them, `(args Args...) ...`, is as many as each call gives, and what an `(out T)`
-;;; refers to is given its value by a call of the function by name alone, as Coil
-;;; checks it (live-coil-factory-bugs, round 72).
+;;; them, `(args Args...) ...`, is as many as each call gives. (An `(out T)` is passed on
+;;; as `(out NAME)`, `arguments`.)
 (defn fixed-parameters? [(params Code)] (-> bool)
   (let [(mut found) false]
     (for [i 0 (primitive/code-count params)]
       (let [p (primitive/code-nth params i)]
-        (when (or (and (primitive/code-sym? p) (ends-with (primitive/code-source p) "..."))
-                  (and (primitive/code-list? p)
-                       (= (primitive/code-count p) 2)
-                       (let [type (primitive/code-nth p 1)]
-                         (and (primitive/code-list? type)
-                              (= (primitive/code-count type) 2)
-                              (primitive/code-sym? (primitive/code-nth type 0))
-                              (= (primitive/code-source (primitive/code-nth type 0)) "out")))))
+        (when (and (primitive/code-sym? p) (ends-with (primitive/code-source p) "..."))
           (set! found true)
           0)))
     (load found)))
@@ -1163,12 +1155,22 @@
                   0))))
     (primitive/code-list-like params (primitive/code-list-done out))))
 
-;;; The names PARAMS, plain parameters, declare, to pass on.
+;;; The names PARAMS, plain parameters, declare, to pass on: what an `(out T)` refers to as
+;;; `(out NAME)`, which says to a call through a pointer that the place is to be filled, as
+;;; nothing of the pointer's type does (round 75, factory-bugs c8mulqjj987).
 (defn arguments [(params Code)] (-> Code)
   (let [out (primitive/code-list-new)]
     (for [i 0 (primitive/code-count params)]
-      (primitive/code-list-push! out
-                                 (primitive/code-nth (primitive/code-nth params i) 0)))
+      (let [p (primitive/code-nth params i)
+            name (primitive/code-nth p 0)
+            type (primitive/code-nth p 1)]
+        (primitive/code-list-push! out
+                                   (if (and (primitive/code-list? type)
+                                            (= (primitive/code-count type) 2)
+                                            (primitive/code-sym? (primitive/code-nth type 0))
+                                            (= (primitive/code-source (primitive/code-nth type 0)) "out"))
+                                       `(out ~name)
+                                       name))))
     (primitive/code-list-done out)))
 
 ;;; `(defn IMPLEMENTATION …)`: F under the name its cell holds it by. It is made like F, so
