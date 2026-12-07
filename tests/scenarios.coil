@@ -40,7 +40,7 @@
 
 ;;; The step under way, for the watchdog: where it is and when it began.
 (defstruct Watch
-  [(busy bool) (started i64) (line i64) (limit i64) (file (slice u8)) (scenario (slice u8))])
+  [(busy bool) (started i64) (line i64) (limit i64) (file String) (scenario String)])
 
 (defn watch [] (-> (ptr Watch))
   (primitive/alloc-static Watch))
@@ -81,22 +81,22 @@
   [(a (dyn Allocator))
    (session jit/JitSession)
    (open bool)
-   (file (slice u8))
-   (scenario (slice u8))
+   (file String)
+   (scenario String)
    (failed i64)
    (scenarios i64)])
 
-(defn has? [(text (slice u8)) (part (slice u8))] (-> bool)
+(defn has? [(text String) (part String)] (-> bool)
   (match (find text part) (Some [_] true) (None [] false)))
 
-(defn fail! [(r (ptr Run)) (line i64) (what (slice u8)) (detail (slice u8))]
+(defn fail! [(r (ptr Run)) (line i64) (what String) (detail String)]
   (-> i64)
   (println "FAIL {} [{}] line {}: {}" (.file r) (.scenario r) line what)
   (when (> (len detail) 0) (println "     {}" detail))
   (set! (.failed r) (+ (.failed r) 1))
   0)
 
-(defn value [(r (ptr Run)) (expression (slice u8))] (-> i64)
+(defn value [(r (ptr Run)) (expression String)] (-> i64)
   (jit/jit-compile-with-entry! (field r session) "(module app)" expression))
 
 ;;; Whether the last `value` was a compile error, not a value.
@@ -106,13 +106,13 @@
                   "the transaction entry rejected the candidate"))))
 
 ;;; What the last edit reported; "" when the program cannot say.
-(defn report [(r (ptr Run))] (-> (slice u8))
+(defn report [(r (ptr Run))] (-> String)
   (let [at (value r "(live/report-address)")
         bad (uncompiled? r at)
         n (value r "(live/report-length)")]
     (if (or bad (uncompiled? r n))
         ""
-        (slice::new (primitive/cast (ptr u8) at) n))))
+        (cast String (slice::new (primitive/cast (ptr u8) at) n)))))
 
 (defn close! [(r (ptr Run))] (-> i64)
   (when (.open r)
@@ -122,13 +122,13 @@
   0)
 
 ;;; One step: DIRECTIVE is the text after `;;@ `, SOURCE what followed it.
-(defn step! [(r (ptr Run)) (line i64) (directive (slice u8)) (source (slice u8))]
+(defn step! [(r (ptr Run)) (line i64) (directive String) (source String)]
   (-> i64)
   (let [a (.a r)]
     (cond (starts-with directive "scenario")
             (do
               (close! r)
-              (set! (.scenario r) (trim (subslice directive 8 (len directive))))
+              (set! (.scenario r) (trim (sub directive 8 (len directive))))
               (set! (.session r) (jit/jit-session-new a))
               (jit/jit-session-set-quiet! (field r session) true)
               (set! (.open r) true)
@@ -144,7 +144,7 @@
                          "the edit was rejected"
                          (edit/why (field r session)))))
           (starts-with directive "reject ")
-            (let [want (trim (subslice directive 7 (len directive)))
+            (let [want (trim (sub directive 7 (len directive)))
                   rc
                     (edit/submit! (field r session) a source)]
               (cond (= rc 0) (fail! r line "the edit was accepted" "")
@@ -155,7 +155,7 @@
                              (edit/why (field r session)))
                     :else 0))
           (starts-with directive "unsupported ")
-            (let [want (trim (subslice directive 12 (len directive)))
+            (let [want (trim (sub directive 12 (len directive)))
                   rc
                     (edit/submit! (field r session) a source)]
               (cond (= rc 0) (fail! r line "the edit was accepted" "")
@@ -171,22 +171,22 @@
                              (jit/jit-diagnostic (field r session)))
                     :else 0))
           (starts-with directive "report ")
-            (let [want (trim (subslice directive 7 (len directive)))
+            (let [want (trim (sub directive 7 (len directive)))
                   got (report r)]
               (if (= got want) 0 (fail! r line "the report differs" got)))
           (starts-with directive "reports ")
-            (let [want (trim (subslice directive 8 (len directive)))
+            (let [want (trim (sub directive 8 (len directive)))
                   got (report r)]
               (if (has? got want) 0 (fail! r line "the report lacks it" got)))
           (starts-with directive "expect ")
-            (let [body (subslice directive 7 (len directive))]
+            (let [body (sub directive 7 (len directive))]
               (match (find-last body " = ")
                 (None [] (fail! r line "expect needs `EXPR = N`" ""))
                 (Some [at]
-                      (match (parse-int (trim (subslice body (+ at 3) (len body))))
+                      (match (parse-int (trim (sub body (+ at 3) (len body))))
                         (None [] (fail! r line "expect needs an integer" ""))
                         (Some [want]
-                              (let [got (value r (subslice body 0 at))]
+                              (let [got (value r (sub body 0 at))]
                                 (if (and (= got want) (not (uncompiled? r got)))
                                     0
                                     (let [(mut sb) (StrBuf::new a)]
@@ -198,15 +198,15 @@
                                                                               session))))
                                       (fail! r
                                              line
-                                             (subslice body 0 at)
+                                             (sub body 0 at)
                                              (str (load sb)))))))))))
           (starts-with directive "fails ")
-            (let [body (subslice directive 6 (len directive))]
+            (let [body (sub directive 6 (len directive))]
               (match (find-last body " ~ ")
                 (None [] (fail! r line "fails needs `EXPR ~ TEXT`" ""))
                 (Some [at]
-                      (let [want (trim (subslice body (+ at 3) (len body)))
-                            _run (value r (subslice body 0 at))]
+                      (let [want (trim (sub body (+ at 3) (len body)))
+                            _run (value r (sub body 0 at))]
                         (if (has? (jit/jit-diagnostic (field r session)) want)
                             0
                             (fail! r
@@ -220,15 +220,15 @@
           :else (fail! r line "unknown step" directive))))
 
 ;;; The last place PART begins in TEXT.
-(defn find-last [(text (slice u8)) (part (slice u8))] (-> (Option i64))
+(defn find-last [(text String) (part String)] (-> (Option i64))
   (let [(mut found) (None [i64])
         n (len part)]
     (for [i 0 (+ (- (len text) n) 1)]
-      (when (= (subslice text i (+ i n)) part) (set! found (Some i)) 0))
+      (when (= (sub text i (+ i n)) part) (set! found (Some i)) 0))
     (load found)))
 
 ;;; `step!`, with the watchdog told where it is.
-(defn watched-step! [(r (ptr Run)) (line i64) (directive (slice u8)) (source (slice u8))]
+(defn watched-step! [(r (ptr Run)) (line i64) (directive String) (source String)]
   (-> i64)
   (let [w (watch)]
     (set! (.file w) (.file r))
@@ -241,13 +241,13 @@
     (set! (.busy w) false)
     0))
 
-(defn run-file! [(r (ptr Run)) (path (slice u8))] (-> i64)
+(defn run-file! [(r (ptr Run)) (path String)] (-> i64)
   (let [a (.a r)]
     (set! (.file r) path)
     (match (fs/read-file a path)
       (Err [_] (fail! r 0 "cannot read the file" ""))
       (Ok [text]
-          (let [lines (split a text "\n")
+          (let [lines (split a (cast String text) "\n")
                 (mut directive) ""
                 (mut at) 0
                 (mut source) (StrBuf::new a)]
@@ -258,7 +258,7 @@
                       (when (> (len (load directive)) 0)
                         (watched-step! r (load at) (load directive) (str (load source)))
                         0)
-                      (set! directive (trim (subslice line 4 (len line))))
+                      (set! directive (trim (sub line 4 (len line))))
                       (set! at (+ i 1))
                       (set! source (StrBuf::new a))
                       0)

@@ -10,10 +10,10 @@
 ; Coexist 18.5: a frame already running keeps the code it entered with, and the
 ; old code it calls.
 
-(defn edit [(s (ptr jit/JitSession)) (source (slice u8))] (-> i64)
+(defn edit [(s (ptr jit/JitSession)) (source String)] (-> i64)
   (jit/jit-compile-with-entry! s source "(live/commit)"))
 
-(defn value [(s (ptr jit/JitSession)) (expression (slice u8))] (-> i64)
+(defn value [(s (ptr jit/JitSession)) (expression String)] (-> i64)
   (jit/jit-compile-with-entry! s "(module app)" expression))
 
 (defn nap [] (-> i64)

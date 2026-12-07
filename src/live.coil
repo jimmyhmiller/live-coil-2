@@ -126,12 +126,12 @@
 
 ;;; Where SITE, a form, is written, as a person finds it: its file's name and
 ;;; its line.
-(defn place [(site Code)] (-> (slice u8))
+(defn place [(site Code)] (-> String)
   (let [file (primitive/code-file site)
         (mut from) 0]
     (for [i 0 (len file)]
       (when (= (get file i) 47) (set! from (+ i 1)) 0))
-    (primitive/code-str (subslice file from (len file)) ":" (primitive/code-line site))))
+    (primitive/code-str (sub file from (len file)) ":" (primitive/code-line site))))
 
 ;;; `(live/steady BODY…)`, a region: no edit lands while BODY runs, and BODY is
 ;;; where a thread runs the program. Regions of different threads run at once.
@@ -219,7 +219,7 @@
 
 ;;; The name of the function each live module has that answers the module's
 ;;; own name.
-(defn module-namer [] (-> (slice u8))
+(defn module-namer [] (-> String)
   "live--module")
 
 ;;; `(live/start-nrepl! HOST PORT)`: serve nREPL at HOST and PORT (0 picks a
@@ -336,13 +336,13 @@
 ;;; volatile load, which the compiler does not take out of the loop, as nothing
 ;;; the loop does writes it. WHERE is where the loop is written, said when a
 ;;; compile an interrupt cancelled stops there.
-(defn loop-point [(cell Code) (where (slice u8))] (-> Code)
+(defn loop-point [(cell Code) (where String)] (-> Code)
   `(if (!= (primitive/volatile-load i64 ~cell) 0)
        (rt/interrupt-point! ~where)
        0))
 
 ;;; Where SITE, a form, is written: its file's name, its line and its column.
-(defn place-at [(site Code)] (-> (slice u8))
+(defn place-at [(site Code)] (-> String)
   (primitive/code-str (place site) ":" (primitive/code-col site)))
 
 ;;; M, a module of the checked program, with `with-loop-points` in each of its
@@ -359,7 +359,7 @@
 ;;; What a printer `expression-printer` made calls, through `live`, which every
 ;;; submission imports: TEXT as it is, a value as `{}` and as `{:?}` print
 ;;; it, and whether a pointer points at nothing and what it points at.
-(defn show-text [(out (ptr StrBuf)) (text (slice u8))] (-> i64)
+(defn show-text [(out (ptr StrBuf)) (text String)] (-> i64)
   (rt/show-text out text))
 
 (defn show-display [(T Display)] [(out (ptr StrBuf)) (value (ref T))] (-> i64)
@@ -391,7 +391,7 @@
 ;;; What the last published edit did, as the text of a list of records in the
 ;;; order it did them: `(defined f)`, `(redefined f)`, `(retyped f)`,
 ;;; `(deleted f)`, `(recompiled g)` and `(paused g "the checker's message")`.
-(defn last-report [] (-> (slice u8))
+(defn last-report [] (-> String)
   (rt/last-report))
 
 ;;; Where the last report's text is and how long it is, for a host that drives
@@ -454,7 +454,7 @@
   (= (primitive/code-count (state-kind state)) 1))
 
 ;;; The name it is to free, or "".
-(defn state-frees [(state Code)] (-> (slice u8))
+(defn state-frees [(state Code)] (-> String)
   (if (= (primitive/code-count (state-kind state)) 2)
       (primitive/code-str (primitive/code-nth (state-kind state) 1))
       ""))
@@ -546,46 +546,46 @@
 (defstruct Table
   [(items (ArrayList Code))
    ; "MODULE NAME" -> position
-   (by-key (HashMap (slice u8) i64))
+   (by-key (HashMap String i64))
    ; "MODULE.SPELLING" of an implementation -> the first position with it, and
    ; `same-spelling` from each position to the next, -1 after the last
-   (by-spelling (HashMap (slice u8) i64))
+   (by-spelling (HashMap String i64))
    (same-spelling (ArrayList i64))
    ; an impl's header -> the first position of a method of it, chained likewise
-   (by-impl (HashMap (slice u8) i64))
+   (by-impl (HashMap String i64))
    (same-impl (ArrayList i64))
    ; a method's name -> the first position of one called so, chained likewise
-   (by-method (HashMap (slice u8) i64))
+   (by-method (HashMap String i64))
    (same-method (ArrayList i64))
    ; what the program computes anything from, as far as it has been looked for
    ; (`look-further!`): each definition found, by how it is spelled, and those whose
    ; own dependencies are still to be looked at, from LOOKED-AT on
-   (found (HashMap (slice u8) i64))
+   (found (HashMap String i64))
    (looked (ArrayList Code))
    (looked-at i64)
    (looking bool)])
 
-(defn key-of [(module Code) (name Code)] (-> (slice u8))
+(defn key-of [(module Code) (name Code)] (-> String)
   (primitive/code-str (primitive/code-source module) " " (primitive/code-source name)))
 
 ;;; How an entry's implementation reads as the compiler answers it: its module
 ;;; and spelling. Two entries can read alike (methods of two impls); the
 ;;; identifiers differ.
-(defn spelling-of [(e Code)] (-> (slice u8))
+(defn spelling-of [(e Code)] (-> String)
   (primitive/code-str (primitive/code-source (entry-module e))
                       "."
                       (primitive/code-source (entry-implementation e))))
 
 ;;; What follows " of " in a method's key, its impl's header; "" for a function.
-(defn impl-of-key [(key (slice u8))] (-> (slice u8))
+(defn impl-of-key [(key String)] (-> String)
   (match (find key " of ")
-    (Some [at] (subslice key (+ at 4) (len key)))
+    (Some [at] (sub key (+ at 4) (len key)))
     (None [] "")))
 
 ;;; Add POSITION to the chain KEY names in INDEX and NEXT.
-(defn chain! [(index (ptr (HashMap (slice u8) i64)))
+(defn chain! [(index (ptr (HashMap String i64)))
               (next (ptr (ArrayList i64)))
-              (key (slice u8))
+              (key String)
               (position i64)] (-> i64)
   (let [first (match (get (load index) key) (Some [at] at) (None [] -1))]
     (set! next position first)
@@ -605,7 +605,7 @@
     (when (> (len impl) 0)
       (chain! (field t by-method)
               (field t same-method)
-              (subslice (primitive/code-source (entry-name e)) 0 (- (len (primitive/code-source (entry-name e))) (+ (len impl) 4)))
+              (sub (primitive/code-source (entry-name e)) 0 (- (len (primitive/code-source (entry-name e))) (+ (len impl) 4)))
               position)
       (chain! (field t by-impl)
               (field t same-impl)
@@ -620,14 +620,14 @@
         (mut t)
           (Table
             :items (ArrayList::new [Code] a)
-            :by-key (HashMap::new [(slice u8) i64] a (keyops))
-            :by-spelling (HashMap::new [(slice u8) i64] a (keyops))
+            :by-key (HashMap::new [String i64] a (String::keyops))
+            :by-spelling (HashMap::new [String i64] a (String::keyops))
             :same-spelling (ArrayList::new [i64] a)
-            :by-impl (HashMap::new [(slice u8) i64] a (keyops))
+            :by-impl (HashMap::new [String i64] a (String::keyops))
             :same-impl (ArrayList::new [i64] a)
-            :by-method (HashMap::new [(slice u8) i64] a (keyops))
+            :by-method (HashMap::new [String i64] a (String::keyops))
             :same-method (ArrayList::new [i64] a)
-            :found (HashMap::new [(slice u8) i64] a (keyops))
+            :found (HashMap::new [String i64] a (String::keyops))
             :looked (ArrayList::new [Code] a)
             :looked-at 0
             :looking false)]
@@ -791,7 +791,7 @@
 ;;; What F, a definition of KEY in MODULE, wakes when it is in its cell: `(KEY)`
 ;;; when KEY is paused (HANDLED has `paused KEY` for each, `lower-modules`), or
 ;;; the version it had with F's types (`version-key`) when that is; or `()`.
-(defn paused-key [(handled (HashMap (slice u8) i64)) (module Code) (key Code) (f Code)] (-> Code)
+(defn paused-key [(handled (HashMap String i64)) (module Code) (key Code) (f Code)] (-> Code)
   (let [version (version-key key f)]
     (cond (match (get handled (primitive/code-str "paused " (key-of module version))) (Some [_] true) (None [] false))
             `(~version)
@@ -804,7 +804,7 @@
 ;;; `deleted KEY` for each deleted one when any is paused, `lower-modules`). It
 ;;; gives nothing that runs other code: one a `defn*` goes on calling as it was
 ;;; (`version?`) is not among them.
-(defn gives-back? [(m Code) (f Code) (handled (ptr (HashMap (slice u8) i64)))] (-> bool)
+(defn gives-back? [(m Code) (f Code) (handled (ptr (HashMap String i64)))] (-> bool)
   (and (live-defn? f)
        (match (get (load handled)
                    (primitive/code-str "deleted " (key-of (primitive/code-nth m 0) (primitive/code-nth f 1))))
@@ -814,7 +814,7 @@
 ;;; Whether F, a form of the module M an edit writes, defines a paused function
 ;;; again (HANDLED has `paused KEY` for each, `lower-modules`): a live function,
 ;;; or an impl one of whose methods is paused, which lands whole.
-(defn fix-form? [(m Code) (f Code) (handled (ptr (HashMap (slice u8) i64)))] (-> bool)
+(defn fix-form? [(m Code) (f Code) (handled (ptr (HashMap String i64)))] (-> bool)
   (or (gives-back? m f handled)
       (and (live-defn? f)
            (> (primitive/code-count (paused-key (load handled) (primitive/code-nth m 0) (primitive/code-nth f 1) f)) 0))
@@ -1020,7 +1020,7 @@
 
 ;;; NAME with SUFFIX and this submission's number: a name no other submission
 ;;; makes, spelled so a later one can name it.
-(defn numbered [(name Code) (suffix (slice u8))] (-> Code)
+(defn numbered [(name Code) (suffix String)] (-> Code)
   (primitive/syntax->datum (primitive/code-symbol (primitive/code-symbol name
                                                                          suffix)
                                                   (primitive/int->str (primitive/code-session-submission)))))
@@ -1069,7 +1069,7 @@
 
 ;;; The types of F's signature as text, `[i64 (ptr P)] (-> i64)`: what a call
 ;;; compiled for it passes and is answered, whatever its parameters are called.
-(defn types-text [(f Code)] (-> (slice u8))
+(defn types-text [(f Code)] (-> String)
   (let [types (primitive/code-list-new)
         params (primitive/code-nth f (params-at f))]
     (for [i 0 (primitive/code-count params)]
@@ -1086,7 +1086,7 @@
                         "] "
                         (primitive/code-source (primitive/code-nth f (+ (params-at f) 1))))))
 
-(defn joined-types [(types Code)] (-> (slice u8))
+(defn joined-types [(types Code)] (-> String)
   (let [(mut text) ""]
     (for [i 0 (primitive/code-count types)]
       (set! text (primitive/code-str (load text)
@@ -1271,7 +1271,7 @@
   (and (= (primitive/code-count record) 3) (record-says? record "cast")))
 
 ;;; Whether RECORD, of `dependents` or `dependencies`, has WORD among what it says of where.
-(defn record-says? [(record Code) (word (slice u8))] (-> bool)
+(defn record-says? [(record Code) (word String)] (-> bool)
   (let [(mut found) false]
     (for [k 2 (primitive/code-count record)]
       (when (= (primitive/code-source (primitive/code-nth record k)) word) (set! found true) 0))
@@ -1522,7 +1522,7 @@
           0)))
     (primitive/code-list-done out)))
 
-(defn was-text? [(text (slice u8))] (-> bool)
+(defn was-text? [(text String)] (-> bool)
   (match (find text "--was-") (Some [_] true) (None [] false)))
 
 ;;; The type arguments of each instance of the generic NAME the session has
@@ -1585,19 +1585,19 @@
    ; how many functions this submission has had to compile again so far
    (compiled (ptr i64))
    ; the structs this submission changes, by qualified name
-   (changed (ptr (ArrayList (slice u8))))
+   (changed (ptr (ArrayList String)))
    ; the variants whose fields it puts in another order, by qualified name
    ; (`reordered-why`)
-   (reordered (ptr (ArrayList (slice u8))))
+   (reordered (ptr (ArrayList String)))
    ; the live functions and methods it gives another signature, by the name a
    ; thread parked on one awaits (`live.rt/strands?`)
-   (retyped (ptr (ArrayList (slice u8))))
+   (retyped (ptr (ArrayList String)))
    ; every type this submission builds the values of again, by qualified
    ; name: those it changes, what holds one, and the traits of each
-   (affected (ptr (ArrayList (slice u8))))
+   (affected (ptr (ArrayList String)))
    ; "MODULE KEY" of each live function and method this submission has
    ; compiled again already
-   (handled (ptr (HashMap (slice u8) i64)))
+   (handled (ptr (HashMap String i64)))
    ; whether the module's functions are said when they run outside a region
    ; (`checked-module?`)
    (checked bool)
@@ -1611,7 +1611,7 @@
    ; to be (`live/files-say`)
    (files-say bool :default false)
    ; the global whose pointers the notes being made are of (`note-copies!`), or ""
-   (copied (slice u8) :default "")])
+   (copied String :default "")])
 
 ;;; The updates that put IMPLEMENTATION in the cell named CELL of a live
 ;;; function whose definition is F: one store, or for a generic one for each
@@ -1647,7 +1647,7 @@
 ;;; functions is said when it runs outside a region (`covered`). A module that
 ;;; does not, a library the program uses, is live and edited as any other, and
 ;;; runs where its own design puts it.
-(defn module-checker [] (-> (slice u8))
+(defn module-checker [] (-> String)
   "live--checked")
 
 ;;; Whether M, a module as it is written, imports `live`.
@@ -1708,13 +1708,13 @@
     :files-say (.files-say l)))
 
 ;;; MODULE's name as a part of an identifier: each `.` in it is `--`.
-(defn module-tag [(module Code)] (-> (slice u8))
+(defn module-tag [(module Code)] (-> String)
   (let [name (primitive/code-source module)
         (mut out) (StrBuf::new (malloc-allocator))]
     (for [i 0 (len name)]
       (if (= (cast i64 (get name i)) 46)
           (push-str! (mut out) "--")
-          (push-str! (mut out) (subslice name i (+ i 1)))))
+          (push-str! (mut out) (sub name i (+ i 1)))))
     (let [tag (primitive/code-str (str (load out)))]
       (free! (mut out))
       tag)))
@@ -1772,10 +1772,10 @@
       (None [] (do (set! (.handled l) k 1) false)))))
 
 ;;; No type: what `recheck-dependents!` is given by an edit that changes none.
-(defn no-types [] (-> (ptr (ArrayList (slice u8))))
-  (let [cell (primitive/alloc-static (ArrayList (slice u8)))]
+(defn no-types [] (-> (ptr (ArrayList String)))
+  (let [cell (primitive/alloc-static (ArrayList String))]
     (when (= (primitive/cast i64 (.data (load cell))) 0)
-      (primitive/store! cell (ArrayList::new [(slice u8)] (malloc-allocator)))
+      (primitive/store! cell (ArrayList::new [String] (malloc-allocator)))
       0)
     cell))
 
@@ -1783,7 +1783,7 @@
 ;;; its stub again as well: its signature names one of them, so the stub the
 ;;; program has takes or answers values laid out the old way. A method's stub
 ;;; is its impl's, which is declared again with the type.
-(defn restub? [(l (ptr Lowering)) (e Code) (names (ptr (ArrayList (slice u8))))] (-> bool)
+(defn restub? [(l (ptr Lowering)) (e Code) (names (ptr (ArrayList String)))] (-> bool)
   (and (> (len (load names)) 0)
        (mentions-types? l (entry-signature e) (entry-module e) names)
        (match (find (primitive/code-source (entry-name e)) " of ")
@@ -1799,7 +1799,7 @@
 ;;; Whether the type parameters of F, a generic, are bounded by a trait this edit
 ;;; defines again.
 (defn bounded-anew? [(l (ptr Lowering)) (module Code) (f Code)] (-> bool)
-  (let [(mut traits) (ArrayList::new [(slice u8)] (malloc-allocator))
+  (let [(mut traits) (ArrayList::new [String] (malloc-allocator))
         (mut found) false]
     (when (generic? f)
       (for [i 0 (len (load (.changed l)))]
@@ -1821,7 +1821,7 @@
   (when (> (len (load (.changed l))) 0)
     (let [all (table-entries entries)
           records (primitive/code-nth (state-storage (primitive/code-session-state (empty-state))) 0)
-          (mut seen) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))]
+          (mut seen) (HashMap::new [String i64] (malloc-allocator) (String::keyops))]
       (for [i 0 (primitive/code-count all)]
         (let [e (primitive/code-nth all i)
               module (entry-module e)
@@ -1857,7 +1857,7 @@
 
 ;;; The function NAME of MODULE is declared again as the program has it, once in
 ;;; an edit, unless the edit retires it (`refuse-generic-static!`).
-(defn redeclare! [(l (ptr Lowering)) (module Code) (name Code) (seen (ptr (HashMap (slice u8) i64)))] (-> i64)
+(defn redeclare! [(l (ptr Lowering)) (module Code) (name Code) (seen (ptr (HashMap String i64)))] (-> i64)
   (let [target (qualified module name)
         q (primitive/code-source target)]
     (when (and (match (get (load seen) q) (Some [_] false) (None [] true))
@@ -1953,7 +1953,7 @@
 
 ;;; Whether a method of FORM, an impl of MODULE, is passed or answers a value,
 ;;; and not a pointer to one, of one of the types NAMES.
-(defn passes-values? [(l (ptr Lowering)) (module Code) (form Code) (names (ptr (ArrayList (slice u8))))] (-> bool)
+(defn passes-values? [(l (ptr Lowering)) (module Code) (form Code) (names (ptr (ArrayList String)))] (-> bool)
   (let [(mut found) false]
     (for [k (impl-methods-at form) (primitive/code-count form)]
       (let [m (primitive/code-nth form k)]
@@ -2070,7 +2070,7 @@
 (defn after-types [] (-> i64)
   4)
 
-(defn refuse-computed! [(l (ptr Lowering)) (entries (ptr Table)) (f Code) (what (slice u8))] (-> bool)
+(defn refuse-computed! [(l (ptr Lowering)) (entries (ptr Table)) (f Code) (what String)] (-> bool)
   (if (and (lays-types? l) (names-live? entries f))
       (do
         (primitive/code-session-condition! (after-types))
@@ -2169,7 +2169,7 @@
                            (entries (ptr Table))
                            (target Code)
                            (self Code)
-                           (names (ptr (ArrayList (slice u8))))] (-> i64)
+                           (names (ptr (ArrayList String)))] (-> i64)
   (let [dependents (dependent-entries entries target)]
     ; each may hold a value as it was laid out, also one that never names its
     ; type and got it from a function that does, and one the edit defines again
@@ -2186,7 +2186,7 @@
   (when (first-time? l "holders said")
     (let [(mut moves) (> (len (load (.changed l))) 0)]
       (when (load moves)
-        (let [(mut names) (ArrayList::new [(slice u8)] (malloc-allocator))]
+        (let [(mut names) (ArrayList::new [String] (malloc-allocator))]
           (for [i 0 (len (load (.changed l)))] (push! (mut names) (get (load (.changed l)) i)))
           (add-holders! l (mut names))
           (for [i 0 (len names)] (note-inside! l (get names i)))
@@ -2235,7 +2235,7 @@
                   ; a space, and what encloses: ( ) [ ]
                   (or (= c 32) (= c 40) (= c 41) (= c 91) (= c 93))))
         (when (> i (load from))
-          (let [word (subslice text (load from) i)]
+          (let [word (sub text (load from) i)]
             (match (find word ".")
               (Some [_] (note-inside! l word))
               (None [] (do (first-time? l (primitive/code-str "inside " word)) 0))))
@@ -2389,7 +2389,7 @@
     0))
 
 ;;; Whether RECORDS, a definition's dependencies, name a method of the trait Q.
-(defn calls-impl? [(records Code) (q (slice u8))] (-> bool)
+(defn calls-impl? [(records Code) (q String)] (-> bool)
   (let [start (primitive/code-str q "$")
         (mut found) false]
     (for [i 0 (primitive/code-count records)]
@@ -2406,7 +2406,7 @@
         (mut dollar) -1]
     (for [i 0 (len q)] (when (= (primitive/cast i64 (get q i)) 36) (set! dollar i) 0))
     (if (>= (load dollar) 0)
-        (let [name (subslice q (+ (load dollar) 1) (len q))]
+        (let [name (sub q (+ (load dollar) 1) (len q))]
           ; what the impl is for is spelled in many ways (`ptr<i32>`, `*`, an instance's
           ; arguments), and live answers some of them: where it answers none, it may be any
           ; method of the name
@@ -2420,7 +2420,7 @@
 
 ;;; `note-taker!` of the live methods called NAME that the compiler names Q, or of all of
 ;;; them when Q is "": how many there are.
-(defn note-methods! [(l (ptr Lowering)) (entries (ptr Table)) (name (slice u8)) (q (slice u8))] (-> i64)
+(defn note-methods! [(l (ptr Lowering)) (entries (ptr Table)) (name String) (q String)] (-> i64)
   (let [(mut at) (method-position entries name)
         (mut n) 0]
     (loop (if (< (load at) 0)
@@ -2440,17 +2440,17 @@
 ;;; The first position of a method called NAME, what follows the last `$` of how the
 ;;; compiler names it; -1 when there is none. A blanket impl's has the type it is at after
 ;;; its name (`put__app.Sq`).
-(defn method-position [(entries (ptr Table)) (name (slice u8))] (-> i64)
+(defn method-position [(entries (ptr Table)) (name String)] (-> i64)
   (match (get (.by-method entries) name)
     (Some [position] position)
     (None []
           (match (find name "__")
-            (Some [at] (match (get (.by-method entries) (subslice name 0 at)) (Some [position] position) (None [] -1)))
+            (Some [at] (match (get (.by-method entries) (sub name 0 at)) (Some [position] position) (None [] -1)))
             (None [] -1)))))
 
 ;;; `note-called!` of each live method of an impl of a trait called TRAIT, in whatever
 ;;; module: a header that names another trait so is taken for it.
-(defn note-implementors! [(l (ptr Lowering)) (entries (ptr Table)) (trait (slice u8))] (-> i64)
+(defn note-implementors! [(l (ptr Lowering)) (entries (ptr Table)) (trait String)] (-> i64)
   (for [i 0 (len (.items entries))]
     (let [e (get (.items entries) i)]
       (when (and (entry? e)
@@ -2461,19 +2461,19 @@
 
 ;;; What HEADER, an impl's in its methods' keys (`([T] TRAIT TYPE)`, `(TYPE)`), says from its
 ;;; trait or type on.
-(defn header-rest [(header (slice u8))] (-> (slice u8))
+(defn header-rest [(header String)] (-> String)
   (let [(mut from) 0]
     (when (starts-with header "(") (set! from 1) 0)
-    (when (starts-with (subslice header (load from) (len header)) "[")
+    (when (starts-with (sub header (load from) (len header)) "[")
       (set! from (match (find header "] ") (Some [at] (+ at 2)) (None [] (load from))))
       0)
-    (subslice header (load from) (len header))))
+    (sub header (load from) (len header))))
 
 ;;; The trait of HEADER; "" when it is no trait's.
-(defn header-trait [(header (slice u8))] (-> (slice u8))
+(defn header-trait [(header String)] (-> String)
   (let [rest (header-rest header)]
     (match (find rest " ")
-      (Some [at] (if (starts-with rest "(") "" (subslice rest 0 at)))
+      (Some [at] (if (starts-with rest "(") "" (sub rest 0 at)))
       (None [] ""))))
 
 ;;; Whether TARGET, a function of a live module as what calls it names it, is one live
@@ -2508,7 +2508,7 @@
 
 ;;; Say, for the edit's entry to pass on, that a thread inside what is spelled TEXT may
 ;;; hold what the edit lays out anew.
-(defn note-text! [(l (ptr Lowering)) (text (slice u8))] (-> i64)
+(defn note-text! [(l (ptr Lowering)) (text String)] (-> i64)
   (when (note-once? l (primitive/code-str "fixed " text))
     (primitive/code-list-push! (.notes l)
                                (if (= (len (.copied l)) 0)
@@ -2519,7 +2519,7 @@
 
 ;;; `first-time?`, of a note on who holds what. One made for a global's pointers
 ;;; (`note-copies!`) is that global's alone, and isn't made when it holds for any.
-(defn note-once? [(l (ptr Lowering)) (key (slice u8))] (-> bool)
+(defn note-once? [(l (ptr Lowering)) (key String)] (-> bool)
   (cond (= (len (.copied l)) 0) (first-time? l key)
         (done? l key) false
         :else (first-time? l (primitive/code-str "copied " (.copied l) " " key))))
@@ -2608,7 +2608,7 @@
 
 ;;; The struct or sum TYPE, a symbol, names: where it is written, or by its qualified name,
 ;;; as the compiler writes a type argument; "" when it names none.
-(defn type-named [(type Code)] (-> (slice u8))
+(defn type-named [(type Code)] (-> String)
   (match (primitive/code-type-ref type)
     (primitive/NamesType [name] (primitive/code-source name))
     (primitive/NamesNoType []
@@ -2619,7 +2619,7 @@
 ;;; Note what values of the type Q, a qualified name, have in them, at any depth, as the
 ;;; program has it: `inside T` for each such type (`Lowering.handled`), and `inside *` when
 ;;; one has another name live does not follow. What a pointer in one points to is not in it.
-(defn note-inside! [(l (ptr Lowering)) (q (slice u8))] (-> i64)
+(defn note-inside! [(l (ptr Lowering)) (q String)] (-> i64)
   (when (first-time? l (primitive/code-str "inside " q))
     (let [record (records-get (.types l) (primitive/code-str (module-of-name q) " " (last-part q)))]
       (when (and (entry? record) (not (trait-form? (primitive/code-nth record 2))))
@@ -2669,7 +2669,7 @@
 ;;; what it points to. Raw bytes are an address of nothing the types say (`What live cannot
 ;;; see by type`, project.md), but of a byte in such a value.
 (defn points-inside? [(l (ptr Lowering)) (type Code)] (-> bool)
-  (let [(mut reached) (ArrayList::new [(slice u8)] (malloc-allocator))
+  (let [(mut reached) (ArrayList::new [String] (malloc-allocator))
         (mut at) 0
         (mut found) (points-directly? l type (mut reached))]
     ; each struct and sum of the program's a value of it has or points to, once, however
@@ -2699,7 +2699,7 @@
 
 ;;; `points-inside?` by TYPE alone: the structs and sums it has or points to are put in
 ;;; REACHED, to be looked at.
-(defn points-directly? [(l (ptr Lowering)) (type Code) (reached (ptr (ArrayList (slice u8))))] (-> bool)
+(defn points-directly? [(l (ptr Lowering)) (type Code) (reached (ptr (ArrayList String)))] (-> bool)
   (cond (primitive/code-sym? type)
           (and (may-point? type)
                (let [q (type-named type)]
@@ -2780,7 +2780,7 @@
         second
         (primitive/code-nth `([]) 0))))
 
-(defn has-symbol? [(parameters Code) (text (slice u8))] (-> bool)
+(defn has-symbol? [(parameters Code) (text String)] (-> bool)
   (let [(mut found) false]
     (for [i 0 (primitive/code-count parameters)]
       (let [p (primitive/code-nth parameters i)
@@ -2856,7 +2856,7 @@
 ;;; Say in HANDLED each method the submission MODULES writes as the program has
 ;;; it, T the program's entries before it: another of its impl changed, or of one
 ;;; of its header (`with-impls-merged`). One that is paused is sent to go on.
-(defn say-sent-as-it-is! [(modules Code) (t (ptr Table)) (handled (ptr (HashMap (slice u8) i64)))] (-> i64)
+(defn say-sent-as-it-is! [(modules Code) (t (ptr Table)) (handled (ptr (HashMap String i64)))] (-> i64)
   (for [i 0 (primitive/code-count modules)]
     (when (lowers? (primitive/code-nth modules i))
       (let [m (with-impls-merged (primitive/code-nth modules i))
@@ -2884,7 +2884,7 @@
 ;;; Whether what E returns is or holds a value, and not a pointer to one, of one
 ;;; of the types NAMES, which this edit lays out anew. A value a parameter is
 ;;; declared as is passed by reference, and what calls E passes it as it is.
-(defn returns-values? [(l (ptr Lowering)) (e Code) (names (ptr (ArrayList (slice u8))))] (-> bool)
+(defn returns-values? [(l (ptr Lowering)) (e Code) (names (ptr (ArrayList String)))] (-> bool)
   (let [f (entry-source e)
         returned (primitive/code-nth f (+ (params-at f) 1))
         (mut found) false]
@@ -2892,7 +2892,7 @@
       (when (value-of? l (primitive/code-nth returned i) (entry-module e) names) (set! found true) 0))
     (load found)))
 
-(defn value-of? [(l (ptr Lowering)) (type Code) (module Code) (names (ptr (ArrayList (slice u8))))] (-> bool)
+(defn value-of? [(l (ptr Lowering)) (type Code) (module Code) (names (ptr (ArrayList String)))] (-> bool)
   (and (> (len (load names)) 0)
        (not (and (primitive/code-list? type)
                  (> (primitive/code-count type) 0)
@@ -2941,9 +2941,9 @@
 
 ;;; The `defn*` that still calls E, a version a name had, itself or through
 ;;; another version; "" when none does, and only a function value can reach it.
-(defn still-called-by [(t (ptr Table)) (e Code)] (-> (slice u8))
+(defn still-called-by [(t (ptr Table)) (e Code)] (-> String)
   (let [(mut queue) (ArrayList::new [Code] (malloc-allocator))
-        (mut seen) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))
+        (mut seen) (HashMap::new [String i64] (malloc-allocator) (String::keyops))
         (mut at) 0
         (mut found) ""]
     (push! (mut queue) e)
@@ -2981,7 +2981,7 @@
                         (entries (ptr Table))
                         (dependents Code)
                         (self Code)
-                        (names (ptr (ArrayList (slice u8))))] (-> i64)
+                        (names (ptr (ArrayList String)))] (-> i64)
   (let []
     (for [d 0 (primitive/code-count dependents)]
       (let [e (primitive/code-nth dependents d)
@@ -3268,13 +3268,13 @@
 
 ;;; NAME of L's module, KIND (`def`, `const`, `defn`), is deleted: remembered,
 ;;; for when it is defined again (`readers-again!`).
-(defn deleted! [(l (ptr Lowering)) (name Code) (kind (slice u8))] (-> i64)
+(defn deleted! [(l (ptr Lowering)) (name Code) (kind String)] (-> i64)
   (records-put! (.deleted l) (key-of (.module l) name)
                 `(~(.module l) ~name ~(primitive/code-nth `(~kind) 0)))
   0)
 
 ;;; Whether M, a module of the submission, defines NAME again or deletes it.
-(defn module-touches? [(m Code) (name (slice u8))] (-> bool)
+(defn module-touches? [(m Code) (name String)] (-> bool)
   (let [(mut found) false]
     (for [i 1 (primitive/code-count m)]
       (let [g (primitive/code-nth m i)]
@@ -3300,7 +3300,7 @@
 ;;; what holds or calls it: the deletion is refused unless M defines that
 ;;; again or deletes it too (research round 34).
 (defn delete-value! [(l (ptr Lowering)) (entries (ptr Table)) (f Code) (m Code)
-                     (key (slice u8)) (constant bool)] (-> i64)
+                     (key String) (constant bool)] (-> i64)
   (let [name (primitive/code-nth f 1)
         target (qualified (.module l) name)
         known (records-get (.roots l) key)
@@ -3595,7 +3595,7 @@
 ;;; cannot change yet: a struct, sum type, trait, alias, global or constant the
 ;;; accepted program already defines there. "" for any other form. Defining
 ;;; one for the first time is an ordinary definition.
-(defn unsupported-change [(module Code) (f Code)] (-> (slice u8))
+(defn unsupported-change [(module Code) (f Code)] (-> String)
   (if (not (and (primitive/code-list? f)
                 (>= (primitive/code-count f) 2)
                 (primitive/code-sym? (primitive/code-nth f 1))
@@ -3622,7 +3622,7 @@
 
 ;;; Refuse F, which changes a KIND live cannot change yet: the edit is rejected
 ;;; and changes nothing.
-(defn refuse-unsupported! [(f Code) (kind (slice u8))] (-> i64)
+(defn refuse-unsupported! [(f Code) (kind String)] (-> i64)
   (primitive/code-session-condition! (not-implemented))
   (primitive/report f
                     (primitive/code-str "live does not support changing a "
@@ -3661,12 +3661,12 @@
 ;;; Records of the session's state that are looked up by a key: the live types
 ;;; and the forms kept to declare again.
 (defstruct Records
-  [(items (ArrayList Code)) (index (HashMap (slice u8) i64))])
+  [(items (ArrayList Code)) (index (HashMap String i64))])
 
 (defn records-new [] (-> Records)
   (Records
     :items (ArrayList::new [Code] (malloc-allocator))
-    :index (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))))
+    :index (HashMap::new [String i64] (malloc-allocator) (String::keyops))))
 
 ;;; Give back what R holds: the run that made it is done with it.
 (defn records-free! [(r (mut Records))] (-> i64)
@@ -3676,7 +3676,7 @@
 
 ;;; Make RECORD the record of KEY: in the place of the one there is, or after
 ;;; the others.
-(defn records-put! [(r (ptr Records)) (key (slice u8)) (record Code)] (-> i64)
+(defn records-put! [(r (ptr Records)) (key String) (record Code)] (-> i64)
   (match (get (.index r) key)
     (Some [position] (do (set! (mut (.items r)) position record) 0))
     (None []
@@ -3686,7 +3686,7 @@
             0))))
 
 ;;; The record of KEY, or an empty list.
-(defn records-get [(r (ptr Records)) (key (slice u8))] (-> Code)
+(defn records-get [(r (ptr Records)) (key String)] (-> Code)
   (match (get (.index r) key)
     (Some [position] (get (.items r) position))
     (None [] `())))
@@ -3700,7 +3700,7 @@
     (primitive/code-list-done out)))
 
 ;;; R no longer has a record of KEY.
-(defn records-drop! [(r (ptr Records)) (key (slice u8))] (-> i64)
+(defn records-drop! [(r (ptr Records)) (key String)] (-> i64)
   (match (get (.index r) key)
     (Some [position] (do (set! (mut (.items r)) position `()) 0))
     (None [] 0)))
@@ -3716,7 +3716,7 @@
       `(~@(reload/rr-body f 0 (impl-methods-at f)))
       f))
 
-(defn form-key [(module Code) (f Code)] (-> (slice u8))
+(defn form-key [(module Code) (f Code)] (-> String)
   (primitive/code-str (primitive/code-source module)
                       " "
                       (primitive/code-source (form-header f))))
@@ -3742,7 +3742,7 @@
 
 ;;; Whether WRITTEN, a type or a list of them, names the type whose qualified
 ;;; name is WANTED.
-(defn names-type? [(written Code) (wanted (slice u8))] (-> bool)
+(defn names-type? [(written Code) (wanted String)] (-> bool)
   (cond (primitive/code-sym? written)
           (match (primitive/code-type-ref written)
             (primitive/NamesType [type] (= (primitive/code-source type) wanted))
@@ -3759,8 +3759,8 @@
 ;;; The types this submission lays out anew, as qualified names, whichever of its
 ;;; forms is looked at: those it changes, traits too, and each struct or sum that
 ;;; names one of them (as `affected-types` has it, once the types are lowered).
-(defn changed-through [(l (ptr Lowering))] (-> (ArrayList (slice u8)))
-  (let [(mut out) (ArrayList::new [(slice u8)] (malloc-allocator))
+(defn changed-through [(l (ptr Lowering))] (-> (ArrayList String))
+  (let [(mut out) (ArrayList::new [String] (malloc-allocator))
         all (records-list (.types l))]
     (for [i 0 (len (load (.changed l)))] (push! (mut out) (get (load (.changed l)) i)))
     (when (> (len out) 0)
@@ -3850,7 +3850,7 @@
 (defn declare-again! [(l (ptr Lowering))
                       (entries (ptr Table))
                       (name Code)
-                      (names (ptr (ArrayList (slice u8))))]
+                      (names (ptr (ArrayList String)))]
   (-> i64)
   (let [wanted (primitive/code-source (qualified (.module l) name))
         kept (records-list (.kept l))]
@@ -3970,27 +3970,27 @@
 ; types. A global that is a constant is defined again from its source.
 
 ;;; The last part of the name TEXT: what is after its last `/` or `.`.
-(defn last-part [(text (slice u8))] (-> (slice u8))
+(defn last-part [(text String)] (-> String)
   (let [(mut at) 0]
     (for [i 0 (len text)]
       (when (or (= (get text i) 47) (= (get text i) 46)) (set! at (+ i 1)) 0))
-    (subslice text (load at) (len text))))
+    (sub text (load at) (len text))))
 
 ;;; The module of the qualified name TEXT: what is before its last dot.
-(defn module-of-name [(text (slice u8))] (-> (slice u8))
+(defn module-of-name [(text String)] (-> String)
   (let [(mut at) 0]
     (for [i 0 (len text)]
       (when (= (get text i) 46) (set! at i) 0))
-    (subslice text 0 (load at))))
+    (sub text 0 (load at))))
 
 ;;; The symbol the compiler names the definition Q, a qualified name, by.
-(defn qualified-symbol [(anchor Code) (q (slice u8))] (-> Code)
+(defn qualified-symbol [(anchor Code) (q String)] (-> Code)
   (primitive/syntax->datum (primitive/datum->syntax anchor q)))
 
 ;;; Add to OUT how each import among FORMS that is of the module PATH names
 ;;; it: `(ALIAS USE)`, ALIAS its `:as` name or `()` and USE its `:use`, `*` or
 ;;; a vector, or `()`.
-(defn imports-among! [(out CodeBuilder) (forms Code) (path (slice u8))] (-> i64)
+(defn imports-among! [(out CodeBuilder) (forms Code) (path String)] (-> i64)
   (for [i 0 (primitive/code-count forms)]
     (let [f (primitive/code-nth forms i)]
       (when (and (primitive/code-list? f)
@@ -4014,7 +4014,7 @@
 
 ;;; How MODULE imports the module PATH (`imports-among!`): as the program has
 ;;; it, and as L's edit writes it when MODULE is the one L lowers.
-(defn imports-of [(l (ptr Lowering)) (module Code) (path (slice u8))] (-> Code)
+(defn imports-of [(l (ptr Lowering)) (module Code) (path String)] (-> Code)
   (let [out (primitive/code-list-new)]
     (imports-among! out
                     (match (primitive/module-header module)
@@ -4028,7 +4028,7 @@
 ;;; Whether the name TEXT, written in MODULE, is the type Q, a qualified name:
 ;;; Q itself, Q's plain name in its own module or in one that imports it by
 ;;; name, or that name under an alias of Q's module.
-(defn denotes? [(l (ptr Lowering)) (module Code) (text (slice u8)) (q (slice u8))] (-> bool)
+(defn denotes? [(l (ptr Lowering)) (module Code) (text String) (q String)] (-> bool)
   (let [short (last-part q)
         own (module-of-name q)
         (mut slash) -1
@@ -4045,7 +4045,7 @@
               (for [i 0 (primitive/code-count imports)]
                 (let [alias (primitive/code-nth (primitive/code-nth imports i) 0)]
                   (when (and (primitive/code-sym? alias)
-                             (= (primitive/code-source alias) (subslice text 0 (load slash))))
+                             (= (primitive/code-source alias) (sub text 0 (load slash))))
                     (set! found true)
                     0)))
               (load found))
@@ -4074,8 +4074,8 @@
 ;;; is: its place in NAMES, or -1.
 (defn denoted [(l (ptr Lowering))
                (module Code)
-               (text (slice u8))
-               (names (ptr (ArrayList (slice u8))))] (-> i64)
+               (text String)
+               (names (ptr (ArrayList String)))] (-> i64)
   (let [(mut at) -1]
     (for [i 0 (len (load names))]
       (when (and (< (load at) 0) (denotes? l module text (get (load names) i)))
@@ -4087,7 +4087,7 @@
 (defn mentions-types? [(l (ptr Lowering))
                        (form Code)
                        (module Code)
-                       (names (ptr (ArrayList (slice u8))))] (-> bool)
+                       (names (ptr (ArrayList String)))] (-> bool)
   (cond (primitive/code-sym? form) (>= (denoted l module (primitive/code-source form) names) 0)
         (or (primitive/code-list? form) (primitive/code-vector? form))
           (let [(mut found) false]
@@ -4098,28 +4098,28 @@
             (load found))
         :else false))
 
-(defn named? [(names (ptr (ArrayList (slice u8)))) (name (slice u8))] (-> bool)
+(defn named? [(names (ptr (ArrayList String))) (name String)] (-> bool)
   (let [(mut found) false]
     (for [i 0 (len (load names))]
       (when (= (get (load names) i) name) (set! found true) 0))
     (load found)))
 
 ;;; The name the values of NAME are read under as they were before this edit.
-(defn was-name [(anchor Code) (name (slice u8))] (-> Code)
+(defn was-name [(anchor Code) (name String)] (-> Code)
   (primitive/datum->syntax anchor
                            (primitive/code-str name
                                                "--was-"
                                                (primitive/int->str (primitive/code-session-submission)))))
 
 ;;; Whether Q, a qualified name, is a trait the program has.
-(defn trait-name? [(l (ptr Lowering)) (q (slice u8))] (-> bool)
+(defn trait-name? [(l (ptr Lowering)) (q String)] (-> bool)
   (let [record
           (records-get (.types l) (primitive/code-str (module-of-name q) " " (last-part q)))]
     (and (entry? record) (trait-form? (primitive/code-nth record 2)))))
 
 ;;; The name the values of the type Q, a qualified name, are read under as
 ;;; they were before this edit, as any module may write it.
-(defn was-qualified [(anchor Code) (q (slice u8))] (-> Code)
+(defn was-qualified [(anchor Code) (q String)] (-> Code)
   (primitive/datum->syntax anchor
                            (primitive/code-str q
                                                "--was-"
@@ -4129,7 +4129,7 @@
 ;;; the types NAMES as it was.
 (defn was-form [(l (ptr Lowering))
                 (form Code)
-                (names (ptr (ArrayList (slice u8))))
+                (names (ptr (ArrayList String)))
                 (anchor Code)] (-> Code)
   (cond (primitive/code-sym? form)
           (let [text (primitive/code-source form)
@@ -4154,7 +4154,7 @@
 
 ;;; Add to OUT, qualified names of types, each struct or sum of the program, in any
 ;;; module, that names one of them, and the traits trait objects of one are of.
-(defn add-holders! [(l (ptr Lowering)) (out (ptr (ArrayList (slice u8))))] (-> i64)
+(defn add-holders! [(l (ptr Lowering)) (out (ptr (ArrayList String)))] (-> i64)
   (let [all (records-list (.types l))]
     (loop
       (let [(mut grew) false]
@@ -4207,8 +4207,8 @@
 ;;; qualified names: NAME first, then each struct or sum of the program, in
 ;;; any module, that names one of them. One that holds a changed type through
 ;;; a name this does not follow, as an alias, is refused.
-(defn affected-types [(l (ptr Lowering)) (name Code)] (-> (ArrayList (slice u8)))
-  (let [(mut out) (ArrayList::new [(slice u8)] (malloc-allocator))]
+(defn affected-types [(l (ptr Lowering)) (name Code)] (-> (ArrayList String))
+  (let [(mut out) (ArrayList::new [String] (malloc-allocator))]
     (push! (mut out) (primitive/code-source (qualified (.module l) name)))
     ; Every type the edit changes is in this, whichever of them NAME is: a
     ; type that holds another the edit changes is built from that one as it
@@ -4239,7 +4239,7 @@
                        ; the table of a trait's methods, which is made again
                        ; with the trait
                        (not (and (ends-with spelled "-vtable")
-                                 (named? (.changed l) (subslice spelled 0 (- (len spelled) 7))))))
+                                 (named? (.changed l) (sub spelled 0 (- (len spelled) 7))))))
               (primitive/report name
                                 (primitive/code-str "live: not implemented: `"
                                                     spelled
@@ -4250,7 +4250,7 @@
     (load out)))
 
 ;;; The `(HEAD TYPE MEMBER VALUE)` form of L's edit for MEMBER of TYPE, or `()`.
-(defn member-value [(l (ptr Lowering)) (head Code) (type (slice u8)) (member Code)]
+(defn member-value [(l (ptr Lowering)) (head Code) (type String) (member Code)]
   (-> Code)
   (let [(mut found) `()]
     (for [i 1 (primitive/code-count (.forms l))]
@@ -4299,7 +4299,7 @@
 ;;; when no changed type is in it. A fixed array is built element by element
 ;;; (`reshape-step`).
 (defn carried [(l (ptr Lowering))
-               (names (ptr (ArrayList (slice u8))))
+               (names (ptr (ArrayList String)))
                (field-type Code)
                (held Code)] (-> Code)
   (cond (not (mentions-types? l field-type (.module l) names)) held
@@ -4359,7 +4359,7 @@
       `(rt/was-size ~at)))
 
 (defn reshape-step [(l (ptr Lowering))
-                    (names (ptr (ArrayList (slice u8))))
+                    (names (ptr (ArrayList String)))
                     (type Code)
                     (self Code)
                     (held Code)] (-> Code)
@@ -4394,7 +4394,7 @@
                        (name Code)
                        (old Code)
                        (new Code)
-                       (names (ptr (ArrayList (slice u8))))] (-> i64)
+                       (names (ptr (ArrayList String)))] (-> i64)
   (let [text (primitive/code-source name)
         mirror (was-name name text)
         self (primitive/gensym)
@@ -4559,7 +4559,7 @@
 ;;; patterns and constructions of the variant were written for the order it
 ;;; had, and compiled again as they are they would take the fields in the new
 ;;; one (research round 20).
-(defn reordered-why [(l (ptr Lowering)) (entries (ptr Table)) (e Code)] (-> (slice u8))
+(defn reordered-why [(l (ptr Lowering)) (entries (ptr Table)) (e Code)] (-> String)
   (let [(mut why) ""]
     (for [i 0 (len (load (.reordered l)))]
       (let [variant (get (load (.reordered l)) i)
@@ -4581,7 +4581,7 @@
                     (name Code)
                     (old Code)
                     (new Code)
-                    (names (ptr (ArrayList (slice u8))))] (-> i64)
+                    (names (ptr (ArrayList String)))] (-> i64)
   (let [text (primitive/code-source name)
         mirror (was-name name text)
         self (primitive/gensym)
@@ -4871,7 +4871,7 @@
                    (cond ~@(offset-arms fields base base offset whole)
                          :else -2))))
        (ends [(~of (rt/Of ~now))] (-> i64) (rt/tag-of [~now]))
-       (named [(~of (rt/Of ~now))] (-> (slice u8)) ~text))))
+       (named [(~of (rt/Of ~now))] (-> String) ~text))))
 
 ;;; The `cond` arms that say where a value at OFFSET of one as it was, whose
 ;;; tag is WHOLE, is in one as it is: for each of FIELDS, which HELD has as it
@@ -4943,12 +4943,12 @@
 ;;; when OWN is not "". CHANGE may also be `(BEFORE)` for an instance of a
 ;;; generic the edit builds again: BEFORE is the same generic of its arguments
 ;;; as they were, whose variants are the sum's own.
-(defn variant-called [(anchor Code) (own (slice u8)) (name Code)] (-> Code)
+(defn variant-called [(anchor Code) (own String) (name Code)] (-> Code)
   (if (= (len own) 0)
       name
       (primitive/datum->syntax anchor (primitive/code-str own "." (primitive/code-source name)))))
 
-(defn repoint-sum-of [(params Code) (now Code) (source Code) (text Code) (change Code) (own (slice u8))]
+(defn repoint-sum-of [(params Code) (now Code) (source Code) (text Code) (change Code) (own String)]
   (-> Code)
   (let [of (primitive/gensym)
         at (primitive/gensym)
@@ -5042,7 +5042,7 @@
                  (> ~offset 0) ~offset
                  :else -2))
          (ends [(~of (rt/Of ~now))] (-> i64) (rt/tag-of [~now]))
-         (named [(~of (rt/Of ~now))] (-> (slice u8)) ~text)))))
+         (named [(~of (rt/Of ~now))] (-> String) ~text)))))
 
 ;;; The impl of `live.rt/Repoint` for the struct or sum F of L's module, as it
 ;;; is defined, when it is not generic: its values' pointers are visited. A
@@ -5128,7 +5128,7 @@
                         (entries (ptr Table))
                         (name Code)
                         (f Code)
-                        (names (ptr (ArrayList (slice u8))))] (-> i64)
+                        (names (ptr (ArrayList String)))] (-> i64)
   (let [known (records-get (.roots l) (key-of (.module l) name))
         before (primitive/code-nth known 2)]
     (primitive/code-list-push! (.out l) `(retire-def ~name))
@@ -5206,7 +5206,7 @@
                         (entries (ptr Table))
                         (name Code)
                         (target Code)
-                        (names (ptr (ArrayList (slice u8))))] (-> i64)
+                        (names (ptr (ArrayList String)))] (-> i64)
   (let [owners
           (dependents-of target)]
     (for [i 0 (primitive/code-count owners)]
@@ -5257,7 +5257,7 @@
                         (entries (ptr Table))
                         (name Code)
                         (target Code)
-                        (names (ptr (ArrayList (slice u8))))]
+                        (names (ptr (ArrayList String)))]
   (-> i64)
   (constants-again-of! l entries name target names false))
 
@@ -5271,7 +5271,7 @@
                            (entries (ptr Table))
                            (name Code)
                            (target Code)
-                           (names (ptr (ArrayList (slice u8))))
+                           (names (ptr (ArrayList String)))
                            (later bool)] (-> i64)
   (let [; what calls the function, or uses the type, however far up, may compute one
         ; (a type so since research round 70)
@@ -5333,7 +5333,7 @@
 ;;; (research round 69).
 (defn computed-live? [(t (ptr Table)) (owner Code)] (-> bool)
   (let [(mut queue) (ArrayList::new [Code] (malloc-allocator))
-        (mut seen) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))
+        (mut seen) (HashMap::new [String i64] (malloc-allocator) (String::keyops))
         (mut at) 0
         (mut found) false
         own (dependencies-of owner)]
@@ -5365,7 +5365,7 @@
 
 ;;; Whether Q, a qualified name, is how a live function is spelled: nothing else of its
 ;;; module is.
-(defn spelled-live? [(t (ptr Table)) (q (slice u8))] (-> bool)
+(defn spelled-live? [(t (ptr Table)) (q String)] (-> bool)
   (let [(mut found) false
         (mut at) (match (get (.by-spelling t) q) (Some [position] position) (None [] -1))]
     (loop (if (or (load found) (< (load at) 0))
@@ -5383,7 +5383,7 @@
         (mut found) false]
     (for [i 0 (len q)] (when (= (cast i64 (get q i)) 36) (set! at i) 0))
     (when (> (load at) 0)
-      (let [start (primitive/code-str (subslice q (+ (load at) 1) (len q)) " of ")]
+      (let [start (primitive/code-str (sub q (+ (load at) 1) (len q)) " of ")]
         (for [i 0 (len (.items t))]
           (let [e (get (.items t) i)]
             (when (and (not (load found)) (entry? e) (starts-with (primitive/code-source (entry-name e)) start))
@@ -5451,7 +5451,7 @@
 
 ;;; What this submission has done of the live function or method KEY of MODULE, as what
 ;;; is computed in its code is computed again (`done?`).
-(defn computes-key [(module Code) (key Code)] (-> (slice u8))
+(defn computes-key [(module Code) (key Code)] (-> String)
   (primitive/code-str "computes " (key-of module key)))
 
 ;;; The name under which the live function or method KEY's mark is kept with the
@@ -5494,8 +5494,8 @@
                         (entries (ptr Table))
                         (name Code)
                         (records Code)
-                        (changed (slice u8))
-                        (names (ptr (ArrayList (slice u8))))
+                        (changed String)
+                        (names (ptr (ArrayList String)))
                         (called bool)] (-> i64)
   (for [i 0 (primitive/code-count records)]
     (let [r (primitive/code-nth records i)]
@@ -5532,7 +5532,7 @@
 ;;; Whether what the compiler names Q is computed from another constant or function
 ;;; still to be computed again than the one that is, as this submission does
 ;;; (`lower-consts-again!`).
-(defn awaits-another? [(l (ptr Lowering)) (q (slice u8))] (-> bool)
+(defn awaits-another? [(l (ptr Lowering)) (q String)] (-> bool)
   (> (match (get (load (.handled l)) (primitive/code-str "awaits " q)) (Some [n] n) (None [] 0)) 1))
 
 ;;; F, the live function or method KEY of L's module, is sent by this edit, with
@@ -5557,19 +5557,19 @@
   0)
 
 ;;; Whether this submission has not done KEY (`Lowering.handled`) yet; it has now.
-(defn first-time? [(l (ptr Lowering)) (key (slice u8))] (-> bool)
+(defn first-time? [(l (ptr Lowering)) (key String)] (-> bool)
   (if (done? l key)
       false
       (do (set! (.handled l) key 1) true)))
 
 ;;; Whether this submission has done KEY (`Lowering.handled`).
-(defn done? [(l (ptr Lowering)) (key (slice u8))] (-> bool)
+(defn done? [(l (ptr Lowering)) (key String)] (-> bool)
   (match (get (load (.handled l)) key) (Some [_] true) (None [] false)))
 
 ;;; The constant with KEY, its record KNOWN, is computed again once this edit has landed
 ;;; if it is computed from one of CHANGED then, the compiler's names for what this edit
 ;;; defines again: the submission that follows looks (`lower-const-look!`).
-(defn const-look-later! [(l (ptr Lowering)) (key (slice u8)) (known Code) (changed Code)] (-> i64)
+(defn const-look-later! [(l (ptr Lowering)) (key String) (known Code) (changed Code)] (-> i64)
   (set! (.handled l) (primitive/code-str "again " key) 1)
   (records-put! (.roots l) key `(~@(reload/rr-body known 0 4) (changed ~@changed)))
   (primitive/code-list-push! (.updates l)
@@ -5579,7 +5579,7 @@
 
 ;;; The constant with KEY, its record KNOWN, is computed again once this edit has
 ;;; landed, whatever it is then.
-(defn const-later! [(l (ptr Lowering)) (key (slice u8)) (known Code)] (-> i64)
+(defn const-later! [(l (ptr Lowering)) (key String) (known Code)] (-> i64)
   (set! (.handled l) (primitive/code-str "again " key) 1)
   ; marked until it is computed: a submission that fails to leaves it to be computed
   ; when it is sent again
@@ -5600,7 +5600,7 @@
                          (entries (ptr Table))
                          (name Code)
                          (target Code)
-                         (names (ptr (ArrayList (slice u8))))] (-> i64)
+                         (names (ptr (ArrayList String)))] (-> i64)
   (let [records (dependents-through-calls l entries target)
         changed (primitive/code-source target)]
     (functions-again! l entries name records changed names false)
@@ -5721,7 +5721,7 @@
 ;;; before the edit has landed: when the edit defines something else again, the
 ;;; submission that follows looks at what F came to be computed from, and computes it
 ;;; again when that is one of those (`lower-consts-again!`; research rounds 41 and 70).
-(defn after-landing! [(l (ptr Lowering)) (entries (ptr Table)) (key (slice u8)) (name Code) (f Code)] (-> i64)
+(defn after-landing! [(l (ptr Lowering)) (entries (ptr Table)) (key String) (name Code) (f Code)] (-> i64)
   (let [known `(~(.module l) ~name () ~f)]
     (set! (.handled l) (primitive/code-str "anew " key) 1)
     (if (done? l (primitive/code-str "again " key))
@@ -5732,7 +5732,7 @@
               (const-look-later! l key known changed))))))
 
 ;;; Whether the edit L lowers sends the constant NAME of MODULE itself.
-(defn const-sent? [(l (ptr Lowering)) (module Code) (name (slice u8))] (-> bool)
+(defn const-sent? [(l (ptr Lowering)) (module Code) (name String)] (-> bool)
   (let [(mut found) false]
     (when (same-text? module (.module l))
       (for [i 1 (primitive/code-count (.forms l))]
@@ -5759,7 +5759,7 @@
 (defn dependents-through [(l (ptr Lowering)) (t (ptr Table)) (targets Code) (constants bool)] (-> Code)
   (let [out (primitive/code-list-new)
         (mut queue) (ArrayList::new [Code] (malloc-allocator))
-        (mut seen) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))
+        (mut seen) (HashMap::new [String i64] (malloc-allocator) (String::keyops))
         (mut at) 0]
     (for [i 0 (primitive/code-count targets)]
       (reach! (mut queue) (mut seen) (primitive/code-nth targets i)))
@@ -5871,7 +5871,7 @@
 
 ;;; Whether Q is a definition of Coil's library or of live's: neither is defined again,
 ;;; nor depends on what is.
-(defn library? [(q (slice u8))] (-> bool)
+(defn library? [(q String)] (-> bool)
   (or (starts-with q "coil.") (starts-with q "live.")))
 
 ;;; TARGET is one something is computed from; a live function's or method's, or its
@@ -5896,7 +5896,7 @@
         (let [(mut dollar) -1]
           (for [i 0 (len q)] (when (= (cast i64 (get q i)) 36) (set! dollar i) 0))
           (when (and (> (load dollar) 0) (not (starts-with (last-part q) "hoisted$")))
-            (let [start (primitive/code-str (subslice q (+ (load dollar) 1) (len q)) " of ")]
+            (let [start (primitive/code-str (sub q (+ (load dollar) 1) (len q)) " of ")]
               (for [i 0 (primitive/code-count entries)]
                 (let [e (primitive/code-nth entries i)]
                   (when (starts-with (primitive/code-source (entry-name e)) start)
@@ -5908,7 +5908,7 @@
     0))
 
 ;;; TARGET is looked at too, once.
-(defn reach! [(queue (ptr (ArrayList Code))) (seen (ptr (HashMap (slice u8) i64))) (target Code)] (-> i64)
+(defn reach! [(queue (ptr (ArrayList Code))) (seen (ptr (HashMap String i64))) (target Code)] (-> i64)
   (when (match (get (load seen) (primitive/code-source target)) (Some [_] false) (None [] true))
     (set! seen (primitive/code-source target) 1)
     (push! queue target)
@@ -5924,7 +5924,7 @@
                         (known Code)
                         (local Code)
                         (name Code)
-                        (names (ptr (ArrayList (slice u8))))] (-> i64)
+                        (names (ptr (ArrayList String)))] (-> i64)
               (let [module (primitive/code-nth known 0)
                     form (written-at (primitive/code-nth known 3) name)
                     reader (type-reader owner)]
@@ -5964,7 +5964,7 @@
 ;;; A type the compiler says reads OWNER, a constant: a struct, a sum, a trait
 ;;; or an alias made from its value, which an edit does not change under it; ""
 ;;; when none does.
-(defn type-reader [(owner Code)] (-> (slice u8))
+(defn type-reader [(owner Code)] (-> String)
   (let [(mut found) ""
         owners (dependents-of owner)]
     (for [i 0 (primitive/code-count owners)]
@@ -6011,7 +6011,7 @@
             0)))
       (for [i 0 (len pending)]
         (let [a (get pending i)
-              (mut counted) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))]
+              (mut counted) (HashMap::new [String i64] (malloc-allocator) (String::keyops))]
           (set! (.handled l) (primitive/code-str "pending " (primitive/code-source (.target a))) 1)
           (for [k 0 (primitive/code-count (.from a))]
             (let [q (primitive/code-source (primitive/code-nth (primitive/code-nth (.from a) k) 0))
@@ -6072,7 +6072,7 @@
 ;;; computed from it, FROM (`dependents-through`); and whether the program has compiled
 ;;; it as it is written, as this submission begins.
 (defstruct Again
-  [(target Code) (written Code) (name Code) (function bool) (key (slice u8)) (known Code) (from Code) (uncompiled bool)])
+  [(target Code) (written Code) (name Code) (function bool) (key String) (known Code) (from Code) (uncompiled bool)])
 
 ;;; What the submission writes as WRITTEN of MODULE. FROM: whether what is computed from
 ;;; it is asked too, which is a walk of its own.
@@ -6174,12 +6174,12 @@
 ;;; Whether ARGUMENT, a type argument as the compiler writes it, names one of
 ;;; the types QUALIFIED anywhere in it, behind a pointer too, or a trait object
 ;;; of one that is a trait.
-(defn argument-names? [(argument Code) (qualified (ptr (ArrayList (slice u8))))] (-> bool)
+(defn argument-names? [(argument Code) (qualified (ptr (ArrayList String)))] (-> bool)
   (cond (primitive/code-sym? argument)
           (let [text (primitive/code-source argument)]
             (or (named? qualified text)
                 (and (ends-with text "-dyn")
-                     (named? qualified (subslice text 0 (- (len text) 4))))))
+                     (named? qualified (sub text 0 (- (len text) 4))))))
         (or (primitive/code-list? argument) (primitive/code-vector? argument))
           (let [(mut found) false]
             (for [i 0 (primitive/code-count argument)]
@@ -6249,7 +6249,7 @@
         (Some [_] true)
         (None [] false))))
 
-(defn affected! [(l (ptr Lowering)) (names (ptr (ArrayList (slice u8))))] (-> i64)
+(defn affected! [(l (ptr Lowering)) (names (ptr (ArrayList String)))] (-> i64)
   (for [i 0 (len (load names))]
     (unless (named? (.affected l) (get (load names) i))
       (push! (.affected l) (get (load names) i))
@@ -6261,7 +6261,7 @@
 ;;; depend on NAME, a qualified name: a type the edit lays out anew, or a
 ;;; global it gives a new cell. A thread in a blocking call, or parked, that is
 ;;; inside one of them holds a value as it was laid out (`live.rt/touched?`).
-(defn note-fixed! [(l (ptr Lowering)) (name (slice u8))] (-> i64)
+(defn note-fixed! [(l (ptr Lowering)) (name String)] (-> i64)
   (let [owners
           (dependents-of (primitive/syntax->datum (primitive/code-symbol name)))]
     (for [i 0 (primitive/code-count owners)]
@@ -6331,7 +6331,7 @@
                               (entries (ptr Table))
                               (target Code)
                               (self Code)
-                              (names (ptr (ArrayList (slice u8))))] (-> i64)
+                              (names (ptr (ArrayList String)))] (-> i64)
   (let [owners
           (dependents-of target)]
     (for [i 0 (primitive/code-count owners)]
@@ -6361,7 +6361,7 @@
 ;;; Whether L's edit says how values of the type Q, a qualified name, in
 ;;; storage live does not build again are built (`live/migrate`), or that none
 ;;; is read again (`(live/unreached Q)`).
-(defn answered? [(l (ptr Lowering)) (q (slice u8))] (-> bool)
+(defn answered? [(l (ptr Lowering)) (q String)] (-> bool)
   (let [(mut found) false]
     (for [i 1 (primitive/code-count (.forms l))]
       (let [f (primitive/code-nth (.forms l) i)]
@@ -6386,9 +6386,9 @@
 (defn refuse-generic-statics! [(l (ptr Lowering))
                                (entries (ptr Table))
                                (f Code)
-                               (names (ptr (ArrayList (slice u8))))] (-> i64)
+                               (names (ptr (ArrayList String)))] (-> i64)
   (let [records (primitive/code-nth (state-storage (primitive/code-session-state (empty-state))) 0)
-        (mut seen) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))]
+        (mut seen) (HashMap::new [String i64] (malloc-allocator) (String::keyops))]
     (for [i 0 (primitive/code-count records)]
       (let [record (primitive/code-nth records i)
             module (primitive/code-nth record 0)
@@ -6408,7 +6408,7 @@
 (defn refuse-generic-static! [(l (ptr Lowering))
                               (entries (ptr Table))
                               (f Code)
-                              (names (ptr (ArrayList (slice u8))))
+                              (names (ptr (ArrayList String)))
                               (record Code)
                               (item Code)] (-> i64)
   (let [module (primitive/code-nth record 0)
@@ -6476,7 +6476,7 @@
 
 ;;; Whether the definition TARGET depends on the type Q, a qualified name, as
 ;;; the compiler says.
-(defn depends-on? [(target Code) (q (slice u8))] (-> bool)
+(defn depends-on? [(target Code) (q String)] (-> bool)
   (let [records (dependencies-of target)
         (mut found) false]
     (for [i 0 (primitive/code-count records)]
@@ -6486,7 +6486,7 @@
 ;;; Whether the definition TARGET casts what reaches the type Q, a qualified name, as the
 ;;; compiler says (`cast` in a record): a pointer to one, or the type of a function that
 ;;; takes or answers one by value.
-(defn casts? [(target Code) (q (slice u8))] (-> bool)
+(defn casts? [(target Code) (q String)] (-> bool)
   (let [records (match (meta/dependencies target)
                   (primitive/Answer [records] records)
                   (primitive/NotInProgram [] `())
@@ -6501,8 +6501,8 @@
 
 ;;; Whether the storage ITEM, a generic's, has in it at INSTANCE, the type
 ;;; arguments of an instance, the type Q: an argument its type names does.
-(defn stores-argument? [(l (ptr Lowering)) (item Code) (instance Code) (q (slice u8))] (-> bool)
-  (let [(mut one) (ArrayList::new [(slice u8)] (malloc-allocator))
+(defn stores-argument? [(l (ptr Lowering)) (item Code) (instance Code) (q String)] (-> bool)
+  (let [(mut one) (ArrayList::new [String] (malloc-allocator))
         (mut found) false]
     (push! (mut one) q)
     (for [i 0 (primitive/code-count instance)]
@@ -6515,7 +6515,7 @@
 
 ;;; Refuse the edit F, which lays Q out anew, for the storage ITEM of a function's own, one
 ;;; of RECORD's: it starts with what reaches a Q, cast to another type (`casts?`).
-(defn say-code-static! [(f Code) (record Code) (item Code) (q (slice u8))] (-> i64)
+(defn say-code-static! [(f Code) (record Code) (item Code) (q String)] (-> i64)
   (primitive/code-session-condition! (needs-migration))
   (primitive/report f
                     (primitive/code-str "live: `"
@@ -6533,7 +6533,7 @@
                                         ")"))
   0)
 
-(defn say-generic-static! [(l (ptr Lowering)) (f Code) (record Code) (item Code) (instance (slice u8)) (q (slice u8))]
+(defn say-generic-static! [(l (ptr Lowering)) (f Code) (record Code) (item Code) (instance String) (q String)]
   (-> i64)
   (primitive/code-session-condition! (needs-migration))
   (primitive/report f
@@ -6561,7 +6561,7 @@
   (-> i64)
   (let [name (primitive/code-nth f 1)
         (mut names) (affected-types l name)
-        (mut laid) (ArrayList::new [(slice u8)] (malloc-allocator))]
+        (mut laid) (ArrayList::new [String] (malloc-allocator))]
     ; every type is laid out, and its impls declared again, before anything
     ; that uses one is looked at: a method is its impl's, however many of the
     ; types it reads
@@ -6604,14 +6604,14 @@
 ;;; Whether ARGUMENT, a type argument as the compiler writes it, holds one of
 ;;; the types QUALIFIED by value: it is one, or an application of a generic to
 ;;; one. What a pointer or a slice points at is not held.
-(defn holds-by-value? [(argument Code) (qualified (ptr (ArrayList (slice u8))))]
+(defn holds-by-value? [(argument Code) (qualified (ptr (ArrayList String)))]
   (-> bool)
   (cond (primitive/code-sym? argument)
           (let [text (primitive/code-source argument)]
             ; the compiler writes a trait object's type as the struct it is
             (or (named? qualified text)
                 (and (ends-with text "-dyn")
-                     (named? qualified (subslice text 0 (- (len text) 4))))))
+                     (named? qualified (sub text 0 (- (len text) 4))))))
         (and (primitive/code-list? argument) (> (primitive/code-count argument) 0))
           (let [head (primitive/code-source (primitive/code-nth argument 0))
                 (mut found) false]
@@ -6633,15 +6633,15 @@
 ;;; names NAMES, under the name its values are read by as they were.
 (defn was-argument [(l (ptr Lowering))
                     (argument Code)
-                    (names (ptr (ArrayList (slice u8))))
+                    (names (ptr (ArrayList String)))
                     (anchor Code)] (-> Code)
   (cond (primitive/code-sym? argument)
           (let [text (primitive/code-source argument)]
             (cond (and (named? names text) (not (trait-name? l text))) (was-qualified anchor text)
                   ; a trait object's type, as it is written
-                  (and (ends-with text "-dyn") (trait-name? l (subslice text 0 (- (len text) 4))))
+                  (and (ends-with text "-dyn") (trait-name? l (sub text 0 (- (len text) 4))))
                     `(~(primitive/datum->syntax anchor "dyn")
-                        ~(primitive/datum->syntax anchor (subslice text 0 (- (len text) 4))))
+                        ~(primitive/datum->syntax anchor (sub text 0 (- (len text) 4))))
                   :else (primitive/datum->syntax anchor text)))
         (or (primitive/code-list? argument) (primitive/code-vector? argument))
           (let [out (primitive/code-list-new)]
@@ -6727,17 +6727,17 @@
     (load how)))
 
 ;;; Whether TEXT ends with TAIL.
-(defn ends-with [(text (slice u8)) (tail (slice u8))] (-> bool)
+(defn ends-with [(text String) (tail String)] (-> bool)
   (and (>= (len text) (len tail))
-       (= (subslice text (- (len text) (len tail)) (len text)) tail)))
+       (= (sub text (- (len text) (len tail)) (len text)) tail)))
 
 ;;; Whether a module that GENERIC, a qualified name, could have its impl of
 ;;; `live.rt/Reshape` in says how every instance of it is built again: an impl
 ;;; with type parameters for `(GENERIC …)`. The modules are GENERIC's own,
 ;;; MODULE, the one being edited, and `live.rt`, which has the list's.
-(defn reshapes-itself? [(generic (slice u8)) (module Code) (anchor Code)] (-> bool)
+(defn reshapes-itself? [(generic String) (module Code) (anchor Code)] (-> bool)
   (let [own (module-of-name generic)
-        short (subslice generic (+ (len own) 1) (len generic))
+        short (sub generic (+ (len own) 1) (len generic))
         (mut found) false]
     (for [m 0 3]
       (let [impls
@@ -6782,7 +6782,7 @@
 
 ;;; The impl of `live.rt/TRAIT` (`Reshape`, `Repoint`) for NOW among IMPLS, a
 ;;; module's impls, or `()`.
-(defn instance-impl-of [(impls Code) (trait (slice u8)) (now Code)] (-> Code)
+(defn instance-impl-of [(impls Code) (trait String) (now Code)] (-> Code)
   (let [text (primitive/code-source now)
         (mut found) `()]
     (for [i 0 (primitive/code-count impls)]
@@ -6897,7 +6897,7 @@
        (moved-offset [(~of (rt/Of ~now)) (~offset i64) (~whole i64)] (-> i64)
          (if (and (= ~offset 0) (= ~whole (rt/tag-of [~now]))) 0 -2))
        (ends [(~of (rt/Of ~now))] (-> i64) (rt/tag-of [~now]))
-       (named [(~of (rt/Of ~now))] (-> (slice u8)) ~text))))
+       (named [(~of (rt/Of ~now))] (-> String) ~text))))
 
 ;;; FIELDS, each `(NAME TYPE …)` of a generic of PARAMETERS, as they are in the
 ;;; instance NOW `(GENERIC ARGUMENT…)`.
@@ -6913,7 +6913,7 @@
 ;;; The impl of `live.rt/Repoint` for NOW, an instance of the generic SOURCE
 ;;; of the module OWN whose values the landing edit builds again from BEFORE,
 ;;; the same generic of its arguments as they were: every field is kept.
-(defn instance-repoint [(source Code) (own (slice u8)) (now Code) (before Code)] (-> Code)
+(defn instance-repoint [(source Code) (own String) (now Code) (before Code)] (-> Code)
   (let [parameters (parameters-of-type source)
         text (primitive/code-nth `(~(primitive/code-source now)) 0)]
     (if (sum-source? source)
@@ -6923,7 +6923,7 @@
 
 ;;; The first of ARGUMENTS, an instance's, that holds one of the types
 ;;; QUALIFIED the edit lays out anew, as NOW `(GENERIC ARGUMENT…)` writes it.
-(defn changed-argument [(arguments Code) (qualified (ptr (ArrayList (slice u8)))) (now Code)] (-> Code)
+(defn changed-argument [(arguments Code) (qualified (ptr (ArrayList String))) (now Code)] (-> Code)
   (let [(mut at) 1]
     (for [k 0 (primitive/code-count arguments)]
       (when (and (= (load at) 1) (holds-by-value? (primitive/code-nth arguments k) qualified))
@@ -7020,7 +7020,7 @@
        (moved-offset [(~of (rt/Of ~now)) (~offset i64) (~whole i64)] (-> i64)
          (if (and (= ~offset 0) (= ~whole (rt/tag-of [~now]))) 0 -2))
        (ends [(~of (rt/Of ~now))] (-> i64) (rt/tag-of [~now]))
-       (named [(~of (rt/Of ~now))] (-> (slice u8)) ~text))))
+       (named [(~of (rt/Of ~now))] (-> String) ~text))))
 
 ;;; The impl of `live.rt/Repoint` for NOW, a map `(HashMap K V)` the landing
 ;;; edit builds again from BEFORE, `(HashMap K V0)`: its values as they were
@@ -7044,7 +7044,7 @@
        (moved-offset [(~of (rt/Of ~now)) (~offset i64) (~whole i64)] (-> i64)
          (if (and (= ~offset 0) (= ~whole (rt/tag-of [~now]))) 0 -2))
        (ends [(~of (rt/Of ~now))] (-> i64) (rt/tag-of [~now]))
-       (named [(~of (rt/Of ~now))] (-> (slice u8)) "a map"))))
+       (named [(~of (rt/Of ~now))] (-> String) "a map"))))
 
 ;;; The impl of `live.rt/Reshape` for NOW, an instance of a generic, whose
 ;;; values were BEFORE: BODY builds SELF from HELD, a pointer to one as it was,
@@ -7082,14 +7082,14 @@
                       (mirror Code)
                       (arity i64)
                       (sum bool)
-                      (names (ptr (ArrayList (slice u8))))] (-> Code)
+                      (names (ptr (ArrayList String)))] (-> Code)
   (if (= arity 0)
       `((~name ~mirror))
       (let [made (session-instances)
             text (primitive/code-source name)
             head (primitive/datum->syntax name (primitive/code-source (qualified (.module l) name)))
             out (primitive/code-list-new)
-            (mut said) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))
+            (mut said) (HashMap::new [String i64] (malloc-allocator) (String::keyops))
             impls
               (match (primitive/module-impls (.module l))
                 (primitive/Answer [forms] forms)
@@ -7149,11 +7149,11 @@
 ;;; field and a sum variant by variant, each part as its own type says.
 (defn rebuild-instance! [(l (ptr Lowering))
                          (anchor Code)
-                         (generic (slice u8))
+                         (generic String)
                          (source Code)
                          (now Code)
                          (before Code)
-                         (names (ptr (ArrayList (slice u8))))] (-> i64)
+                         (names (ptr (ArrayList String)))] (-> i64)
   (let [self (primitive/gensym)
         held (primitive/gensym)
         own (module-of-name generic)]
@@ -7215,7 +7215,7 @@
     0))
 
 ;;; The generic structs and sums of the program named SHORT, as qualified names.
-(defn generics-named [(short (slice u8)) (sum bool)] (-> Code)
+(defn generics-named [(short String) (sum bool)] (-> Code)
   (let [all
           (match (primitive/definitions-of-kind (if sum `Sum `Struct))
             (primitive/Answer [names] names)
@@ -7235,7 +7235,7 @@
 ;;; argument this edit changes has an impl this edit writes: the generic's
 ;;; impl is declared again, in its own module, so the instance the edit uses is
 ;;; made from it anew. Once in an edit.
-(defn declare-reshape-again! [(l (ptr Lowering)) (entries (ptr Table)) (generic (slice u8))]
+(defn declare-reshape-again! [(l (ptr Lowering)) (entries (ptr Table)) (generic String)]
   (-> i64)
   (let [key (primitive/code-str "reshape " generic)]
     (when (match (get (load (.handled l)) key) (Some [_] false) (None [] true))
@@ -7287,7 +7287,7 @@
 (defn rebuild-instances! [(l (ptr Lowering))
                           (entries (ptr Table))
                           (anchor Code)
-                          (names (ptr (ArrayList (slice u8))))]
+                          (names (ptr (ArrayList String)))]
   (-> i64)
   (let [made (session-instances)
         qualified names
@@ -7506,7 +7506,7 @@
            (and (> (primitive/code-count x) 3) (primitive/code-keyword? (primitive/code-nth x 1))))))
 
 ;;; Whether FORM, of MODULE, is an impl of the trait Q, a qualified name.
-(defn impl-of-trait? [(l (ptr Lowering)) (module Code) (form Code) (q (slice u8))] (-> bool)
+(defn impl-of-trait? [(l (ptr Lowering)) (module Code) (form Code) (q String)] (-> bool)
   (and (impl-form? form)
        (not (inherent? form))
        (let [trait (primitive/code-nth form (impl-header-at form))]
@@ -7514,7 +7514,7 @@
               (denotes? l module (primitive/code-source trait) q)))))
 
 ;;; Whether the trait or impl F has a method named NAME.
-(defn has-method? [(f Code) (name (slice u8))] (-> bool)
+(defn has-method? [(f Code) (name String)] (-> bool)
   (let [(mut found) false]
     (for [i 2 (primitive/code-count f)]
       (let [part (primitive/code-nth f i)]
@@ -7697,7 +7697,7 @@
                                     (moved-offset [(~of (rt/Of ~object)) (~offset i64) (~whole i64)] (-> i64)
                                       (if (and (= ~offset 0) (= ~whole (rt/tag-of [~object]))) 0 -2))
                                     (ends [(~of (rt/Of ~object))] (-> i64) (rt/tag-of [~object]))
-                                    (named [(~of (rt/Of ~object))] (-> (slice u8)) "a trait object"))))
+                                    (named [(~of (rt/Of ~object))] (-> String) "a trait object"))))
     0)
 
 ;;; Lay out anew, each in its own module, the types NAMES from FIRST on: the
@@ -7708,9 +7708,9 @@
                 (entries (ptr Table))
                 (name Code)
                 (f Code)
-                (names (ptr (ArrayList (slice u8))))
+                (names (ptr (ArrayList String)))
                 (first i64)
-                (laid (ptr (ArrayList (slice u8))))] (-> i64)
+                (laid (ptr (ArrayList String)))] (-> i64)
   (for [i first (len (load names))]
     (let [q (get (load names) i)
           own (= i 0)
@@ -7762,7 +7762,7 @@
   (when (and (lays-types? l)
              (match (get (load (.handled l)) "casts said") (Some [_] false) (None [] true)))
     (set! (.handled l) "casts said" 1)
-    (let [(mut names) (ArrayList::new [(slice u8)] (malloc-allocator))]
+    (let [(mut names) (ArrayList::new [String] (malloc-allocator))]
       (for [i 0 (len (load (.changed l)))] (push! (mut names) (get (load (.changed l)) i)))
       (add-holders! l (mut names))
       (report-casts! l entries (.module l) (mut names))
@@ -7781,7 +7781,7 @@
 (defn report-casts! [(l (ptr Lowering))
                      (entries (ptr Table))
                      (name Code)
-                     (names (ptr (ArrayList (slice u8))))] (-> i64)
+                     (names (ptr (ArrayList String)))] (-> i64)
   (let [cast
           (match (meta/cast-structs)
             (primitive/Answer [records] records)
@@ -7813,18 +7813,18 @@
 ;;; pointer to one, or the type of a function that takes or answers one by value, as the
 ;;; compiler says (`cast` in a record). What live writes isn't the program's: it casts
 ;;; each live function's address into its cell, and back in its stub.
-(defn cast-by-program? [(l (ptr Lowering)) (entries (ptr Table)) (name Code) (q (slice u8))] (-> bool)
+(defn cast-by-program? [(l (ptr Lowering)) (entries (ptr Table)) (name Code) (q String)] (-> bool)
   (casters? l entries name q false))
 
 ;;; Whether a definition of the program casts to what reaches a Q, as `report-casts!` found
 ;;; it before any of the edit was lowered. Such a cast names the type, so the compiler says
 ;;; `body` of it too; one that only takes the address of a function that answers a Q
 ;;; names the function, and is `cast` alone.
-(defn cast-back? [(l (ptr Lowering)) (q (slice u8))] (-> bool)
+(defn cast-back? [(l (ptr Lowering)) (q String)] (-> bool)
   (match (get (load (.handled l)) (primitive/code-str "cast back " q)) (Some [_] true) (None [] false)))
 
 ;;; `cast-by-program?`; NAMING: of one that names the type in its body as well.
-(defn casters? [(l (ptr Lowering)) (entries (ptr Table)) (name Code) (q (slice u8)) (naming bool)] (-> bool)
+(defn casters? [(l (ptr Lowering)) (entries (ptr Table)) (name Code) (q String) (naming bool)] (-> bool)
   (let [(mut found) false]
     (match (meta/dependents (qualified-symbol name q))
       (primitive/Answer [records]
@@ -7863,7 +7863,7 @@
         kept (records-list (.kept l))
         ; the trait, then each struct and sum that holds a trait object of it
         (mut names) (affected-types l name)
-        (mut laid) (ArrayList::new [(slice u8)] (malloc-allocator))]
+        (mut laid) (ArrayList::new [String] (malloc-allocator))]
     (primitive/code-list-push! (.out l) `(retire-trait ~name))
     (primitive/code-list-push! (.out l) (lowered-trait f))
     (records-put! (.types l) (key-of (.module l) name) `(~(.module l) ~name ~f))
@@ -7964,7 +7964,7 @@
 ;;; What the program has by the qualified name Q that a constant's new value
 ;;; cannot reach: "" when it is a function, a global or nothing, which are
 ;;; compiled or defined again, and otherwise the kind of definition it is.
-(defn fixed-by-constant [(q Code)] (-> (slice u8))
+(defn fixed-by-constant [(q Code)] (-> String)
   (match (primitive/definition-kind q)
     (primitive/KindNotInProgram [] "")
     (primitive/KindNoProgram [] "")
@@ -7983,7 +7983,7 @@
 ;;; function's signature (an array sized by it): what an edit does not change
 ;;; under what holds or calls it (research round 30); "" when only a
 ;;; function's body reads it.
-(defn made-from-constant [(record Code)] (-> (slice u8))
+(defn made-from-constant [(record Code)] (-> String)
   (let [owner (primitive/code-nth record 0)
         kind (fixed-by-constant owner)
         (mut declared) false]
@@ -8002,14 +8002,14 @@
           :else "")))
 
 ;;; Whether TEXT names NAME, as a name of its own (not part of another).
-(defn names-name? [(text (slice u8)) (name (slice u8))] (-> bool)
+(defn names-name? [(text String) (name String)] (-> bool)
   (let [(mut found) false
         (mut rest) 0]
     (when (> (len name) 0)
       (loop
         (if (or (load found) (> (+ (load rest) (len name)) (len text)))
             (break)
-            (match (find (subslice text (load rest) (len text)) name)
+            (match (find (sub text (load rest) (len text)) name)
               (None [] (break))
               (Some [at]
                   (let [from (+ (load rest) at)
@@ -8034,7 +8034,7 @@
 (defn settled! [(l (ptr Lowering)) (name Code)] (-> i64)
   (settled-text! l (primitive/code-source name)))
 
-(defn settled-text! [(l (ptr Lowering)) (name (slice u8))] (-> i64)
+(defn settled-text! [(l (ptr Lowering)) (name String)] (-> i64)
   (primitive/code-list-push! (.updates l)
                              `(rt/const-settled! ~(literal (primitive/code-source (.module l))) ~(literal name)))
   0)
@@ -8132,25 +8132,25 @@
               0))))
 
 ;;; TEXT with every byte a name cannot hold made a dash.
-(defn name-text [(text (slice u8))] (-> (slice u8))
+(defn name-text [(text String)] (-> String)
   (let [(mut out) (StrBuf::new (malloc-allocator))]
     (for [i 0 (len text)]
       (let [b (get text i)]
         (if (or (and (>= b 97) (<= b 122))
                 (and (>= b 65) (<= b 90))
                 (and (>= b 48) (<= b 57)))
-            (push-str! (mut out) (subslice text i (+ i 1)))
+            (push-str! (mut out) (sub text i (+ i 1)))
             (push-str! (mut out) "-"))))
     (finish! (mut out))))
 
 ;;; The text the transaction entry is lowered with where it reports what the
 ;;; edit did; the transform over the checked program puts the report there.
-(defn report-placeholder [] (-> (slice u8))
+(defn report-placeholder [] (-> String)
   "<live report>")
 
 ;;; The text an edit's migrations are lowered with where they say the globals
 ;;; they use; the transform over the checked program puts those there.
-(defn reach-placeholder [] (-> (slice u8))
+(defn reach-placeholder [] (-> String)
   "<live reach>")
 
 ;;; M with each live definition lowered and its transaction entry made the cell
@@ -8202,10 +8202,10 @@
 
 ;;; The header of the impl F as written: its type parameters, its trait when it
 ;;; has one, and its type.
-(defn impl-header-text [(f Code)] (-> (slice u8))
+(defn impl-header-text [(f Code)] (-> String)
   (let [listed (primitive/code-source `(~@(reload/rr-body f 1 (impl-methods-at f))))]
     ; as written, without the list it is gathered in
-    (subslice listed 1 (- (len listed) 1))))
+    (sub listed 1 (- (len listed) 1))))
 
 ;;; M, a module of a submission, with the inherent impls of one header made one
 ;;; impl, at the place of the first: Coil retires them together
@@ -8214,7 +8214,7 @@
 ;;; several impls (research round 38).
 (defn with-impls-merged [(m Code)] (-> Code)
   (let [(mut forms) (ArrayList::new [Code] (malloc-allocator))
-        (mut headers) (ArrayList::new [(slice u8)] (malloc-allocator))
+        (mut headers) (ArrayList::new [String] (malloc-allocator))
         (mut merged) false]
     (for [i 1 (primitive/code-count m)]
       (let [f (primitive/code-nth m i)
@@ -8248,7 +8248,7 @@
 
 ;;; The name F, a top-level form, defines, as Coil names it in a module: a
 ;;; `def…` form's, a `const`'s or an `extern`'s; "" for any other.
-(defn defined-name [(f Code)] (-> (slice u8))
+(defn defined-name [(f Code)] (-> String)
   (if (and (primitive/code-list? f)
            (>= (primitive/code-count f) 2)
            (primitive/code-sym? (primitive/code-nth f 0))
@@ -8265,9 +8265,9 @@
 ;;; may be declared again as it is: Coil takes the two as one, and says itself of two
 ;;; that differ (research round 72).
 (defn defined-once! [(m Code)] (-> bool)
-  (let [(mut names) (ArrayList::new [(slice u8)] (malloc-allocator))
-        (mut externs) (ArrayList::new [(slice u8)] (malloc-allocator))
-        (mut impls) (ArrayList::new [(slice u8)] (malloc-allocator))
+  (let [(mut names) (ArrayList::new [String] (malloc-allocator))
+        (mut externs) (ArrayList::new [String] (malloc-allocator))
+        (mut impls) (ArrayList::new [String] (malloc-allocator))
         (mut ok) true]
     (for [i 1 (primitive/code-count m)]
       (let [f (primitive/code-nth m i)
@@ -8290,7 +8290,7 @@
                 (if (inherent? f)
                     ; said at the second method: Coil says it of the impl
                     ; merged (`with-impls-merged`), which is written nowhere
-                    (let [(mut methods) (ArrayList::new [(slice u8)] (malloc-allocator))]
+                    (let [(mut methods) (ArrayList::new [String] (malloc-allocator))]
                       (for [k (impl-methods-at f) (primitive/code-count f)]
                         (let [method (primitive/code-nth f k)
                               method-name (if (and (primitive/code-list? method) (> (primitive/code-count method) 0))
@@ -8318,7 +8318,7 @@
     (load ok)))
 
 ;;; Whether M has a struct or a sum named NAME.
-(defn type-named? [(m Code) (name (slice u8))] (-> bool)
+(defn type-named? [(m Code) (name String)] (-> bool)
   (let [(mut found) false]
     (for [i 1 (primitive/code-count m)]
       (let [f (primitive/code-nth m i)]
@@ -8328,7 +8328,7 @@
     (load found)))
 
 ;;; Whether M has a trait named NAME.
-(defn trait-named? [(m Code) (name (slice u8))] (-> bool)
+(defn trait-named? [(m Code) (name String)] (-> bool)
   (let [(mut found) false]
     (for [i 1 (primitive/code-count m)]
       (let [f (primitive/code-nth m i)]
@@ -8336,7 +8336,7 @@
     (load found)))
 
 ;;; Whether XS has TEXT.
-(defn contains-text? [(xs (ptr (ArrayList (slice u8)))) (text (slice u8))] (-> bool)
+(defn contains-text? [(xs (ptr (ArrayList String))) (text String)] (-> bool)
   (let [(mut found) false]
     (for [i 0 (len (load xs))]
       (when (= (get (load xs) i) text) (set! found true) 0))
@@ -8353,11 +8353,11 @@
                     (deleted (ptr Records))
                     (roots (ptr Records))
                     (compiled (ptr i64))
-                    (changed (ptr (ArrayList (slice u8))))
-                    (reordered (ptr (ArrayList (slice u8))))
-                    (retyped (ptr (ArrayList (slice u8))))
-                    (affected (ptr (ArrayList (slice u8))))
-                    (handled (ptr (HashMap (slice u8) i64)))
+                    (changed (ptr (ArrayList String)))
+                    (reordered (ptr (ArrayList String)))
+                    (retyped (ptr (ArrayList String)))
+                    (affected (ptr (ArrayList String)))
+                    (handled (ptr (HashMap String i64)))
                     (notes CodeBuilder)
                     ; whether the edit has its entry in a module, and what the
                     ; entry calls for the modules it is not in
@@ -8417,7 +8417,7 @@
       (primitive/code-list-push! (.out l)
                                  `(defn* ~(primitive/syntax->datum (primitive/code-symbol (module-namer)))
                                     []
-                                    (-> (slice u8))
+                                    (-> String)
                                     ~(primitive/code-nth `(~(primitive/code-source (.module l)))
                                                          0)))
       (when (.checked l)
@@ -8746,17 +8746,17 @@
 ;;; would be left waiting on: a version the name had that is paused still
 ;;; (`version?`). One the edit lets go on, with what it lacked put back, strands
 ;;; nobody (research round 63).
-(defn strands-placeholder [] (-> (slice u8))
+(defn strands-placeholder [] (-> String)
   "live--strands\n")
 
 ;;; The lines of NAMES, after the placeholder, whose old version is paused in
 ;;; PAUSED (`state-paused`).
-(defn stranding [(names (slice u8)) (paused Code)] (-> (slice u8))
+(defn stranding [(names String) (paused Code)] (-> String)
   (let [(mut out) ""
         (mut from) (len (strands-placeholder))]
     (for [i (load from) (len names)]
       (when (= (get names i) 10)
-        (let [name (subslice names (load from) i)
+        (let [name (sub names (load from) i)
               start (primitive/code-str name " as ")
               (mut held) false]
           (for [k 0 (primitive/code-count paused)]
@@ -8782,7 +8782,7 @@
         :else f))
 
 ;;; NAMES, one to a line, as a string.
-(defn joined-lines [(names (ptr (ArrayList (slice u8))))] (-> (slice u8))
+(defn joined-lines [(names (ptr (ArrayList String)))] (-> String)
   (let [(mut out) (StrBuf::new (malloc-allocator))]
     (for [i 0 (len (load names))]
       (push-str! (mut out) (get (load names) i))
@@ -8793,7 +8793,7 @@
 
 ;;; The name of the function each module that has globals has, which visits
 ;;; the pointers they hold (`walker-of`).
-(defn walker-name [] (-> (slice u8))
+(defn walker-name [] (-> String)
   "live--walk")
 
 ;;; Whether MODULE has a walker, or this submission writes it one: a module
@@ -8812,7 +8812,7 @@
 (defn walks-of [(l (ptr Lowering))] (-> Code)
   (let [out (primitive/code-list-new)
         all (records-list (.roots l))
-        (mut seen) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))]
+        (mut seen) (HashMap::new [String i64] (malloc-allocator) (String::keyops))]
     (for [i 0 (primitive/code-count all)]
       (let [r (primitive/code-nth all i)]
         (when (entry? r)
@@ -8908,19 +8908,19 @@
           (primitive/code-list-push! out
                                      `(defn* ~(primitive/datum->syntax (primitive/code-nth m 0) "live--live")
                                         []
-                                        (-> (slice u8))
+                                        (-> String)
                                         ~(primitive/code-nth `(~text) 0)))
           0)
         (primitive/code-list-push! out
                                    `(defn* ~(primitive/syntax->datum (primitive/code-symbol (module-namer)))
                                       []
-                                      (-> (slice u8))
+                                      (-> String)
                                       ~(primitive/code-nth `(~(primitive/code-source (primitive/code-nth m 0)))
                                                            0)))
         (primitive/code-list-like m (primitive/code-list-done out)))))
 
 ;;; Whether MODULES, a program, has the module NAME.
-(defn has-module? [(modules Code) (name (slice u8))] (-> bool)
+(defn has-module? [(modules Code) (name String)] (-> bool)
   (let [(mut found) false]
     (for [i 0 (primitive/code-count modules)]
       (when (= (primitive/code-source (primitive/code-nth (primitive/code-nth modules i) 0)) name)
@@ -8931,7 +8931,7 @@
 ;;; Whether M, a module as it is written, imports the module PATH in a form
 ;;; its author wrote. An import a profile's `use` or `--use` gives every module
 ;;; is the compiler's (`code-from-user?` is false of it), not the module's.
-(defn writes-import? [(m Code) (path (slice u8))] (-> bool)
+(defn writes-import? [(m Code) (path String)] (-> bool)
   (let [(mut found) false]
     (for [i 1 (primitive/code-count m)]
       (let [f (primitive/code-nth m i)]
@@ -9178,10 +9178,10 @@
 
 ;;; The traits of the program, as qualified names, whose methods name one of TYPES,
 ;;; qualified names, or a type that holds one: the compiler's dependents of each.
-(defn traits-through [(types (ptr (ArrayList (slice u8)))) (anchor Code)] (-> (ArrayList (slice u8)))
+(defn traits-through [(types (ptr (ArrayList String))) (anchor Code)] (-> (ArrayList String))
   (let [a (malloc-allocator)
-        (mut queue) (ArrayList::new [(slice u8)] a)
-        (mut out) (ArrayList::new [(slice u8)] a)
+        (mut queue) (ArrayList::new [String] a)
+        (mut out) (ArrayList::new [String] a)
         (mut at) 0]
     (for [i 0 (len (load types))] (push! (mut queue) (get (load types) i)))
     (loop
@@ -9197,7 +9197,7 @@
                         (primitive/KindNotInProgram [] false)
                         (primitive/KindNoProgram [] false))
                   (if (ends-with q "-vtable")
-                      (let [trait (subslice q 0 (- (len q) 7))]
+                      (let [trait (sub q 0 (- (len q) 7))]
                         (unless (named? (mut out) trait) (push! (mut out) trait) 0)
                         0)
                       (do
@@ -9210,8 +9210,8 @@
 
 ;;; The structs and sums of TYPES, the program's types as the state keeps them, that
 ;;; the submission MODULES writes otherwise than the program has them.
-(defn changed-types [(modules Code) (types Code)] (-> (ArrayList (slice u8)))
-  (let [(mut out) (ArrayList::new [(slice u8)] (malloc-allocator))]
+(defn changed-types [(modules Code) (types Code)] (-> (ArrayList String))
+  (let [(mut out) (ArrayList::new [String] (malloc-allocator))]
     (for [i 0 (primitive/code-count modules)]
       (let [m (primitive/code-nth modules i)]
         (when (lowers? m)
@@ -9230,7 +9230,7 @@
     (load out)))
 
 ;;; Whether MODULES, a submission, writes the trait Q.
-(defn writes-trait? [(modules Code) (q (slice u8))] (-> bool)
+(defn writes-trait? [(modules Code) (q String)] (-> bool)
   (let [(mut found) false]
     (for [i 0 (primitive/code-count modules)]
       (let [m (primitive/code-nth modules i)]
@@ -9290,7 +9290,7 @@
 ;;; Whether F, a form of the module M as written, is a closure of
 ;;; `coil.closure`: `(defclosure NAME [CAPTURE…] [PARAMETER…] RETURN BODY…)`,
 ;;; each capture and parameter `(name type)`.
-(defn closure-form? [(m Code) (f Code) (accepted (ptr (ArrayList (slice u8))))] (-> bool)
+(defn closure-form? [(m Code) (f Code) (accepted (ptr (ArrayList String)))] (-> bool)
   (and (primitive/code-list? f)
        (>= (primitive/code-count f) 6)
        (primitive/code-sym? (primitive/code-nth f 0))
@@ -9307,7 +9307,7 @@
        (named-pairs? (primitive/code-nth f 3))))
 
 ;;; Whether M, a module as it is sent, imports PATH, by whoever wrote it.
-(defn imports-path? [(m Code) (path (slice u8))] (-> bool)
+(defn imports-path? [(m Code) (path String)] (-> bool)
   (let [(mut found) false]
     (for [i 1 (primitive/code-count m)]
       (let [f (primitive/code-nth m i)]
@@ -9322,7 +9322,7 @@
 
 ;;; Whether ACCEPTED, the forms the program keeps by `form-key`, has a closure
 ;;; NAME of MODULE as live has it: its record, `closure-record`.
-(defn has-closure? [(accepted (ptr (ArrayList (slice u8)))) (module Code) (name Code)] (-> bool)
+(defn has-closure? [(accepted (ptr (ArrayList String))) (module Code) (name Code)] (-> bool)
   (let [prefix (primitive/code-str (primitive/code-source module) " (live/closure " (primitive/code-source name) " ")
         (mut found) false]
     (for [i 0 (len (load accepted))]
@@ -9358,7 +9358,7 @@
   `(live/closure ~(primitive/code-nth f 1) ~(primitive/code-nth f 2) ~(primitive/code-nth f 3) ~(primitive/code-nth f 4)))
 
 ;;; NAME followed by SUFFIX, a name of NAME's module.
-(defn suffixed [(name Code) (suffix (slice u8))] (-> Code)
+(defn suffixed [(name Code) (suffix String)] (-> Code)
   (primitive/datum->syntax name (primitive/code-str (primitive/code-source name) suffix)))
 
 ;;; The closure F, a `closure-form?`, as live writes it in place of what
@@ -9545,7 +9545,7 @@
                                     (moved-offset [(~of (rt/Of (ptr ~name))) (~offset i64) (~whole i64)] (-> i64)
                                       (if (and (= ~offset 0) (= ~whole (rt/tag-of [(ptr ~name)]))) 0 -2))
                                     (ends [(~of (rt/Of (ptr ~name)))] (-> i64) (rt/tag-of [(ptr ~name)]))
-                                    (named [(~of (rt/Of (ptr ~name)))] (-> (slice u8)) "a closure")))
+                                    (named [(~of (rt/Of (ptr ~name)))] (-> String) "a closure")))
     (primitive/code-list-done out)))
 
 ;;; THROUGH, a function of the edit that lays the closure NAME of MODULE out
@@ -9620,7 +9620,7 @@
 ;;; it say.
 (defn code-holds-changed? [(module Code)
                            (name Code)
-                           (names (ptr (ArrayList (slice u8))))] (-> bool)
+                           (names (ptr (ArrayList String)))] (-> bool)
   (let [env (primitive/code-source (qualified module (suffixed name "-env")))
         (mut found) false
         records
@@ -9668,7 +9668,7 @@
       (let [state (if (primitive/code-session-active?)
                       (primitive/code-session-state (empty-state))
                       (empty-state))
-            (mut accepted) (ArrayList::new [(slice u8)] (malloc-allocator))
+            (mut accepted) (ArrayList::new [String] (malloc-allocator))
             out (primitive/code-list-new)]
         (for [i 0 (primitive/code-count (state-forms state))]
           (let [k (primitive/code-nth (state-forms state) i)]
@@ -9734,7 +9734,7 @@
 
 ;;; The form MODULES defines KEY of MODULE with, a function or the impl a method
 ;;; is in, as it is written; "" when they delete it.
-(defn definition-text [(modules Code) (module Code) (key Code)] (-> (slice u8))
+(defn definition-text [(modules Code) (module Code) (key Code)] (-> String)
   (let [(mut found) ""]
     (for [i 0 (primitive/code-count modules)]
       (let [m (primitive/code-nth modules i)]
@@ -9792,7 +9792,7 @@
 (defn say-given-back! [(modules Code)
                        (t (ptr Table))
                        (paused Code)
-                       (handled (ptr (HashMap (slice u8) i64)))
+                       (handled (ptr (HashMap String i64)))
                        (notes CodeBuilder)] (-> i64)
   (when (> (primitive/code-count paused) 0)
     (let [submission (submission-keys modules)
@@ -9857,7 +9857,7 @@
 
 ;;; What goes before a form of MODULE in a submission that is at LAST, and is a
 ;;; sync's (SYNCS).
-(defn module-break [(last (slice u8)) (module (slice u8)) (syncs bool)] (-> (slice u8))
+(defn module-break [(last String) (module String) (syncs bool)] (-> String)
   (if (= last module)
       ""
       (primitive/code-str "(module " module ")\n(import \"live\")\n" (if syncs "(live/files-say)\n" ""))))
@@ -9882,11 +9882,11 @@
               (mut types) (records-new)
               (mut kept) (records-new)
               (mut deleted) (records-new)
-              (mut changed) (ArrayList::new [(slice u8)] (malloc-allocator))
-              (mut reordered) (ArrayList::new [(slice u8)] (malloc-allocator))
-              (mut retyped) (ArrayList::new [(slice u8)] (malloc-allocator))
-              (mut affected) (ArrayList::new [(slice u8)] (malloc-allocator))
-              (mut handled) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))
+              (mut changed) (ArrayList::new [String] (malloc-allocator))
+              (mut reordered) (ArrayList::new [String] (malloc-allocator))
+              (mut retyped) (ArrayList::new [String] (malloc-allocator))
+              (mut affected) (ArrayList::new [String] (malloc-allocator))
+              (mut handled) (HashMap::new [String i64] (malloc-allocator) (String::keyops))
               notes (primitive/code-list-new)
               out (primitive/code-list-new)]
           (when (or (> (primitive/code-count (state-entries state)) 0)
@@ -10089,7 +10089,7 @@
           ; each module whose globals this submission defines or defines again
           ; has its walker written again
           (let [all (records-list (mut roots))
-                (mut written) (HashMap::new [(slice u8) i64] (malloc-allocator) (keyops))]
+                (mut written) (HashMap::new [String i64] (malloc-allocator) (String::keyops))]
             (for [i 0 (primitive/code-count all)]
               (let [r (primitive/code-nth all i)]
                 (when (entry? r)
@@ -10191,7 +10191,7 @@
 
 ;;; ERROR, the checker's message as `first-error` answers it, of a version NAME
 ;;; had, KEY, which CALLER still calls ("" when no `defn*` does).
-(defn version-error [(name Code) (caller (slice u8)) (key Code) (error Code)] (-> Code)
+(defn version-error [(name Code) (caller String) (key Code) (error Code)] (-> Code)
   (let [said (primitive/code-nth error 0)
         text (if (primitive/code-string? said) (primitive/code-str said) (primitive/code-source said))]
     (primitive/code-nth
@@ -10226,7 +10226,7 @@
   (with-placeholder f (report-placeholder) text))
 
 ;;; F with each string PLACEHOLDER replaced by TEXT, a string.
-(defn with-placeholder [(f Code) (placeholder (slice u8)) (text Code)] (-> Code)
+(defn with-placeholder [(f Code) (placeholder String) (text Code)] (-> Code)
   (cond (and (primitive/code-string? f)
              (= (primitive/code-str f) placeholder))
           text
@@ -10254,7 +10254,7 @@
 ; at, and anything else as its type.
 
 ;;; Whether the type T implements the trait named NAME (qualified).
-(defn printer-has? [(t Code) (name (slice u8))] (-> bool)
+(defn printer-has? [(t Code) (name String)] (-> bool)
   (match (primitive/code-type-traits t)
     (primitive/TraitsAre [names]
       (let [(mut found) false]
@@ -10263,7 +10263,7 @@
         (load found)))
     (primitive/TraitsUnknown [] false)))
 
-(defn printer-head? [(t Code) (name (slice u8))] (-> bool)
+(defn printer-head? [(t Code) (name String)] (-> bool)
   (and (primitive/code-list? t)
        (> (primitive/code-count t) 0)
        (= (primitive/code-source (primitive/code-nth t 0)) name)))
@@ -10275,7 +10275,7 @@
   (match (primitive/code-type-shape t) (primitive/SumShape [] true) (_ false)))
 
 ;;; Source that writes TEXT, which has no quote or backslash in it.
-(defn printer-text! [(b (ptr StrBuf)) (text (slice u8))] (-> i64)
+(defn printer-text! [(b (ptr StrBuf)) (text String)] (-> i64)
   (push-str! b "(live/show-text live--out \"")
   (push-str! b text)
   (push-str! b "\")")
@@ -10286,14 +10286,14 @@
 
 ;;; NAME without the module it is in: `app.Todo` is `Todo`, as a variant is
 ;;; written.
-(defn printer-short [(name (slice u8))] (-> (slice u8))
+(defn printer-short [(name String)] (-> String)
   (let [(mut at) -1]
     (for [i 0 (len name)] (when (= (cast i64 (get name i)) 46) (set! at i) 0))
-    (subslice name (+ (load at) 1) (len name))))
+    (sub name (+ (load at) 1) (len name))))
 
 ;;; Source that writes X, an expression of type T0, DEPTH levels into what the
 ;;; value printed holds.
-(defn printer! [(b (ptr StrBuf)) (t0 Code) (x0 (slice u8)) (depth i64)] (-> i64)
+(defn printer! [(b (ptr StrBuf)) (t0 Code) (x0 String) (depth i64)] (-> i64)
   (let [lent (or (printer-head? t0 "mut") (printer-head? t0 "ref"))
         t (if lent (primitive/code-nth t0 1) t0)
         ; a pointer lent is read: it is what it points at that is looked at
@@ -10395,7 +10395,7 @@
 ;;; Source that writes X, a list of type T (`printer-list?`), DEPTH levels into
 ;;; what the value printed holds: at most `live--length` of its elements, and
 ;;; how many more there are.
-(defn printer-list! [(b (ptr StrBuf)) (t Code) (x (slice u8)) (depth i64)] (-> i64)
+(defn printer-list! [(b (ptr StrBuf)) (t Code) (x String) (depth i64)] (-> i64)
   (let [i (primitive/code-str "live--i" (primitive/int->str depth))
         element (primitive/code-str "live--e" (primitive/int->str depth))]
     (printer-text! b "[")
@@ -10415,7 +10415,7 @@
 
 ;;; What an edit that lands whole says of NAME, which it would pause as it no
 ;;; longer checks against the edit, with ERROR, `(MESSAGE)`, the checker's.
-(defn paused-whole [(name Code) (error Code)] (-> (slice u8))
+(defn paused-whole [(name Code) (error Code)] (-> String)
   (let [said (primitive/code-nth error 0)]
     (primitive/code-str "live: this change lands whole, and "
                         (primitive/code-source name)
@@ -10481,7 +10481,7 @@
 
 ;;; Why PAUSED (`state-paused`) has the function KEY of MODULE paused; "" when it
 ;;; is not.
-(defn paused-why [(paused Code) (module Code) (key Code)] (-> (slice u8))
+(defn paused-why [(paused Code) (module Code) (key Code)] (-> String)
   (let [(mut found) ""]
     (for [i 0 (primitive/code-count paused)]
       (let [p (primitive/code-nth paused i)]
@@ -10492,7 +10492,7 @@
     (load found)))
 
 ;;; Whether ERROR, a checker's message as `first-error` answers it, is WHY.
-(defn same-why? [(why (slice u8)) (error Code)] (-> bool)
+(defn same-why? [(why String) (error Code)] (-> bool)
   (let [said (primitive/code-nth error 0)]
     (and (> (len why) 0)
          (= why (if (primitive/code-string? said) (primitive/code-str said) (primitive/code-source said))))))
@@ -10508,7 +10508,7 @@
 
 ;;; The record of PAUSED for the function the compiler names NAME, a
 ;;; qualified symbol, or an empty list.
-(defn paused-record [(paused Code) (name (slice u8))] (-> Code)
+(defn paused-record [(paused Code) (name String)] (-> Code)
   (let [(mut found) `()]
     (for [i 0 (primitive/code-count paused)]
       (let [p (primitive/code-nth paused i)]
@@ -10547,8 +10547,8 @@
 ;;; neither what it held nor what it will (research round 8). The compiler
 ;;; says what each node names (`code-decl`).
 (defn refuse-rebuilt-reads! [(modules Code)] (-> i64)
-  (let [(mut rebuilt) (ArrayList::new [(slice u8)] (malloc-allocator))
-        (mut bound) (ArrayList::new [(slice u8)] (malloc-allocator))]
+  (let [(mut rebuilt) (ArrayList::new [String] (malloc-allocator))
+        (mut bound) (ArrayList::new [String] (malloc-allocator))]
     (for [mi 0 (primitive/code-count modules)]
       (let [m (primitive/code-nth modules mi)]
         (for [i 1 (primitive/code-count m)]
@@ -10567,7 +10567,7 @@
     0))
 
 ;;; The global NODE names, qualified, or "".
-(defn global-named [(node Code)] (-> (slice u8))
+(defn global-named [(node Code)] (-> String)
   (match (primitive/code-decl node)
     (primitive/Declared [_ kind name _]
                         (match kind
@@ -10578,7 +10578,7 @@
 
 ;;; Push to OUT each global F, or a form inside it, carries into a new cell:
 ;;; the first argument of each call of `live.rt/relay-from!`.
-(defn rebuilt-globals! [(f Code) (out (ptr (ArrayList (slice u8))))] (-> i64)
+(defn rebuilt-globals! [(f Code) (out (ptr (ArrayList String)))] (-> i64)
   (when (and (primitive/code-list? f) (> (primitive/code-count f) 1))
     ; a call is resolved at its node: `relay-from!` of `live.rt/Root`, the
     ; method of each global's type
@@ -10604,10 +10604,10 @@
 ;;; of REBUILT.
 (defn rebuilt-reads! [(impl Code)
                       (f Code)
-                      (rebuilt (ptr (ArrayList (slice u8))))
+                      (rebuilt (ptr (ArrayList String)))
                       ; the names bound around F: a field a `live/becomes` reads by
                       ; its name is not the global of that name (research round 70)
-                      (bound (ptr (ArrayList (slice u8))))]
+                      (bound (ptr (ArrayList String)))]
   (-> i64)
   (let [global (if (and (primitive/code-sym? f) (named? bound (primitive/code-source f))) "" (global-named f))]
     (if (and (> (len global) 0) (named? rebuilt global))
@@ -10656,8 +10656,8 @@
 ;;; and to CALLEES each function one of them calls, as the compiler resolves
 ;;; each node (`code-decl`): the name a call of it resolves to.
 (defn uses! [(f Code)
-             (direct (ptr (ArrayList (slice u8))))
-             (callees (ptr (ArrayList (slice u8))))] (-> i64)
+             (direct (ptr (ArrayList String)))
+             (callees (ptr (ArrayList String)))] (-> i64)
   (let [global (global-named f)]
     (when (and (> (len global) 0) (not (named? direct global)))
       (push! direct global)
@@ -10698,8 +10698,8 @@
 ;;; STORED are the functions of this submission that own storage, each `(QUALIFIED
 ;;; GLOBAL…)`, whose globals the checked program does not name yet.
 (defn migration-reach [(t (ptr Table)) (modules Code) (roots Code) (stored Code)] (-> Code)
-  (let [(mut direct) (ArrayList::new [(slice u8)] (malloc-allocator))
-        (mut callees) (ArrayList::new [(slice u8)] (malloc-allocator))
+  (let [(mut direct) (ArrayList::new [String] (malloc-allocator))
+        (mut callees) (ArrayList::new [String] (malloc-allocator))
         (mut any) false
         (mut out) (StrBuf::new (malloc-allocator))]
     (for [mi 0 (primitive/code-count modules)]
@@ -10748,7 +10748,7 @@
                 global (primitive/code-source (qualified (primitive/code-nth r 0) (primitive/code-nth r 1)))
                 reached
                   (or (named? (mut direct) global)
-                      (let [(mut start) (ArrayList::new [(slice u8)] (malloc-allocator))]
+                      (let [(mut start) (ArrayList::new [String] (malloc-allocator))]
                         (push! (mut start) global)
                         (let [(mut way) (callers-of t (load start) `() anchor)
                               (mut hit) false]
@@ -10787,8 +10787,8 @@
 ;;; live function depends on what its implementation calls. T is the
 ;;; program's live functions.
 (defn callers-of-paused [(t (ptr Table)) (paused Code) (anchor Code)]
-  (-> (HashMap (slice u8) (slice u8)))
-  (let [(mut queue) (ArrayList::new [(slice u8)] (malloc-allocator))]
+  (-> (HashMap String String))
+  (let [(mut queue) (ArrayList::new [String] (malloc-allocator))]
     (for [i 0 (primitive/code-count paused)]
       (push! (mut queue) (primitive/code-source (primitive/code-nth (primitive/code-nth paused i) 2))))
     (callers-of t queue paused anchor)))
@@ -10799,11 +10799,11 @@
 ;;; name of what it depends on on the way. One of PAUSED is not gone up
 ;;; through. Takes QUEUE, and frees it.
 (defn callers-of [(t (ptr Table))
-                  (queue-in (ArrayList (slice u8)))
+                  (queue-in (ArrayList String))
                   (paused Code)
                   (anchor Code)]
-  (-> (HashMap (slice u8) (slice u8)))
-  (let [(mut way) (HashMap::new [(slice u8) (slice u8)] (malloc-allocator) (keyops))
+  (-> (HashMap String String))
+  (let [(mut way) (HashMap::new [String String] (malloc-allocator) (String::keyops))
         (mut queue) queue-in
         (mut at) 0]
     (loop
@@ -10858,9 +10858,9 @@
 ;;; first and the paused one last, or an empty list when it reaches none. WAY
 ;;; is `callers-of-paused`'s answer.
 (defn path-to-paused [(paused Code)
-                      (way (ptr (HashMap (slice u8) (slice u8))))
+                      (way (ptr (HashMap String String)))
                       (anchor Code)
-                      (name (slice u8))] (-> Code)
+                      (name String)] (-> Code)
   (cond (entry? (paused-record paused name)) `(~(primitive/datum->syntax anchor name))
         :else
           (match (get (load way) name)
@@ -10874,7 +10874,7 @@
 ;;; WAY is `callers-of-paused`'s answer. BUILDING says F builds values again,
 ;;; before the edit's cells are written.
 (defn refuse-paused-calls! [(paused Code)
-                            (way (ptr (HashMap (slice u8) (slice u8))))
+                            (way (ptr (HashMap String String)))
                             (f Code)
                             (building bool)]
   (-> i64)
@@ -10906,7 +10906,7 @@
 ;;; reaches the paused function at the end of PATH. BUILDING says the code
 ;;; builds values again, which it does before the edit's functions are in
 ;;; their cells.
-(defn paused-call-message [(paused Code) (path Code) (building bool)] (-> (slice u8))
+(defn paused-call-message [(paused Code) (path Code) (building bool)] (-> String)
   (let [last (primitive/code-nth path (- (primitive/code-count path) 1))
         record (paused-record paused (primitive/code-source last))
         why (primitive/code-nth record 3)
@@ -11020,7 +11020,7 @@
 
 ;;; Whether F is a `let` whose first value is a call of the function BEGIN,
 ;;; a qualified name: what `live/steady` and `live/blocking` expand to.
-(defn let-begun? [(f Code) (begin (slice u8))] (-> bool)
+(defn let-begun? [(f Code) (begin String)] (-> bool)
   (and (primitive/code-list? f)
        (>= (primitive/code-count f) 3)
        (primitive/code-vector? (primitive/code-nth f 1))
@@ -11037,8 +11037,8 @@
 ;;; live, as written (a program checked with no session) or as the `defn*`
 ;;; stub live lowered it to, whose body asks first whether its thread is
 ;;; covered (`live.rt/uncovered-here?`).
-(defn live-stubs [(modules Code)] (-> (ArrayList (slice u8)))
-  (let [(mut out) (ArrayList::new [(slice u8)] (malloc-allocator))]
+(defn live-stubs [(modules Code)] (-> (ArrayList String))
+  (let [(mut out) (ArrayList::new [String] (malloc-allocator))]
     (for [mi 0 (primitive/code-count modules)]
       (let [m (primitive/code-nth modules mi)]
         (when (own-module? m)
@@ -11057,7 +11057,7 @@
                         (push! (mut out)
                                (primitive/code-source (qualified (primitive/code-nth m 0)
                                                                  (primitive/datum->syntax (primitive/code-nth m 0)
-                                                                                          (subslice text (load from) k)))))
+                                                                                          (sub text (load from) k)))))
                         0)
                       (set! from (+ k 1))
                       0)))
@@ -11109,7 +11109,7 @@
 
 ;;; What `say-outside!` warned of in the submission being lowered, for an
 ;;; edit's reply.
-(defstruct Warned [(said (ArrayList (slice u8)))])
+(defstruct Warned [(said (ArrayList String))])
 
 (defn warned [] (-> (ptr Warned))
   (primitive/alloc-static Warned))
@@ -11123,14 +11123,14 @@
 (defn say-outside! [(modules Code)] (-> i64)
   ; the previous submission's go
   (when (!= (primitive/cast i64 (.data (.said (warned)))) 0) (free! (field (warned) said)) 0)
-  (set! (.said (warned)) (ArrayList::new [(slice u8)] (malloc-allocator)))
+  (set! (.said (warned)) (ArrayList::new [String] (malloc-allocator)))
   (let [(mut live) (live-stubs modules)
         ; the modules whose methods and traits are live: the program's own
         ; that import `live`, whose impls live makes live
-        (mut lowering) (ArrayList::new [(slice u8)] (malloc-allocator))
+        (mut lowering) (ArrayList::new [String] (malloc-allocator))
         ; the program's own functions that are no cell's, by qualified name,
         ; which a call outside every region runs outside every region too
-        (mut fixed) (HashMap::new [(slice u8) Code] (malloc-allocator) (keyops))]
+        (mut fixed) (HashMap::new [String Code] (malloc-allocator) (String::keyops))]
     (for [mi 0 (primitive/code-count modules)]
       (let [m (primitive/code-nth modules mi)]
         (when (own-module? m)
@@ -11159,8 +11159,8 @@
                            (match (find (primitive/code-source (primitive/code-nth f 1)) "--")
                              (Some [_] false)
                              (None [] true)))
-                  (let [(mut said) (ArrayList::new [(slice u8)] (malloc-allocator))
-                        (mut through) (ArrayList::new [(slice u8)] (malloc-allocator))]
+                  (let [(mut said) (ArrayList::new [String] (malloc-allocator))
+                        (mut through) (ArrayList::new [String] (malloc-allocator))]
                     (for [k (params-at f) (primitive/code-count f)]
                       (calls-outside! f (primitive/code-nth f k) false (mut live) (mut lowering) (mut fixed) (mut said) (mut through)))
                     (free! (mut said))
@@ -11176,7 +11176,7 @@
 ;;; Whether ANSWER, what `code-decl` says of a method's call, is a live
 ;;; method's: one of a type a module of LOWERING declares, or of a trait one
 ;;; declares, called through a trait object, whose impls are live.
-(defn live-method? [(answer primitive/DeclAnswer) (lowering (ptr (ArrayList (slice u8))))] (-> bool)
+(defn live-method? [(answer primitive/DeclAnswer) (lowering (ptr (ArrayList String)))] (-> bool)
   (match answer
     (primitive/Declared [module _ _ signature]
                         (or (named? lowering (primitive/code-source module))
@@ -11192,11 +11192,11 @@
 (defn calls-outside! [(entry Code)
                       (f Code)
                       (inside bool)
-                      (live (ptr (ArrayList (slice u8))))
-                      (lowering (ptr (ArrayList (slice u8))))
-                      (fixed (ptr (HashMap (slice u8) Code)))
-                      (said (ptr (ArrayList (slice u8))))
-                      (through (ptr (ArrayList (slice u8))))] (-> i64)
+                      (live (ptr (ArrayList String)))
+                      (lowering (ptr (ArrayList String)))
+                      (fixed (ptr (HashMap String Code)))
+                      (said (ptr (ArrayList String)))
+                      (through (ptr (ArrayList String)))] (-> i64)
   (when (primitive/code-list? f)
     (cond (let-begun? f "live.rt.steady-begin!")
             (for [i 0 (primitive/code-count f)]
@@ -11254,7 +11254,7 @@
                                             ; through the code it holds
                                             ; (`live-closures`)
                                             body (if (ends-with callee "-call")
-                                                     (primitive/code-str (subslice callee 0 (- (len callee) 5)) "--live-body")
+                                                     (primitive/code-str (sub callee 0 (- (len callee) 5)) "--live-body")
                                                      "")
                                             callee (if (and (> (len body) 0) (named? live body)) body callee)]
                                         (when (and (or (and (match kind (primitive/FunctionDecl [] true) (_ false))
@@ -11394,7 +11394,7 @@
 ;;; or, for `NAME-env`, `NAME--live-body`.
 (defn closure-struct? [(m Code) (name Code)] (-> bool)
   (let [text (primitive/code-source name)
-        base (if (ends-with text "-env") (subslice text 0 (- (len text) 4)) text)
+        base (if (ends-with text "-env") (sub text 0 (- (len text) 4)) text)
         wanted (primitive/code-str base "--live-body")
         (mut found) false]
     (for [i 1 (primitive/code-count m)]
@@ -11449,10 +11449,10 @@
 
 ;;; The globals of MODULES whose type an edit changes (`pause`), by qualified
 ;;; name, while it is lowered.
-(defstruct Resets [(handled (ArrayList (slice u8))) (only-resets bool)])
+(defstruct Resets [(handled (ArrayList String)) (only-resets bool)])
 
 ;;; Whether ROOTS (`state-roots`) had the global Q, a qualified name.
-(defn had-global? [(roots Code) (q (slice u8))] (-> bool)
+(defn had-global? [(roots Code) (q String)] (-> bool)
   (let [(mut found) false]
     (for [i 0 (primitive/code-count roots)]
       (let [r (primitive/code-nth roots i)]
@@ -11524,7 +11524,7 @@
 
 ;;; The type ROOTS (`state-roots`) kept for the global Q, a qualified name, or
 ;;; "" when they keep none.
-(defn root-type-of [(roots Code) (q (slice u8))] (-> (slice u8))
+(defn root-type-of [(roots Code) (q String)] (-> String)
   (let [(mut found) ""]
     (for [i 0 (primitive/code-count roots)]
       (let [r (primitive/code-nth roots i)]
@@ -11569,7 +11569,7 @@
 ;;; F without what carries what each of RESET, globals whose type the edit
 ;;; changes, held into its new cell (`relay-from!` and `survey-from!` of
 ;;; `live.rt/Root`): it holds what its definition says.
-(defn without-relays [(f Code) (reset (ptr (ArrayList (slice u8)))) (calm bool)] (-> Code)
+(defn without-relays [(f Code) (reset (ptr (ArrayList String))) (calm bool)] (-> Code)
   (cond (= (len (load reset)) 0) f
         (not (primitive/code-list? f)) f
         (and calm (publish-begin-call? f))
@@ -11617,31 +11617,31 @@
 ;;; it is written.
 (defstruct Site
   [(node Code)
-   (binder (slice u8))
+   (binder String)
    (place i64)
-   (type (slice u8))
-   (shown (slice u8))
+   (type String)
+   (shown String)
    ; the item (`state-storage`) it has, or -1, and why it has none when the
    ; function had storage it could have been
    (item i64)
-   (why (slice u8))
+   (why String)
    ; the definition that has the storage
    (name Code)])
 
-(defn item-binder [(item Code)] (-> (slice u8)) (primitive/code-str (primitive/code-nth item 1)))
-(defn item-type [(item Code)] (-> (slice u8)) (primitive/code-str (primitive/code-nth item 3)))
-(defn item-parameters [(item Code)] (-> (slice u8)) (primitive/code-str (primitive/code-nth item 4)))
-(defn item-shown [(item Code)] (-> (slice u8)) (primitive/code-str (primitive/code-nth item 5)))
+(defn item-binder [(item Code)] (-> String) (primitive/code-str (primitive/code-nth item 1)))
+(defn item-type [(item Code)] (-> String) (primitive/code-str (primitive/code-nth item 3)))
+(defn item-parameters [(item Code)] (-> String) (primitive/code-str (primitive/code-nth item 4)))
+(defn item-shown [(item Code)] (-> String) (primitive/code-str (primitive/code-nth item 5)))
 (defn item-place [(item Code)] (-> i64) (primitive/code-int (primitive/code-nth item 2)))
 (defn item-used? [(item Code)] (-> bool) (= (primitive/code-int (primitive/code-nth item 6)) 1))
 
 ;;; TEXT as a string literal.
-(defn literal [(text (slice u8))] (-> Code)
+(defn literal [(text String)] (-> Code)
   (primitive/code-nth `(~text) 0))
 
 ;;; The storage STATE keeps, for the next submission: without the accessors this
 ;;; one retires, and with no walker owed, as it writes them.
-(defn storage-left [(storage Code) (handled (ptr (HashMap (slice u8) i64)))] (-> Code)
+(defn storage-left [(storage Code) (handled (ptr (HashMap String i64)))] (-> Code)
   (let [records (primitive/code-nth storage 0)
         out (primitive/code-list-new)]
     (for [i 0 (primitive/code-count records)]
@@ -11664,7 +11664,7 @@
     `(~(primitive/code-list-done out) ())))
 
 ;;; The items of KEY, a function's or a version's, of MODULE in RECORDS, or `()`.
-(defn items-of [(records Code) (module Code) (key (slice u8))] (-> Code)
+(defn items-of [(records Code) (module Code) (key String)] (-> Code)
   (let [(mut found) `()]
     (for [i 0 (primitive/code-count records)]
       (let [record (primitive/code-nth records i)]
@@ -11674,7 +11674,7 @@
           0)))
     (load found)))
 
-(defn has-items? [(records Code) (module Code) (key (slice u8))] (-> bool)
+(defn has-items? [(records Code) (module Code) (key String)] (-> bool)
   (let [(mut found) false]
     (for [i 0 (primitive/code-count records)]
       (let [record (primitive/code-nth records i)]
@@ -11685,7 +11685,7 @@
     (load found)))
 
 ;;; RECORDS with ITEMS as KEY's of MODULE.
-(defn with-items [(records Code) (module Code) (key (slice u8)) (items Code)] (-> Code)
+(defn with-items [(records Code) (module Code) (key String) (items Code)] (-> Code)
   (let [out (primitive/code-list-new)]
     (for [i 0 (primitive/code-count records)]
       (let [record (primitive/code-nth records i)]
@@ -11697,18 +11697,18 @@
     (primitive/code-list-done out)))
 
 ;;; The function's own key of KEY, which may be a version's (`version-key`).
-(defn owner-of-key [(key (slice u8))] (-> (slice u8))
+(defn owner-of-key [(key String)] (-> String)
   (match (find key " as ")
-    (Some [at] (subslice key 0 at))
+    (Some [at] (sub key 0 at))
     (None [] key)))
 
 ;;; How the type parameter numbered I is told in a site's type, whatever the
 ;;; function calls it.
-(defn parameter-mark [(i i64)] (-> (slice u8))
+(defn parameter-mark [(i i64)] (-> String)
   (primitive/code-str "$" (primitive/int->str i) "$"))
 
 ;;; TYPE, as a live function whose type parameters are PARAMETERS has it.
-(defn type-mark [(type Code) (parameters Code)] (-> (slice u8))
+(defn type-mark [(type Code) (parameters Code)] (-> String)
   (cond (primitive/code-sym? type)
           (let [(mut text) (primitive/code-source type)]
             (for [i 0 (primitive/code-count parameters)]
@@ -11740,7 +11740,7 @@
 ;;; The name the pattern P of a `let` binds, or "": `c` of `c` and of `(mut c)`.
 ;;; One a macro had made (`primitive/gensym`, spelled `$g12`) is another each time
 ;;; the macro is expanded, and is none.
-(defn let-name [(p Code)] (-> (slice u8))
+(defn let-name [(p Code)] (-> String)
   (let [name
           (cond (primitive/code-sym? p) (primitive/code-source p)
                 (and (primitive/code-list? p)
@@ -11753,7 +11753,7 @@
 
 ;;; Add to SITES the places in X that ask for storage, in order; BINDER is the
 ;;; name what X is part of is bound to.
-(defn sites! [(x Code) (binder (slice u8)) (parameters Code) (sites (ptr (ArrayList Site)))] (-> i64)
+(defn sites! [(x Code) (binder String) (parameters Code) (sites (ptr (ArrayList Site)))] (-> i64)
   (cond (static-site? x)
           (let [type (type-mark (primitive/code-nth x 1) parameters)
                 (mut place) 0]
@@ -11808,13 +11808,13 @@
 
 ;;; Whether SITE has no item yet and is of TYPE ("" for any), and, when UNBOUND,
 ;;; is bound to no name.
-(defn left-over? [(site Site) (type (slice u8)) (unbound bool)] (-> bool)
+(defn left-over? [(site Site) (type String) (unbound bool)] (-> bool)
   (and (< (.item site) 0)
        (or (= (len type) 0) (= (.type site) type))
        (or (not unbound) (= (len (.binder site)) 0))))
 
 ;;; How many of SITES are so.
-(defn sites-left [(sites (ptr (ArrayList Site))) (type (slice u8)) (unbound bool)] (-> i64)
+(defn sites-left [(sites (ptr (ArrayList Site))) (type String) (unbound bool)] (-> i64)
   (let [(mut n) 0]
     (for [i 0 (len (load sites))]
       (when (left-over? (get (load sites) i) type unbound) (set! n (+ (load n) 1)) 0))
@@ -11823,14 +11823,14 @@
 ;;; Whether no site has ITEM, TAKEN saying whether one does, and it is of TYPE
 ;;; ("" for any), USED as the last definition's storage or not, and, when UNBOUND,
 ;;; bound to no name.
-(defn item-free? [(item Code) (taken i64) (type (slice u8)) (used bool) (unbound bool)] (-> bool)
+(defn item-free? [(item Code) (taken i64) (type String) (used bool) (unbound bool)] (-> bool)
   (and (= taken 0)
        (= (item-used? item) used)
        (or (= (len type) 0) (= (item-type item) type))
        (or (not unbound) (= (len (item-binder item)) 0))))
 
 ;;; How many of ITEMS are so.
-(defn items-left [(items Code) (taken (ptr (ArrayList i64))) (type (slice u8)) (used bool) (unbound bool)] (-> i64)
+(defn items-left [(items Code) (taken (ptr (ArrayList i64))) (type String) (used bool) (unbound bool)] (-> i64)
   (let [(mut n) 0]
     (for [i 0 (primitive/code-count items)]
       (when (item-free? (primitive/code-nth items i) (get (load taken) i) type used unbound)
@@ -11839,7 +11839,7 @@
     (load n)))
 
 ;;; The first of ITEMS that is so, or -1.
-(defn item-left [(items Code) (taken (ptr (ArrayList i64))) (type (slice u8)) (used bool) (unbound bool)] (-> i64)
+(defn item-left [(items Code) (taken (ptr (ArrayList i64))) (type String) (used bool) (unbound bool)] (-> i64)
   (let [(mut at) -1]
     (for [i 0 (primitive/code-count items)]
       (when (and (< (load at) 0)
@@ -11855,7 +11855,7 @@
     (set! taken item 1)
     0))
 
-(defn why-none! [(sites (ptr (ArrayList Site))) (s i64) (why (slice u8))] (-> i64)
+(defn why-none! [(sites (ptr (ArrayList Site))) (s i64) (why String)] (-> i64)
   (let [(mut site) (get (load sites) s)]
     (set! (.why site) why)
     (set! sites s (load site))
@@ -11932,7 +11932,7 @@
 ;;; had, holds, or "": that it was bound to another name, which live takes for the
 ;;; same storage by another name, though it may be other storage that came as that
 ;;; went; or that the definition before this one had none of it (research round 65).
-(defn carried-why [(item Code) (site Site)] (-> (slice u8))
+(defn carried-why [(item Code) (site Site)] (-> String)
   (let [named (if (= (len (.binder site)) 0)
                   "storage of its own"
                   (primitive/code-str "its storage `" (.binder site) "`"))]
@@ -11949,7 +11949,7 @@
 
 ;;; Whether one of ITEMS the last definition used, and no site has, is bound to
 ;;; BINDER.
-(defn binder-left? [(items Code) (taken (ptr (ArrayList i64))) (binder (slice u8))] (-> bool)
+(defn binder-left? [(items Code) (taken (ptr (ArrayList i64))) (binder String)] (-> bool)
   (let [(mut found) false]
     (when (> (len binder) 0)
       (for [i 0 (primitive/code-count items)]
@@ -11963,7 +11963,7 @@
 ;;; The items the storage of SITES is, once each has its name: those, and after
 ;;; them what of ITEMS none of them is. PARAMETERS is the function's type
 ;;; parameters as they are told apart, "" for one that is not generic.
-(defn items-now [(sites (ptr (ArrayList Site))) (items Code) (parameters (slice u8))] (-> Code)
+(defn items-now [(sites (ptr (ArrayList Site))) (items Code) (parameters String)] (-> Code)
   (let [out (primitive/code-list-new)]
     (for [s 0 (len (load sites))]
       (let [site (get (load sites) s)]
@@ -12003,11 +12003,11 @@
 ;;; (`refuse-generic-static!`).
 (defn storage-name [(module Code)
                     (anchor Code)
-                    (owner (slice u8))
-                    (binder (slice u8))
+                    (owner String)
+                    (binder String)
                     (generic bool)
                     (code bool)
-                    (made (ptr (ArrayList (slice u8))))]
+                    (made (ptr (ArrayList String)))]
   (-> Code)
   (let [base (primitive/code-str owner
                                  (if code "--staticfn" "--static")
@@ -12038,10 +12038,10 @@
    ; what is said of it in the edit's reply, and the modules whose walker is to
    ; be written with a global made here
    (report CodeBuilder)
-   (walks (ArrayList (slice u8)))
+   (walks (ArrayList String))
    ; the program's globals with those made here, and the names made
    (roots CodeBuilder)
-   (made (ArrayList (slice u8)))
+   (made (ArrayList String))
    ; each function with storage, `(QUALIFIED GLOBAL…)`
    (owners CodeBuilder)
    (changed bool)])
@@ -12123,7 +12123,7 @@
 
 ;;; ITEMS, in their order, each of a function whose type parameters were not
 ;;; PARAMETERS (`parameters-mark`) as of a type no site is.
-(defn items-under [(items Code) (parameters (slice u8))] (-> Code)
+(defn items-under [(items Code) (parameters String)] (-> Code)
   (let [out (primitive/code-list-new)]
     (for [i 0 (primitive/code-count items)]
       (let [item (primitive/code-nth items i)]
@@ -12144,7 +12144,7 @@
                                      (with-sites (primitive/code-nth f i) sites (mut at) instance))))
     (primitive/code-list-like f (primitive/code-list-done out))))
 
-(defn keep-items! [(t (ptr Stored)) (module Code) (key (slice u8)) (items Code)] (-> i64)
+(defn keep-items! [(t (ptr Stored)) (module Code) (key String) (items Code)] (-> i64)
   (unless (and (has-items? (.records t) module key) (same-text? (items-of (.records t) module key) items))
     (set! (.records t) (with-items (.records t) module key items))
     (set! (.changed t) true)
@@ -12154,7 +12154,7 @@
 ;;; The type parameters of the generic function F as its storage, SITES, is told
 ;;; from another function's of the name: each one, and what it must implement
 ;;; when a site starts with something.
-(defn parameters-mark [(f Code) (sites (ptr (ArrayList Site)))] (-> (slice u8))
+(defn parameters-mark [(f Code) (sites (ptr (ArrayList Site)))] (-> String)
   (let [names (type-arguments f)
         (mut starts) false
         (mut node) `()]
@@ -12175,10 +12175,10 @@
 
 ;;; What the names of the storage of KEY, a function or method as the entries
 ;;; have it, or a version, begin with: `f`, or `m--of--Type` of a method.
-(defn storage-owner [(key (slice u8))] (-> (slice u8))
+(defn storage-owner [(key String)] (-> String)
   (let [own (owner-of-key key)]
     (match (find own " of ")
-      (Some [at] (primitive/code-str (subslice own 0 at) "--of-" (name-text (subslice own (+ at 4) (len own)))))
+      (Some [at] (primitive/code-str (sub own 0 at) "--of-" (name-text (sub own (+ at 4) (len own)))))
       (None [] own))))
 
 ;;; Whether what NODE, a site's, starts with has a function's address in it cast to another
@@ -12289,9 +12289,9 @@
             (mut store)
               (Stored :records (primitive/code-nth (state-storage state) 0)
                       :report report
-                      :walks (ArrayList::new [(slice u8)] (malloc-allocator))
+                      :walks (ArrayList::new [String] (malloc-allocator))
                       :roots roots-made
-                      :made (ArrayList::new [(slice u8)] (malloc-allocator))
+                      :made (ArrayList::new [String] (malloc-allocator))
                       :owners stored-by
                       :changed false)]
         (for [i 0 (primitive/code-count (state-report state))]
@@ -12441,7 +12441,7 @@
         ; edit's from it.
         (let [types (global-types modules)
               committed (state-roots (primitive/code-session-state (empty-state)))
-              (mut reset) (ArrayList::new [(slice u8)] (malloc-allocator))]
+              (mut reset) (ArrayList::new [String] (malloc-allocator))]
           (set! (.only-resets (resets)) true)
           (for [i 0 (primitive/code-count types)]
             (let [t (primitive/code-nth types i)

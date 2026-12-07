@@ -25,19 +25,19 @@
 ;;; `print-length` is how many elements of a list an `eval`'s value prints
 ;;; (-1 all of them), when the request says.
 (defstruct Request
-  [(id (slice u8))
-   (session (slice u8))
-   (op (slice u8))
-   (code (slice u8))
-   (ns (slice u8))
-   (file (slice u8))
+  [(id String)
+   (session String)
+   (op String)
+   (code String)
+   (ns String)
+   (file String)
    (line i64)
    (column i64)
    (print-length (Option i64))
    ; `interrupt`: the request whose evaluation is to be stopped
-   (interrupt-id (slice u8))
+   (interrupt-id String)
    ; `sync`: "1" to send again the forms whose compile was cancelled
-   (retry (slice u8))])
+   (retry String)])
 
 (defn request-empty [] (-> Request)
   (Request :id "" :session "" :op "" :code "" :ns "" :file "" :line 0 :column 0 :print-length (None) :interrupt-id "" :retry ""))
@@ -71,7 +71,7 @@
 ;;; cannot be read the cursor is INCOMPLETE or MALFORMED and the answer is "".
 ;;; A read from a socket can end anywhere, so an input that stops short is not
 ;;; an error.
-(defn decode-string [(input (slice u8)) (cursor (ptr i64))] (-> (slice u8))
+(defn decode-string [(input (slice u8)) (cursor (ptr i64))] (-> String)
   (if (>= (load cursor) (len input))
       (do (store! cursor INCOMPLETE) "")
       (let [n (decimal input cursor)]
@@ -85,9 +85,9 @@
                       (do (store! cursor INCOMPLETE) "")
                       (do
                         (store! cursor (+ start n))
-                        (subslice input start (+ start n)))))))))
+                        (cast String (subslice input start (+ start n))))))))))
 
-(defn request-set! [(request (ptr Request)) (key (slice u8)) (value (slice u8))]
+(defn request-set! [(request (ptr Request)) (key String) (value String)]
   (-> i64)
   (cond (= key "id") (set! (.id request) value)
         (= key "session") (set! (.session request) value)
@@ -100,7 +100,7 @@
         :else 0)
   0)
 
-(defn request-set-integer! [(request (ptr Request)) (key (slice u8)) (value i64)]
+(defn request-set-integer! [(request (ptr Request)) (key String) (value i64)]
   (-> i64)
   (cond (= key "line") (set! (.line request) value)
         (= key "column") (set! (.column request) value)
@@ -167,7 +167,7 @@
 ;;; Read the value at CURSOR into REQUEST under KEY: a byte string or an
 ;;; integer the request has a place for, and anything else read past.
 (defn decode-value! [(input (slice u8)) (cursor (ptr i64)) (request (ptr Request))
-                     (key (slice u8))] (-> i64)
+                     (key String)] (-> i64)
   (let [head (if (< (load cursor) (len input)) (cast i64 (get input (load cursor))) -1)]
     (cond (and (>= head 48) (<= head 57))
             (let [value (decode-string input cursor)]
@@ -212,7 +212,7 @@
     (push-str! (mut out) "d")
     (Reply :out (load out))))
 
-(defn string! [(out (ptr StrBuf)) (value (slice u8))] (-> i64)
+(defn string! [(out (ptr StrBuf)) (value String)] (-> i64)
   (push-i64! out (len value))
   (push-str! out ":")
   (push-str! out value)
@@ -220,13 +220,13 @@
 
 ;;; KEY with the string VALUE. A dictionary's keys are written in sorted order,
 ;;; which is the caller's to keep.
-(defn reply-string! [(reply (ptr Reply)) (key (slice u8)) (value (slice u8))]
+(defn reply-string! [(reply (ptr Reply)) (key String) (value String)]
   (-> i64)
   (string! (field reply out) key)
   (string! (field reply out) value))
 
 ;;; `status` with one member.
-(defn reply-status! [(reply (ptr Reply)) (status (slice u8))] (-> i64)
+(defn reply-status! [(reply (ptr Reply)) (status String)] (-> i64)
   (string! (field reply out) "status")
   (push-str! (field reply out) "l")
   (string! (field reply out) status)
@@ -234,7 +234,7 @@
   0)
 
 ;;; `status` with two members.
-(defn reply-status-2! [(reply (ptr Reply)) (first (slice u8)) (second (slice u8))]
+(defn reply-status-2! [(reply (ptr Reply)) (first String) (second String)]
   (-> i64)
   (string! (field reply out) "status")
   (push-str! (field reply out) "l")
@@ -245,7 +245,7 @@
 
 ;;; `ops`: a dictionary with an empty dictionary for each of NAMES, which are
 ;;; in sorted order.
-(defn reply-ops! [(reply (ptr Reply)) (names (slice (slice u8)))] (-> i64)
+(defn reply-ops! [(reply (ptr Reply)) (names (slice String))] (-> i64)
   (string! (field reply out) "ops")
   (push-str! (field reply out) "d")
   (for [i 0 (len names)]
@@ -257,4 +257,4 @@
 ;;; The reply's bytes, owned by the allocator it was made with.
 (defn reply-finish! [(reply (ptr Reply))] (-> (slice u8))
   (push-str! (field reply out) "e")
-  (finish! (field reply out)))
+  (finish-bytes! (field reply out)))

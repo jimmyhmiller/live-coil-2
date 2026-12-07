@@ -8,10 +8,10 @@
 ; SPEC.md A1: a call to a paused function parks only the calling thread, until
 ; the function is redefined; then the call goes into the new code.
 
-(defn edit [(s (ptr jit/JitSession)) (source (slice u8))] (-> i64)
+(defn edit [(s (ptr jit/JitSession)) (source String)] (-> i64)
   (jit/jit-compile-with-entry! s source "(live/commit)"))
 
-(defn value [(s (ptr jit/JitSession)) (expression (slice u8))] (-> i64)
+(defn value [(s (ptr jit/JitSession)) (expression String)] (-> i64)
   (jit/jit-compile-with-entry! s "(module app)" expression))
 
 (defn nap [] (-> i64)

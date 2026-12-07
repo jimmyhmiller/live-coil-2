@@ -15,7 +15,7 @@
 (export submit! compile! compile-whole! compile-fix! lander land! refusal why follow! again-text)
 
 ;;; Submit SOURCE, an edit, to SESSION, and land it: `compile!`, then `land!`.
-(defn submit! [(session (ptr jit/JitSession)) (a (dyn Allocator)) (source (slice u8))]
+(defn submit! [(session (ptr jit/JitSession)) (a (dyn Allocator)) (source String)]
   (-> i64)
   (let [status (compile! session a source)]
     (land! (lander session) status)
@@ -45,13 +45,13 @@
   0)
 
 ;;; What follows the edit SESSION landed last (`follow!`), or "".
-(defn again-text [(session (ptr jit/JitSession))] (-> (slice u8))
+(defn again-text [(session (ptr jit/JitSession))] (-> String)
   (let [at (program-function session "live.rt.again-address-of-program")
         size (program-function session "live.rt.again-length-of-program")]
     (if (or (= (primitive/cast i64 at) 0) (= (primitive/cast i64 size) 0))
         ""
         (let [p (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] (ptr u8)) at))]
-          (slice::new p (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] i64) size)))))))
+          (cast String (slice::new p (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] i64) size))))))))
 
 ;;; Where the program SESSION compiles has the function that lands an edit, or
 ;;; null when it has no live module yet. Asked of the session, so while the
@@ -73,29 +73,29 @@
 ;;; Compile SOURCE, an edit, in SESSION, and write its cells. Answers what
 ;;; `jit/jit-compile-with-entry!` answers for the edit, and leaves the session's
 ;;; diagnostic and condition as that left them. `land!` follows.
-(defn compile! [(session (ptr jit/JitSession)) (a (dyn Allocator)) (source (slice u8))]
+(defn compile! [(session (ptr jit/JitSession)) (a (dyn Allocator)) (source String)]
   (-> i64)
   (forget-refusal! session)
   (jit/jit-compile-with-entry! session source "(live/commit)"))
 
 ;;; The function of the program SESSION compiles named NAME, a C function of no
 ;;; arguments, or null when it has none yet.
-(defn program-function [(session (ptr jit/JitSession)) (name (slice u8))] (-> (ptr i8))
+(defn program-function [(session (ptr jit/JitSession)) (name String)] (-> (ptr i8))
   (jit/jit-symbol-address session name))
 
 ;;; What the last edit was refused for by the survey its entry made (`live.rt`,
 ;;; "pointers across an edit that moves values"), or "" when it was not.
-(defn refusal [(session (ptr jit/JitSession))] (-> (slice u8))
+(defn refusal [(session (ptr jit/JitSession))] (-> String)
   (let [at (program-function session "live.rt.refusal-address-of-program")
         size (program-function session "live.rt.refusal-length-of-program")]
     (if (or (= (primitive/cast i64 at) 0) (= (primitive/cast i64 size) 0))
         ""
-        (slice::new (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] (ptr u8)) at))
-                    (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] i64) size))))))
+        (cast String (slice::new (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] (ptr u8)) at))
+                                 (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] i64) size)))))))
 
 ;;; Why the last edit was not accepted: its refusal, or the session's
 ;;; diagnostic.
-(defn why [(session (ptr jit/JitSession))] (-> (slice u8))
+(defn why [(session (ptr jit/JitSession))] (-> String)
   (let [r (refusal session)]
     (if (> (len r) 0) r (jit/jit-diagnostic session))))
 
@@ -110,12 +110,12 @@
 ;;; `compile!`, for an edit that lands ahead of one that waits for a thread
 ;;; parked on a paused function (`live/commit-fix`): it is refused, with the
 ;;; condition 2, when it does more than define paused functions again.
-(defn compile-fix! [(session (ptr jit/JitSession)) (a (dyn Allocator)) (source (slice u8))]
+(defn compile-fix! [(session (ptr jit/JitSession)) (a (dyn Allocator)) (source String)]
   (-> i64)
   (forget-refusal! session)
   (jit/jit-compile-with-entry! session source "(live/commit-fix)"))
 
-(defn compile-whole! [(session (ptr jit/JitSession)) (a (dyn Allocator)) (source (slice u8))]
+(defn compile-whole! [(session (ptr jit/JitSession)) (a (dyn Allocator)) (source String)]
   (-> i64)
   (forget-refusal! session)
   (jit/jit-compile-with-entry! session source "(live/commit-whole)"))

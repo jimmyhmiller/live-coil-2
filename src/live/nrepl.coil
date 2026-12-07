@@ -63,23 +63,23 @@
    ; whether the session exists and has the program's state
    (adopted bool)
    ; why it does not, when the last request that looked was refused
-   (unavailable (slice u8))
+   (unavailable String)
    ; where the program's state is (`state-path`), once it has been looked for
-   (state-at (slice u8))
+   (state-at String)
    ; the module a form is submitted to when its request names none
-   (module (slice u8))
+   (module String)
    ; how many expressions have been compiled: each has a name of its own
    (expressions i64)
    ; the client whose edit is being compiled and published, and its request:
    ; who is told when the edit has to wait
    (editing (ptr Connection))
-   (editing-id (slice u8))
+   (editing-id String)
 
-   (editing-session (slice u8))
+   (editing-session String)
    ; the expressions that have run and whose functions are still defined, as
    ; their module and name alternately: the next submission to a module
    ; retires its own
-   (finished (ArrayList (slice u8)))
+   (finished (ArrayList String))
    ; the expressions running, for `interrupt`, under a lock of their own: an
    ; interrupt is not held up by a compile that holds the session's lock
    (runs (ArrayList (ptr Running)))
@@ -105,7 +105,7 @@
    (cancel-batch (ArrayList i64))
    ; the report of the submission that followed the last edit, which goes on
    ; from the edit's (`follow-edit!`), or ""
-   (followed (slice u8))
+   (followed String)
    ; the port the server listens on, once it does; 0 before
    (bound i64)
    ; the program's files and what it has of each (`live.sync`), once the
@@ -116,7 +116,7 @@
    (drift (ArrayList Drift))
    ; the migrations that waited after the last sync, as `.live/status` says
    ; them
-   (waiting (slice u8))
+   (waiting String)
    ; whether the program's files are held (`hold`): a sync checks what the
    ; files say against the program and lands none of it, so a change that
    ; spans several saves lands as one edit when it is let go (`land`)
@@ -130,7 +130,7 @@
    ; why the last edit was refused as `old-code-in-use`: a thread parked on a
    ; paused function holds what it lays out anew, and the function's
    ; definition does not compile alone (ruling 3, 2026-11-28); "" otherwise
-   (old-code (slice u8))])
+   (old-code String)])
 
 ;;; A thread of the server serving a client's request: the thread
 ;;; (`thread/current-id`), the client's connection, and the request's id and
@@ -141,8 +141,8 @@
 (defstruct Asker
   [(thread i64)
    (connection (ptr Connection))
-   (id (slice u8))
-   (session (slice u8))
+   (id String)
+   (session String)
    (cancelled bool)
    ; nothing of it can be cancelled any more: its edit has landed and it has no
    ; more to send, though its migrations may run still, or it is answered
@@ -157,16 +157,16 @@
   [(active bool)
    (ticket i64)
    (connection (ptr Connection))
-   (id (slice u8))
-   (session (slice u8))])
+   (id String)
+   (session String)])
 
 ;;; A definition an `eval` gave the program: its module, what it defines (a
 ;;; name, or an impl's header), and its text. It is drift until a file of the
 ;;; program says it.
 (defstruct Drift
-  [(module (slice u8))
-   (key (slice u8))
-   (text (slice u8))
+  [(module String)
+   (key String)
+   (text String)
    ; a file says it so, as the last sync read it, and the program has not taken
    ; it from there (`report-drift!`)
    (said bool)])
@@ -198,15 +198,15 @@
      (Err [_] (panic ~what))))
 
 ;;; X, Y and Z joined, owned by A.
-(defn text3 [(a (dyn Allocator)) (x (slice u8)) (y (slice u8)) (z (slice u8))]
-  (-> (slice u8))
+(defn text3 [(a (dyn Allocator)) (x String) (y String) (z String)]
+  (-> String)
   (let [(mut out) (StrBuf::new a)]
     (push-str! (mut out) x)
     (push-str! (mut out) y)
     (push-str! (mut out) z)
     (finish! (mut out))))
 
-(defn copy [(text (slice u8))] (-> (slice u8))
+(defn copy [(text String)] (-> String)
   (text3 (alloc/malloc-allocator) text "" ""))
 
 ;;; N bytes from A.
@@ -215,6 +215,13 @@
     (Some [memory] memory)
     (None [] (panic "live.nrepl: out of memory"))))
 
+;;; The text of the file at PATH, owned by A, as its bytes are: a program's
+;;; source is read as it was written, whatever bytes it has.
+(defn file-text [(a (dyn Allocator)) (path String)] (-> (Result String IoError))
+  (match (fs/read-file a path)
+    (Ok [bytes] (Ok (cast String bytes)))
+    (Err [e] (Err e))))
+
 ; ---- where the program's state is ------------------------------------------------
 
 (defn self-path-abi [] (-> Code)
@@ -222,14 +229,14 @@
     `(do
        (extern readlink :as "readlink" :cc (cc/C) [(ptr i8) (ptr i8) u64] (-> i64))
        ;;; The path of the running executable, or "" when it cannot be read.
-       (defn ~(primitive/syntax->datum `self-path) [(a (dyn Allocator))] (-> (slice u8))
+       (defn ~(primitive/syntax->datum `self-path) [(a (dyn Allocator))] (-> String)
          (let [buffer (bytes! a 4096)
                n (readlink c"/proc/self/exe" (primitive/cast (ptr i8) (data buffer)) 4096)]
-           (if (<= n 0) "" (subslice buffer 0 n)))))
+           (if (<= n 0) "" (cast String (subslice buffer 0 n))))))
     `(do
        (extern _NSGetExecutablePath :as "_NSGetExecutablePath" :cc (cc/C) [(ptr i8) (ptr u32)] (-> i32))
        ;;; The path of the running executable, or "" when it cannot be read.
-       (defn ~(primitive/syntax->datum `self-path) [(a (dyn Allocator))] (-> (slice u8))
+       (defn ~(primitive/syntax->datum `self-path) [(a (dyn Allocator))] (-> String)
          (let [buffer (bytes! a 4096)
                (mut size) (: 4096 u32)]
            (if (!= (_NSGetExecutablePath (primitive/cast (ptr i8) (data buffer))
@@ -243,11 +250,11 @@
 
 ;;; The file `coil build --emit-state` wrote for this program: the path in
 ;;; `LIVE_STATE` when it is set, else the executable's own path with `.state`.
-(defn state-path [(a (dyn Allocator))] (-> (slice u8))
+(defn state-path [(a (dyn Allocator))] (-> String)
   (match (os/get-env a "LIVE_STATE")
     (Ok [found]
         (match found
-          (Some [text] (.bytes text))
+          (Some [text] (os/OwnedString::slice text))
           (None [] (text3 a (self-path a) ".state" ""))))
     (Err [_] (text3 a (self-path a) ".state" ""))))
 
@@ -267,7 +274,7 @@
 ;;; The file is read, not mapped: a build that writes it again meanwhile would
 ;;; take the pages of a mapping away from under the session, and a read of them
 ;;; ends the program (SIGBUS).
-(defn map-state [(a (dyn Allocator)) (path (slice u8))] (-> (Option (slice u8)))
+(defn map-state [(a (dyn Allocator)) (path String)] (-> (Option (slice u8)))
   (match (fs/open-file a path fs/O_RDONLY 0)
     (Err [_] (None))
     (Ok [opened]
@@ -278,7 +285,7 @@
             start (lseek fd 0 (: 0 i32))
             found
               (cond (or (< size 0) (!= start 0)) (None [(slice u8)])
-                    (= size 0) (Some "")
+                    (= size 0) (Some (cast (slice u8) ""))
                     :else
                       ; PROT_READ | PROT_WRITE
                       (let [pages (mmap (primitive/cast (ptr i8) 0) size (: 3 i32)
@@ -439,7 +446,7 @@
     (load stopped)))
 
 ;;; Tell the client of the request this thread serves, if any, TEXT.
-(defn note-asker! [(s (ptr Server)) (text (slice u8))] (-> i64)
+(defn note-asker! [(s (ptr Server)) (text String)] (-> i64)
   (let [self (thread/current-id)
         (mut asker) (primitive/zeroed Asker)]
     (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
@@ -452,15 +459,15 @@
     0))
 
 ;;; Where S's program's state is. Called with the server's lock held.
-(defn state-at! [(s (ptr Server))] (-> (slice u8))
+(defn state-at! [(s (ptr Server))] (-> String)
   (when (= (len (.state-at s)) 0)
     (set! (.state-at s) (state-path (alloc/malloc-allocator)))
     0)
   (.state-at s))
 
 ;;; S is refused its program's state: WHY, which is S's from now on.
-(defn refused-state! [(s (ptr Server)) (why (slice u8))] (-> bool)
-  (when (> (len (.unavailable s)) 0) (alloc/free (alloc/malloc-allocator) (.unavailable s)) 0)
+(defn refused-state! [(s (ptr Server)) (why String)] (-> bool)
+  (when (> (len (.unavailable s)) 0) (String::free! (alloc/malloc-allocator) (.unavailable s)) 0)
   (set! (.unavailable s) why)
   false)
 
@@ -484,7 +491,7 @@
             (let [(mut session) (jit/jit-session-new a)]
               (jit/jit-session-set-quiet! (mut session) true)
               (if (= (loop
-                       (let [status (jit/jit-session-adopt! (mut session) bytes)]
+                       (let [status (jit/jit-session-adopt! (mut session) (cast String bytes))]
                          ; the program compiles something of its own
                          (when (or (not (jit/jit-busy? (mut session))) (asker-cancelled? s)) (break status))
                          (rest-while-busy!)))
@@ -551,19 +558,19 @@
         (unlock! (field c lock))))
 
 ;;; A reply to the request ID of SESSION, begun: its keys come in sorted order.
-(defn reply-to [(a (dyn Allocator)) (id (slice u8))] (-> Reply)
+(defn reply-to [(a (dyn Allocator)) (id String)] (-> Reply)
   (let [(mut reply) (reply-new a)]
     (when (> (len id) 0) (reply-string! (mut reply) "id" id) 0)
     (load reply)))
 
-(defn reply-session! [(reply (ptr Reply)) (session (slice u8))] (-> i64)
+(defn reply-session! [(reply (ptr Reply)) (session String)] (-> i64)
   (when (> (len session) 0) (reply-string! reply "session" session) 0)
   0)
 
 ;;; The request ID of the client C is about to be answered, by this thread or by
 ;;; the one that serves it: an interrupt that comes before that thread has taken
 ;;; it off the list finds nothing to stop (`interrupt-op!`).
-(defn answering! [(c (ptr Connection)) (id (slice u8))] (-> i64)
+(defn answering! [(c (ptr Connection)) (id String)] (-> i64)
   (let [s (server)]
     (must "live.nrepl: the lock of the running expressions could not be taken" (lock! (field s runs-lock)))
     (for [i 0 (len (.askers s))]
@@ -578,10 +585,10 @@
 ;;; Reply that the edit or expression was refused: status `eval-error`, EX its
 ;;; category and ERR the reason (SPEC.md A3).
 (defn refuse! [(c (ptr Connection))
-               (id (slice u8))
-               (session (slice u8))
-               (ex (slice u8))
-               (err (slice u8))] (-> i64)
+               (id String)
+               (session String)
+               (ex String)
+               (err String)] (-> i64)
   (let [a (alloc/malloc-allocator)
         (mut reply) (reply-new a)]
     (reply-string! (mut reply) "err" err)
@@ -597,10 +604,10 @@
 
 ;;; Reply with VALUE, and that the request is done.
 (defn answer! [(c (ptr Connection))
-               (id (slice u8))
-               (session (slice u8))
-               (ns (slice u8))
-               (value (slice u8))] (-> i64)
+               (id String)
+               (session String)
+               (ns String)
+               (value String)] (-> i64)
   (let [a (alloc/malloc-allocator)
         (mut reply) (reply-to a id)]
     (reply-string! (mut reply) "ns" ns)
@@ -622,7 +629,7 @@
         0
         (let [a (alloc/malloc-allocator)
               (mut reply) (reply-new a)]
-          (reply-string! (mut reply) "err" (slice::new text length))
+          (reply-string! (mut reply) "err" (cast String (slice::new text length)))
           (when (> (len (.editing-id s)) 0)
             (reply-string! (mut reply) "id" (.editing-id s))
             0)
@@ -650,9 +657,9 @@
 ;;; Tell the client of the request ID, before its answer, TEXT, as what the
 ;;; request wrote to standard error.
 (defn note! [(c (ptr Connection))
-             (id (slice u8))
-             (session (slice u8))
-             (text (slice u8))] (-> i64)
+             (id String)
+             (session String)
+             (text String)] (-> i64)
   (let [a (alloc/malloc-allocator)
         (mut reply) (reply-new a)]
     (reply-string! (mut reply) "err" text)
@@ -667,7 +674,7 @@
 
 ;;; The head of FORM, the text of one form: what follows its `(` up to the
 ;;; first delimiter, and "" when it is not a list.
-(defn head-of [(form (slice u8))] (-> (slice u8))
+(defn head-of [(form String)] (-> String)
   (let [(mut at) 0]
     ; leading space and comments
     (loop (if (>= (load at) (len form))
@@ -698,12 +705,12 @@
                                                       (or (= c 93) (= c 34)))))))))
                           (break)
                           (set! end (+ (load end) 1))))))
-          (subslice form start (load end))))))
+          (sub form start (load end))))))
 
 ;;; Whether CODE, the text of one top-level form, is a definition: a form the
 ;;; program is edited with, and not an expression to run. Coil's top-level
 ;;; forms are named `def…`, with the few exceptions listed.
-(defn definition? [(code (slice u8))] (-> bool)
+(defn definition? [(code String)] (-> bool)
   (let [head (head-of code)]
     (or (starts-with head "def")
         (or (= head "impl")
@@ -742,10 +749,10 @@
 ;;; What CODE is. Code Coil's reader refuses is sent as an edit is, with nothing
 ;;; of live's around it: Coil says what is wrong where it was written, and a `)`
 ;;; too many closes nothing of live's.
-(defn sent-of [(a (dyn Allocator)) (code (slice u8))] (-> Sent)
+(defn sent-of [(a (dyn Allocator)) (code String)] (-> Sent)
   (match (files/read-forms a code)
     (files/Unreadable [message line column]
-      (do (alloc/free a message)
+      (do (String::free! a message)
           (Edit)))
     (files/Readable [read]
       (let [(mut forms) read
@@ -754,7 +761,7 @@
         (for [i 0 (if (> n 0) (- n 1) 0)]
           (let [f (get forms i)]
             (when (not (and (match (.kind f) (files/Import [] true) (_ false))
-                            (= (head-of (subslice code (.lo f) (.hi f))) "import")))
+                            (= (head-of (sub code (.lo f) (.hi f))) "import")))
               (set! imports false)
               0)))
         (let [answer
@@ -763,9 +770,9 @@
                     (let [first (get forms 0)
                           last (get forms (- n 1))]
                       (cond (and (load imports)
-                                 (not (definition? (subslice code (.lo last) (.hi last)))))
+                                 (not (definition? (sub code (.lo last) (.hi last)))))
                               (After (Leading :at (.lo last) :line (.line last) :column (.column last)))
-                            (definition? (subslice code (.lo first) (.hi first))) (Edit)
+                            (definition? (sub code (.lo first) (.hi first))) (Edit)
                             (= n 1) (Expression)
                             :else (Several (.lo first) (.hi first) n))))]
           (files/free-forms! a (mut forms))
@@ -773,17 +780,17 @@
 
 ;;; The first line of TEXT, a form as it was sent, as a sentence names it. Owned
 ;;; by A.
-(defn named-form [(a (dyn Allocator)) (text (slice u8))] (-> (slice u8))
+(defn named-form [(a (dyn Allocator)) (text String)] (-> String)
   (let [(mut end) 0]
     (loop (if (or (>= (load end) (len text))
                   (= (cast i64 (get text (load end))) 10))
               (break)
               (set! end (+ (load end) 1))))
-    (text3 a "`" (subslice text 0 (load end)) (if (< (load end) (len text)) " …`" "`"))))
+    (text3 a "`" (sub text 0 (load end)) (if (< (load end) (len text)) " …`" "`"))))
 
 ;;; Why code that is COUNT forms, the first of them TEXT and no definition, is
 ;;; refused. Owned by A.
-(defn several-why [(a (dyn Allocator)) (text (slice u8)) (count i64)] (-> (slice u8))
+(defn several-why [(a (dyn Allocator)) (text String) (count i64)] (-> String)
   (let [(mut why) (StrBuf::new a)
         named (named-form a text)]
     (push-str! (mut why) "live: an eval is definitions, which land together, or one expression, which runs. This one is ")
@@ -791,30 +798,30 @@
     (push-str! (mut why) " forms, and the first, ")
     (push-str! (mut why) named)
     (push-str! (mut why) ", is not a definition. Nothing of it was run or defined. Send each expression by itself, or several as one `(do …)`, and definitions in an eval of their own\n")
-    (alloc/free a named)
+    (String::free! a named)
     (finish! (mut why))))
 
 ;;; What the client of an edit that did not compile is told besides Coil's
 ;;; diagnostic, when that is about a form of CODE whose head names no kind of
 ;;; definition: it may be an expression. AT is the byte of CODE the diagnostic
 ;;; is at. "" when it is about anything else. Owned by A.
-(defn stray-why [(a (dyn Allocator)) (code (slice u8)) (at i64)] (-> (slice u8))
+(defn stray-why [(a (dyn Allocator)) (code String) (at i64)] (-> String)
   (match (files/read-forms a code)
     (files/Unreadable [message line column]
-      (do (alloc/free a message)
+      (do (String::free! a message)
           (text3 a "" "" "")))
     (files/Readable [read]
       (let [(mut forms) read
             (mut why) (StrBuf::new a)]
         (for [i 0 (len forms)]
           (let [f (get forms i)
-                text (subslice code (.lo f) (.hi f))]
+                text (sub code (.lo f) (.hi f))]
             (when (and (>= at (.lo f)) (and (< at (.hi f)) (not (definition? text))))
               (let [named (named-form a text)]
                 (push-str! (mut why) "live: ")
                 (push-str! (mut why) named)
                 (push-str! (mut why) " was sent with definitions, so it was taken as a call of a macro that defines something. If it is an expression to run, send it by itself, after the definitions. Nothing of this eval was defined\n")
-                (alloc/free a named)
+                (String::free! a named)
                 0)
               0)))
         (files/free-forms! a (mut forms))
@@ -826,13 +833,13 @@
 ;;; them is in CODE and OTHERS asks for something else. Owned by A.
 (defn defined-again [(s (ptr Server))
                      (a (dyn Allocator))
-                     (ns (slice u8))
-                     (code (slice u8))
+                     (ns String)
+                     (code String)
                      (run bool)
-                     (others bool)] (-> (slice u8))
+                     (others bool)] (-> String)
   (match (files/read-forms a code)
     (files/Unreadable [message line column]
-      (do (alloc/free a message)
+      (do (String::free! a message)
           (text3 a "" "" "")))
     (files/Readable [read]
       (let [(mut forms) read
@@ -842,7 +849,7 @@
         (for [i 0 (len forms)]
           (let [f (get forms i)
                 name (text3 a ns "." (.key f))]
-            (when (and (= (head-of (subslice code (.lo f) (.hi f))) "defn")
+            (when (and (= (head-of (sub code (.lo f) (.hi f))) "defn")
                        (and (jit/jit-env-defines? (field s session) env name)
                             (= run (!= (primitive/cast i64 (jit/jit-symbol-address (field s session) name)) 0))))
               (push-str! (mut names) (if (= (load count) 0) "`" ", `"))
@@ -850,7 +857,7 @@
               (push-str! (mut names) "`")
               (set! count (+ (load count) 1))
               0)
-            (alloc/free a name)))
+            (String::free! a name)))
         (when (and others (= (load count) (len forms)))
           (free! (mut names))
           (set! names (StrBuf::new a))
@@ -860,9 +867,9 @@
         (finish! (mut names))))))
 
 ;;; BEFORE, NAMES and AFTER, or "" when NAMES is, which is freed. Owned by A.
-(defn naming [(a (dyn Allocator)) (before (slice u8)) (names (slice u8)) (after (slice u8))] (-> (slice u8))
+(defn naming [(a (dyn Allocator)) (before String) (names String) (after String)] (-> String)
   (let [said (if (= (len names) 0) (text3 a "" "" "") (text3 a before names after))]
-    (alloc/free a names)
+    (String::free! a names)
     said))
 
 ;;; What the client of an edit of NS is told besides Coil's diagnostic, when Coil
@@ -870,7 +877,7 @@
 ;;; function the program has and CODE defines again: its cell was never published,
 ;;; as it holds such a function, and an edit that gives it another would publish
 ;;; both (live-coil-factory-bugs, round 71). "" when it is CODE's own mistake.
-(defn only-compiled-why [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8)) (code (slice u8))] (-> (slice u8))
+(defn only-compiled-why [(s (ptr Server)) (a (dyn Allocator)) (ns String) (code String)] (-> String)
   (naming a
           "live: the program has "
           (defined-again s a ns code false false)
@@ -881,7 +888,7 @@
 ;;; the functions the program has, and one of those CODE defines again may be what
 ;;; panicked, or ran on (research round 71). "" when it defines none again, or
 ;;; nothing else.
-(defn ran-as-it-was-why [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8)) (code (slice u8))] (-> (slice u8))
+(defn ran-as-it-was-why [(s (ptr Server)) (a (dyn Allocator)) (ns String) (code String)] (-> String)
   (naming a
           "live: what an edit computes at compile time runs the functions the program has, until the edit has landed. This one defines "
           (defined-again s a ns code true true)
@@ -897,7 +904,7 @@
 ;;; What the client of the edit of NS that Coil just refused is told besides its
 ;;; diagnostic (`stray-why`, `only-compiled-why`, `ran-as-it-was-why`): its code, CODE, begins at
 ;;; OFFSET in its submission.
-(defn stray-in-edit [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8)) (code (slice u8)) (offset i64)] (-> (slice u8))
+(defn stray-in-edit [(s (ptr Server)) (a (dyn Allocator)) (ns String) (code String) (offset i64)] (-> String)
   (cond (failed-computing? s) (ran-as-it-was-why s a ns code)
         (match (find (jit/jit-diagnostic (field s session)) "so it exists only while compiling and cannot run")
           (Some [_] true)
@@ -926,11 +933,11 @@
 (defstruct Running
   [(connection (ptr Connection))
    (code (ptr i8))
-   (id (slice u8))
-   (session (slice u8))
-   (ns (slice u8))
+   (id String)
+   (session String)
+   (ns String)
    ; the function the expression was compiled as
-   (name (slice u8))
+   (name String)
    ; what it writes its value to
    (out StrBuf)
    ; whether its client was answered already: it called a paused function
@@ -938,7 +945,7 @@
    ; its turn among the expressions that are to begin (`live.rt/expression-next!`)
    (turn i64)
    ; what it is called in what is said of it
-   (label (slice u8))
+   (label String)
    ; under `runs-lock`: whether its thread has begun, so `live.rt/interrupt!`
    ; finds it, and whether an interrupt came before that: it runs nothing
    (began bool)
@@ -970,7 +977,7 @@
                                  "live: the expression had run to its end as its interrupt came: all of it was done, and it answered "
                                  (str (load (field run out))) "\n")]
                   (interrupted! (.connection run) (.id run) (.session run) why)
-                  (alloc/free (alloc/malloc-allocator) why))
+                  (String::free! (alloc/malloc-allocator) why))
               :else
                 (answer! (.connection run) (.id run) (.session run) (.ns run) (str (load (field run out)))))))
     (ran! run)
@@ -985,7 +992,7 @@
 ;;; goes on and returns, what it answers is dropped (Jimmy, 2026-11-29).
 (defn stop-run :cc (cc/C) [(running (ptr i8)) (why (ptr u8)) (length i64)] (-> i64)
   (let [run (primitive/cast (ptr Running) running)]
-    (refuse! (.connection run) (.id run) (.session run) "paused" (slice::new why length))
+    (refuse! (.connection run) (.id run) (.session run) "paused" (cast String (slice::new why length)))
     (set! (.answered run) true)
     0))
 
@@ -1144,7 +1151,7 @@
 ;;; length): the program's own code a `comptime` runs, compiled code Coil does
 ;;; not poll, polls here at live's points (`live.rt/compile-poll!`).
 (defn cancel-poll :cc (cc/C) [(where (ptr u8)) (length i64)] (-> i64)
-  (jit/jit-cancel-poll! (slice::new where length)))
+  (jit/jit-cancel-poll! (cast String (slice::new where length))))
 
 ;;; 1 when the calling thread runs a compilation's code at compile time: it is
 ;;; in no region of the program, and needs none (`live.rt/compiling-here?`).
@@ -1155,11 +1162,11 @@
 ;;; code it ran at compile time ahead of it, when it said anything
 ;;; (`live.rt/compile-time-why`): Coil's own diagnostic says only that the
 ;;; code aborted, and live's reason is the client's to see. Owned by A.
-(defn with-compile-time-why [(a (dyn Allocator)) (text (slice u8))] (-> (slice u8))
+(defn with-compile-time-why [(a (dyn Allocator)) (text String)] (-> String)
   (text3 a (rt/compile-time-why) text ""))
 
 ;;; Answer the request ID `interrupted`, saying WHY.
-(defn interrupted! [(c (ptr Connection)) (id (slice u8)) (session (slice u8)) (why (slice u8))] (-> i64)
+(defn interrupted! [(c (ptr Connection)) (id String) (session String) (why String)] (-> i64)
   (let [a (alloc/malloc-allocator)
         (mut reply) (reply-to a id)]
     (reply-session! (mut reply) session)
@@ -1320,7 +1327,7 @@
     (load cancelled)))
 
 ;;; Answer the request ID that the session could not be made ready for (`ready?`).
-(defn unready! [(c (ptr Connection)) (id (slice u8)) (session (slice u8))] (-> i64)
+(defn unready! [(c (ptr Connection)) (id String) (session String)] (-> i64)
   (let [s (server)]
     (if (asker-cancelled? s)
         (interrupted! c id session
@@ -1341,7 +1348,7 @@
         (match (find text here)
           (None [] false)
           (Some [at]
-            (let [rest (subslice text (+ at (len here)) (len text))]
+            (let [rest (sub text (+ at (len here)) (len text))]
               (match (find rest "--> ")
                 (None [] false)
                 (Some [arrow]
@@ -1349,14 +1356,14 @@
                         (mut to) from]
                     (loop (if (or (>= (load to) (len rest)) (= (cast i64 (get rest (load to))) 10)) (break) (set! to (+ (load to) 1))))
                     ; a turn of a loop of the program's is live.rt's to look at
-                    (let [place (subslice rest from (load to))]
+                    (let [place (sub rest from (load to))]
                       (not (or (starts-with place "<bundled")
                                (starts-with place "<prelude")
                                (match (find place "/live.coil:") (Some [_] true) (None [] false))))))))))))))
 
 ;;; What to say of the session's last submission, which an interrupt stopped:
 ;;; Coil's diagnostic, or live's word when it compiled and did not land.
-(defn interrupted-why [(s (ptr Server))] (-> (slice u8))
+(defn interrupted-why [(s (ptr Server))] (-> String)
   (if (> (len (rt/compile-time-why)) 0)
       (rt/compile-time-why)
       (jit/jit-diagnostic (field s session))))
@@ -1389,9 +1396,9 @@
       (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))
       (leave-session! s))
     (free! (field run out))
-    (alloc/free a (.label run))
-    (alloc/free a (.id run))
-    (alloc/free a (.session run))
+    (String::free! a (.label run))
+    (String::free! a (.id run))
+    (String::free! a (.session run))
     (alloc/free [Running] a (slice::new run 1))
     0))
 
@@ -1414,8 +1421,8 @@
 ;;; list until a submission that carries them is accepted (`retired!`): one
 ;;; that fails, or is only checked, retires nothing. Called with the server's
 ;;; lock held.
-(defn retirements [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8))]
-  (-> (slice u8))
+(defn retirements [(s (ptr Server)) (a (dyn Allocator)) (ns String)]
+  (-> String)
   (let [(mut forms) (StrBuf::new a)]
     (for [i 0 (/ (len (.finished s)) 2)]
       (when (= (get (.finished s) (* i 2)) ns)
@@ -1428,15 +1435,15 @@
 ;;; Take the expressions that have run in the module NS off the list: a
 ;;; submission that carried their `retirements` was accepted. Called with the
 ;;; server's lock held.
-(defn retired! [(s (ptr Server)) (ns (slice u8))] (-> i64)
+(defn retired! [(s (ptr Server)) (ns String)] (-> i64)
   (let [(mut kept) 0]
     (for [i 0 (/ (len (.finished s)) 2)]
       (let [module (get (.finished s) (* i 2))
             name (get (.finished s) (+ (* i 2) 1))]
         (if (= module ns)
             (do
-              (alloc/free (alloc/malloc-allocator) module)
-              (alloc/free (alloc/malloc-allocator) name)
+              (String::free! (alloc/malloc-allocator) module)
+              (String::free! (alloc/malloc-allocator) name)
               0)
             (do
               (set! (mut (.finished s)) (load kept) module)
@@ -1478,7 +1485,7 @@
 ;;; the LINE and COLUMN its first character is at. A request that does not say
 ;;; has an empty FILE.
 (defstruct Origin
-  [(file (slice u8))
+  [(file String)
    (line i64)
    (column i64)])
 
@@ -1486,7 +1493,7 @@
 ;;; form someone wrote there, which Coil reports a mistake in at its place in
 ;;; the file (RULES.md 5).
 (defstruct Place
-  [(file (slice u8))
+  [(file String)
    (line i64)
    (column i64)
    (start i64)
@@ -1567,7 +1574,7 @@
 ;;; when it does not compile alone, and then `old-code` says why. Called with
 ;;; the server's lock held.
 ;;; TEXT as a string of Coil's, owned by A.
-(defn quoted-text [(a (dyn Allocator)) (text (slice u8))] (-> (slice u8))
+(defn quoted-text [(a (dyn Allocator)) (text String)] (-> String)
   (let [(mut out) (StrBuf::new a)]
     (push-quoted! (mut out) text)
     (finish! (mut out))))
@@ -1582,7 +1589,7 @@
 ;;; lands before it.
 (defsum First (Landed) (Refused) (Waits))
 
-(defn land-first! [(s (ptr Server)) (a (dyn Allocator)) (name (slice u8)) (whole bool)] (-> First)
+(defn land-first! [(s (ptr Server)) (a (dyn Allocator)) (name String) (whole bool)] (-> First)
   (let [(mut n) 0
         (mut landed) false
         (mut own) false]
@@ -1595,7 +1602,7 @@
             (let [last (.ordinary fix)]
               (when (.own fix) (set! own true) 0)
               (unless (and last whole)
-                (when (> (len (.old-code s)) 0) (alloc/free a (.old-code s)) 0)
+                (when (> (len (.old-code s)) 0) (String::free! a (.old-code s)) 0)
                 (set! (.old-code s) "")
                 (set! landed (land-fix! s a name (load n)))
                 0)
@@ -1605,11 +1612,11 @@
     (cond (load landed) (Landed)
           (or (load own) (.interrupted s)) (Refused)
           :else (do
-                  (when (> (len (.old-code s)) 0) (alloc/free a (.old-code s)) 0)
+                  (when (> (len (.old-code s)) 0) (String::free! a (.old-code s)) 0)
                   (set! (.old-code s) "")
                   (Waits)))))
 
-(defn land-fix! [(s (ptr Server)) (a (dyn Allocator)) (name (slice u8)) (n i64)] (-> bool)
+(defn land-fix! [(s (ptr Server)) (a (dyn Allocator)) (name String) (n i64)] (-> bool)
   (match (rt/fix-at name n)
     (None []
           (do
@@ -1641,17 +1648,17 @@
                   (push-str! (mut why) (jit/jit-diagnostic (field s session)))
                   (set! (.old-code s) (finish! (mut why)))
                   0))
-              (alloc/free a source)
-              (alloc/free a module)
-              (alloc/free a code)
-              (alloc/free a holder)
+              (String::free! a source)
+              (String::free! a module)
+              (String::free! a code)
+              (String::free! a holder)
               landed)))))
 
 ;;; Compile SOURCE, which live wrote, ahead of the edit this thread serves, which is
 ;;; sent again after it: ORDINARY as any edit, or else as one that lands without the
 ;;; program to itself. What it leaves to run once it has landed has run. Called with
 ;;; the session's lock held.
-(defn compile-ahead! [(s (ptr Server)) (a (dyn Allocator)) (source (slice u8)) (ordinary bool)] (-> i64)
+(defn compile-ahead! [(s (ptr Server)) (a (dyn Allocator)) (source String) (ordinary bool)] (-> i64)
   (let [; written by live, not where the edit is: its diagnostic names the
         ; submission
         (mut none) (ArrayList::new [Place] a)
@@ -1678,7 +1685,7 @@
     (rt/land! (= status 0))
     status))
 
-(defn send-ahead! [(s (ptr Server)) (a (dyn Allocator)) (source (slice u8)) (ordinary bool)] (-> i64)
+(defn send-ahead! [(s (ptr Server)) (a (dyn Allocator)) (source String) (ordinary bool)] (-> i64)
   (submitting! s)
   (let [status (loop
                  (let [status (if ordinary
@@ -1690,7 +1697,7 @@
 
 (defn compile-edit! [(s (ptr Server))
                      (a (dyn Allocator))
-                     (source (slice u8))
+                     (source String)
                      (places (ptr (ArrayList Place)))
                      (whole bool)]
   (-> i64)
@@ -1743,7 +1750,7 @@
 ;;; Compile SOURCE, an edit, once, as `compile-edit!` says.
 (defn submit-once! [(s (ptr Server))
                     (a (dyn Allocator))
-                    (source (slice u8))
+                    (source String)
                     (places (ptr (ArrayList Place)))
                     (whole bool)] (-> i64)
   (let [(mut status) 1
@@ -1777,7 +1784,7 @@
 ;;; compiles, and leaves the session's diagnostics saying why it does not.
 (defn check-edit! [(s (ptr Server))
                    (a (dyn Allocator))
-                   (source (slice u8))
+                   (source String)
                    (places (ptr (ArrayList Place)))]
   (-> i64)
   (place! s places)
@@ -1799,10 +1806,10 @@
 ;;; CODE is written. Called with the server's lock and the edits' turn held;
 ;;; answers with the lock held and the turn let go.
 (defn edit! [(c (ptr Connection))
-             (id (slice u8))
-             (session (slice u8))
-             (ns (slice u8))
-             (code (slice u8))
+             (id String)
+             (session String)
+             (ns String)
+             (code String)
              (origin Origin)
              ; whether this holds the edits' turn: an edit that lands ahead of
              ; one that waits does not
@@ -1869,10 +1876,10 @@
     (when (= status 0) (follow-edit! s a false) 0)
     (when (= status 0) (reclaim! s) 0)
     (free! (mut places))
-    (alloc/free a source)
-    (alloc/free a rest)
-    (alloc/free a body)
-    (alloc/free a retired)
+    (String::free! a source)
+    (String::free! a rest)
+    (String::free! a body)
+    (String::free! a retired)
     ; what an eval defines, no file says: the status says so at once
     (when (= status 0)
       (drifted! s a ns code)
@@ -1887,7 +1894,7 @@
           (= status 0)
             (let [all (with-warnings a (if (> (len (.followed s)) 0) (.followed s) report) warnings)]
               (answer! c id session ns (rt/with-stale-keys all))
-              (alloc/free a all)
+              (String::free! a all)
               0)
           refused (refuse! c id session "needs-migration" why)
           old-code (refuse! c id session "old-code-in-use" why)
@@ -1901,23 +1908,23 @@
             (do
               (when (> (len stray) 0) (note! c id session stray) 0)
               (refuse! c id session "does-not-compile" why)))
-    (alloc/free a stray)
-    (alloc/free a warnings)
-    (alloc/free a report)
-    (alloc/free a why)
+    (String::free! a stray)
+    (String::free! a warnings)
+    (String::free! a report)
+    (String::free! a why)
     ; an edit tried ahead of one that waits, which does more than define
     ; paused functions again, is not answered: it waits for its turn
     (if (and (.fixing s) (!= status 0) (= kind 2) (not cancelled)) 1 0)))
 
 ;;; The records WHOLE, a report that goes on from BEFORE (`live.rt/with-carried`),
 ;;; has after BEFORE's: what came after the edit.
-(defn report-after [(whole (slice u8)) (before (slice u8))] (-> (slice u8))
+(defn report-after [(whole String) (before String)] (-> String)
   (if (and (>= (len before) 2)
            (>= (len whole) (- (len before) 1))
-           (= (subslice whole 0 (- (len before) 1)) (subslice before 0 (- (len before) 1))))
-      (let [rest (subslice whole (- (len before) 1) (len whole))
+           (= (sub whole 0 (- (len before) 1)) (sub before 0 (- (len before) 1))))
+      (let [rest (sub whole (- (len before) 1) (len whole))
             from (if (and (> (len rest) 0) (= (get rest 0) 32)) 1 0)]
-        (text3 (alloc/malloc-allocator) "(" (subslice rest from (len rest)) ""))
+        (text3 (alloc/malloc-allocator) "(" (sub rest from (len rest)) ""))
       whole))
 
 ;;; What the session's last submission, which compiled, was warned of between its bytes FROM
@@ -1925,18 +1932,18 @@
 ;;; writes it, after its `warning: `. An edit compiles others of the program's functions
 ;;; again, and what is said of those was said before. SAID is the edit's own records, which
 ;;; have live's warnings already.
-(defn kept-warnings [(s (ptr Server)) (from i64) (to i64) (said (slice u8))] (-> (ArrayList (slice u8)))
-  (let [(mut out) (ArrayList::new [(slice u8)] (alloc/malloc-allocator))
+(defn kept-warnings [(s (ptr Server)) (from i64) (to i64) (said String)] (-> (ArrayList String))
+  (let [(mut out) (ArrayList::new [String] (alloc/malloc-allocator))
         session (field s session)]
     (for [d 0 (jit/jit-diagnostic-count session)]
       (let [at (jit/jit-diagnostic-offset session d)]
         (when (and (not (jit/jit-diagnostic-error? session d)) (and (>= at from) (< at to)))
           (let [whole (jit/jit-diagnostic-text session d)
-                text (if (starts-with whole "warning: ") (subslice whole 9 (len whole)) whole)
+                text (if (starts-with whole "warning: ") (sub whole 9 (len whole)) whole)
                 trimmed (if (and (> (len text) 0) (= (cast i64 (get text (- (len text) 1))) 10))
-                            (subslice text 0 (- (len text) 1))
+                            (sub text 0 (- (len text) 1))
                             text)
-                first (match (find trimmed "\n") (Some [end] (subslice trimmed 0 end)) (None [] trimmed))
+                first (match (find trimmed "\n") (Some [end] (sub trimmed 0 end)) (None [] trimmed))
                 (mut had) (match (find said first) (Some [_] true) (None [] false))]
             (for [i 0 (len out)] (when (= (get out i) trimmed) (set! had true) 0))
             (unless (load had) (push! (mut out) trimmed) 0)
@@ -1946,7 +1953,7 @@
 
 ;;; Add to OUT, a list of records being written, `(warning TEXT)` for each of
 ;;; `kept-warnings`.
-(defn push-warnings! [(out (ptr StrBuf)) (s (ptr Server)) (from i64) (to i64) (said (slice u8))] (-> i64)
+(defn push-warnings! [(out (ptr StrBuf)) (s (ptr Server)) (from i64) (to i64) (said String)] (-> i64)
   (let [(mut warnings) (kept-warnings s from to said)]
     (for [i 0 (len warnings)]
       (open-record! out "(warning ")
@@ -1956,7 +1963,7 @@
     0))
 
 ;;; The records of `push-warnings!`, as a list, or "" for none. Owned by A.
-(defn warnings-of [(s (ptr Server)) (a (dyn Allocator)) (from i64) (to i64) (said (slice u8))] (-> (slice u8))
+(defn warnings-of [(s (ptr Server)) (a (dyn Allocator)) (from i64) (to i64) (said String)] (-> String)
   (let [(mut out) (StrBuf::new a)]
     (push-str! (mut out) "(")
     (push-warnings! (mut out) s from to said)
@@ -1966,7 +1973,7 @@
 
 ;;; REPORT, an edit's records, with those of WARNINGS, a list of records as well, or "" for
 ;;; none. Owned by A.
-(defn with-warnings [(a (dyn Allocator)) (report (slice u8)) (warnings (slice u8))] (-> (slice u8))
+(defn with-warnings [(a (dyn Allocator)) (report String) (warnings String)] (-> String)
   (if (= (len warnings) 0)
       (text3 a report "" "")
       (let [(mut out) (StrBuf::new a)]
@@ -2052,7 +2059,7 @@
                       (if mine
                           (match (wait-for-program! s)
                             (rt/Had [] (do (set! reserved true) 0))
-                            (rt/Split [name] (do (alloc/free (alloc/malloc-allocator) name) (rt/no-split! true) 0))
+                            (rt/Split [name] (do (String::free! (alloc/malloc-allocator) name) (rt/no-split! true) 0))
                             (rt/GaveUp [] (do (given-up! s) (set! again false) 0)))
                           ; interrupted as it waited for the turn
                           (do (given-up! s) (set! again false) 0))
@@ -2061,7 +2068,7 @@
                       (unless (load again) (follow-failed! s a) 0)
                       0))
                 :else (do (follow-failed! s a) (set! again false) 0))
-          (alloc/free (alloc/malloc-allocator) said)
+          (String::free! (alloc/malloc-allocator) said)
           (unless (load again) (break)))))
     (when (load reserved) (rt/release-reserved!) 0)
     (when (load took) (give-turn! s) 0)
@@ -2076,7 +2083,7 @@
                 (copy (rt/compile-time-why))
                 (with-compile-time-why a (jit/jit-diagnostic (field s session))))]
     (rt/again-failed! why late)
-    (alloc/free a why)
+    (String::free! a why)
     (set! (.followed s) (copy (rt/last-report)))
     0))
 
@@ -2086,20 +2093,20 @@
 ;;; when it does more, and is to wait for its turn. Called with the server's
 ;;; lock held, and without the turn.
 (defn fix-ahead! [(c (ptr Connection))
-                  (id (slice u8))
-                  (session (slice u8))
-                  (ns (slice u8))
-                  (code (slice u8))
+                  (id String)
+                  (session String)
+                  (ns String)
+                  (code String)
                   (origin Origin)] (-> bool)
   (= (edit! c id session ns code origin false) 0))
 
 ;;; Start CODE, the address of a compiled expression, on a thread of its own,
 ;;; which replies to the request ID when it returns.
 (defn run! [(c (ptr Connection))
-            (id (slice u8))
-            (session (slice u8))
-            (ns (slice u8))
-            (name (slice u8))
+            (id String)
+            (session String)
+            (ns String)
+            (name String)
             (code (ptr i8))] (-> i64)
   (let [a (alloc/malloc-allocator)
         run
@@ -2154,15 +2161,15 @@
 ;;; the submission's, or "" for none. Called with the server's lock held.
 (defn compile-expression! [(s (ptr Server))
                            (a (dyn Allocator))
-                           (ns (slice u8))
-                           (imports (slice u8))
+                           (ns String)
+                           (imports String)
                            (imports-origin Origin)
-                           (retired (slice u8))
-                           (head (slice u8))
-                           (code (slice u8))
-                           (tail (slice u8))
+                           (retired String)
+                           (head String)
+                           (code String)
+                           (tail String)
                            (origin Origin)
-                           (entry (slice u8))] (-> Compiled)
+                           (entry String)] (-> Compiled)
   (let [(mut source) (StrBuf::new a)]
     (push-str! (mut source) "(module ")
     (push-str! (mut source) ns)
@@ -2213,7 +2220,7 @@
           (Compiled :status status :in-code (load in-code) :start start :end end))))))))
 
 ;;; The next expression's function name, owned by A.
-(defn expression-name! [(s (ptr Server)) (a (dyn Allocator))] (-> (slice u8))
+(defn expression-name! [(s (ptr Server)) (a (dyn Allocator))] (-> String)
   (set! (.expressions s) (+ (.expressions s) 1))
   (let [(mut name) (StrBuf::new a)]
     (push-str! (mut name) "live--expression-")
@@ -2221,16 +2228,16 @@
     (finish! (mut name))))
 
 ;;; TEXT with each FROM in it replaced by TO. Owned by A.
-(defn replaced [(a (dyn Allocator)) (text (slice u8)) (from (slice u8)) (to (slice u8))] (-> (slice u8))
+(defn replaced [(a (dyn Allocator)) (text String) (from String) (to String)] (-> String)
   (let [(mut out) (StrBuf::new a)
         (mut i) 0]
     (loop
       (when (>= (load i) (len text)) (break))
       (if (and (<= (+ (load i) (len from)) (len text))
-               (= (subslice text (load i) (+ (load i) (len from))) from))
+               (= (sub text (load i) (+ (load i) (len from))) from))
           (do (push-str! (mut out) to)
               (set! i (+ (load i) (len from))))
-          (do (push-str! (mut out) (subslice text (load i) (+ (load i) 1)))
+          (do (push-str! (mut out) (sub text (load i) (+ (load i) 1)))
               (set! i (+ (load i) 1)))))
     (finish! (mut out))))
 
@@ -2239,8 +2246,8 @@
 ;;; (`in 'NS.NAME': `). When an error of it is IN-CODE, in the expression's own
 ;;; code, that is why the value has no type, and live's own report that it has
 ;;; none, at what live wrote around it, is left out. Owned by A.
-(defn expression-diagnostic [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8)) (name (slice u8)) (in-code bool)]
-  (-> (slice u8))
+(defn expression-diagnostic [(s (ptr Server)) (a (dyn Allocator)) (ns String) (name String) (in-code bool)]
+  (-> String)
   (let [(mut text) (StrBuf::new a)
         (mut left-out) false
         wrapper (text3 a "in '" ns ".")
@@ -2260,18 +2267,18 @@
                          whole
                          "")]
       (free! (mut text))
-      (alloc/free a wrapper)
-      (alloc/free a whole)
+      (String::free! a wrapper)
+      (String::free! a whole)
       said)))
 
 ;;; Where the session put the expression NAME of the module NS, or null: it gives no
 ;;; code to what uses Code, which exists only while compiling
 ;;; (`no-code-why`).
-(defn expression-address [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8)) (name (slice u8))]
+(defn expression-address [(s (ptr Server)) (a (dyn Allocator)) (ns String) (name String)]
   (-> (ptr i8))
   (let [qualified (text3 a ns "." name)
         address (jit/jit-symbol-address (field s session) qualified)]
-    (alloc/free a qualified)
+    (String::free! a qualified)
     address))
 
 ;;; Why the session gave CODE, an expression of the module NS, no code, though it
@@ -2284,24 +2291,24 @@
 ;;; held.
 (defn no-code-why [(s (ptr Server))
                    (a (dyn Allocator))
-                   (ns (slice u8))
-                   (name (slice u8))
-                   (imports (slice u8))
+                   (ns String)
+                   (name String)
+                   (imports String)
                    (imports-origin Origin)
-                   (code (slice u8))
+                   (code String)
                    (origin Origin)
-                   (before (slice u8))
-                   (after (slice u8))
-                   (tail (slice u8))] (-> (slice u8))
+                   (before String)
+                   (after String)
+                   (tail String)] (-> String)
   (let [head (text3 a before name after)
         entry (text3 a "(live/reaching " name ")")
         compiled (compile-expression! s a ns imports imports-origin "" head code tail origin entry)]
-    (alloc/free a entry)
-    (alloc/free a head)
+    (String::free! a entry)
+    (String::free! a head)
     (let [whole (jit/jit-diagnostic (field s session))
           ; where it is, is the entry, which the client never wrote
           said (match (find whole "\n  -->")
-                 (Some [at] (subslice whole 0 at))
+                 (Some [at] (sub whole 0 at))
                  (None [] whole))
           reaches (text3 a "the entry reaches '" ns ".")
           itself (text3 a reaches name "', which")
@@ -2314,24 +2321,24 @@
           why (if unsaid
                   (text3 a "live: the compiler gave this expression no code, and does not say why, so it cannot run. This is a fault of live or of the compiler" "" "")
                   (replaced a once "the entry reaches" "the expression reaches"))]
-      (alloc/free a reaches)
-      (alloc/free a itself)
-      (alloc/free a once)
+      (String::free! a reaches)
+      (String::free! a itself)
+      (String::free! a once)
       why)))
 
 ;;; Refuse CODE, an expression of the module NS, which the session gave no code
 ;;; (`no-code-why`).
 (defn no-code! [(c (ptr Connection))
-                (id (slice u8))
-                (session (slice u8))
-                (ns (slice u8))
-                (imports (slice u8))
+                (id String)
+                (session String)
+                (ns String)
+                (imports String)
                 (imports-origin Origin)
-                (code (slice u8))
+                (code String)
                 (origin Origin)
-                (before (slice u8))
-                (after (slice u8))
-                (tail (slice u8))] (-> i64)
+                (before String)
+                (after String)
+                (tail String)] (-> i64)
   (let [s (server)
         a (alloc/malloc-allocator)
         name (expression-name! s a)
@@ -2339,14 +2346,14 @@
     (if (.interrupted s)
         (interrupted! c id session why)
         (refuse! c id session "does-not-compile" why))
-    (alloc/free a why)
-    (alloc/free a name)
+    (String::free! a why)
+    (String::free! a name)
     0))
 
 ;;; What follows an expression's code when it runs with the printer PRINTER:
 ;;; the list length it prints, PRINT-LENGTH, bound to `live--length`, and the
 ;;; printer. Owned by A.
-(defn printer-tail! [(a (dyn Allocator)) (print-length i64) (printer (slice u8))] (-> (slice u8))
+(defn printer-tail! [(a (dyn Allocator)) (print-length i64) (printer String)] (-> String)
   (let [(mut tail) (StrBuf::new a)]
     (push-str! (mut tail) "live--length ")
     (push-i64! (mut tail) print-length)
@@ -2358,15 +2365,15 @@
 ;;; `evaluate!`, once PRINTER, the source of the printer of CODE's value, is made:
 ;;; compile CODE with it, and run it.
 (defn evaluate-printed! [(c (ptr Connection))
-                         (id (slice u8))
-                         (session (slice u8))
-                         (ns (slice u8))
-                         (imports (slice u8))
+                         (id String)
+                         (session String)
+                         (ns String)
+                         (imports String)
                          (imports-origin Origin)
-                         (code (slice u8))
+                         (code String)
                          (origin Origin)
                          (print-length i64)
-                         (printer (slice u8))] (-> i64)
+                         (printer String)] (-> i64)
   (let [s (server)
         a (alloc/malloc-allocator)
         printed (expression-name! s a)
@@ -2375,11 +2382,11 @@
         head (text3 a into printed after-name)
         tail (printer-tail! a print-length printer)
         compiled (compile-expression! s a ns imports imports-origin "" head code tail origin "")]
-    (alloc/free a head)
+    (String::free! a head)
     (cond (and (!= (.status compiled) 0) (.interrupted s))
             (let [why (expression-diagnostic s a ns printed false)]
               (interrupted! c id session why)
-              (alloc/free a why)
+              (String::free! a why)
               0)
           (and (!= (.status compiled) 0) (.in-code compiled))
             ; what Coil finds only after the check, in the expression
@@ -2387,7 +2394,7 @@
             ; not compiled further: the expression's mistake
             (let [why (expression-diagnostic s a ns printed false)]
               (refuse! c id session "does-not-compile" why)
-              (alloc/free a why)
+              (String::free! a why)
               0)
           (!= (.status compiled) 0)
             ; it checked: what failed is past the check, in what live
@@ -2396,7 +2403,7 @@
             (let [why (text3 a "live: the expression checks, but compiling it to run, with the printer live made for its value, did not succeed:\n"
                              (jit/jit-diagnostic (field s session)) "")]
               (refuse! c id session "does-not-compile" why)
-              (alloc/free a why)
+              (String::free! a why)
               0)
           :else
             (let [runs (expression-address s a ns printed)]
@@ -2410,11 +2417,11 @@
                       (for [i 0 (len warnings)]
                         (let [said (text3 a "warning: " (get warnings i) "\n")]
                           (note! c id session said)
-                          (alloc/free a said)))
+                          (String::free! a said)))
                       (free! (mut warnings)))
                     (run! c id session ns printed runs)))))
-    (alloc/free a tail)
-    (alloc/free a printed)
+    (String::free! a tail)
+    (String::free! a printed)
     0))
 
 ;;; An expression: CODE is compiled in the module NS as a function of its own,
@@ -2428,12 +2435,12 @@
 ;;; Coil keeps a module's imports, so NS has them from then on, as the client
 ;;; is told. Called with the server's lock held.
 (defn evaluate! [(c (ptr Connection))
-                 (id (slice u8))
-                 (session (slice u8))
-                 (ns (slice u8))
-                 (imports (slice u8))
+                 (id String)
+                 (session String)
+                 (ns String)
+                 (imports String)
                  (imports-origin Origin)
-                 (code (slice u8))
+                 (code String)
                  (origin Origin)
                  (print-length i64)] (-> i64)
   (let [s (server)
@@ -2443,14 +2450,14 @@
         head (text3 a "(live/expression-printer " subject "")
         checked (do (forget-interrupted! s)
                     (compile-expression! s a ns imports imports-origin retired head code "" origin ""))]
-    (alloc/free a head)
+    (String::free! a head)
     (if (!= (.status checked) 0)
         (let [why (expression-diagnostic s a ns subject (.in-code checked))]
           ; its client interrupted it as it compiled
           (if (.interrupted s)
               (interrupted! c id session why)
               (refuse! c id session "does-not-compile" why))
-          (alloc/free a why)
+          (String::free! a why)
           0)
         (let [(mut printer) (StrBuf::new a)]
           (retired! s ns)
@@ -2459,7 +2466,7 @@
             (let [said (text3 a "live: the module " ns
                               " now has the imports this eval gave it, and keeps them (Coil keeps a module's imports); its files do not have them, so a restart, which builds from the files, does not\n")]
               (note! c id session said)
-              (alloc/free a said))
+              (String::free! a said))
             0)
           (push! (mut (.finished s)) (copy ns))
           (push! (mut (.finished s)) (copy subject))
@@ -2475,8 +2482,8 @@
                                      (str (load printer))))))
           (free! (mut printer))
           0))
-    (alloc/free a subject)
-    (alloc/free a retired)
+    (String::free! a subject)
+    (String::free! a retired)
     0))
 
 
@@ -2491,7 +2498,7 @@
 
 ;;; PATH as the file it names, absolute and with no links: two spellings of
 ;;; one file are one. None when there is no such file.
-(defn canonical [(a (dyn Allocator)) (path (slice u8))] (-> (Option (slice u8)))
+(defn canonical [(a (dyn Allocator)) (path String)] (-> (Option String))
   (let [(mut c) (bytes! a (+ (len path) 1))
         buffer (bytes! a 4096)]
     (mem/copy (data (load c)) (data path) (len path))
@@ -2509,20 +2516,20 @@
 ;;; forms of it that were sent and did not land, each as its text and Coil's
 ;;; diagnostic, alternately.
 (defstruct File
-  [(path (slice u8))
+  [(path String)
    (tracked files/Tracked)
-   (failed (ArrayList (slice u8)))
+   (failed (ArrayList String))
    ; the forms whose compile was cancelled by an interrupt, each as
    ; CANCEL-TEXTS texts: its text, Coil's diagnostic, "1" when it was
    ; cancelled with the rest of its sync (no one form was to blame), else "",
    ; and the names it depends on (`cancel-depends`). A sync does not send one
    ; again while the file has it as it is and nothing it depends on is sent,
    ; for it would run on again; it is said to be `cancelled` instead
-   (cancelled (ArrayList (slice u8)))
+   (cancelled (ArrayList String))
    ; what the last sync of the file found, for `.live/status`: a hash of the
    ; text it read (`text-hash`), and its records for the file, the server's
    (seen i64)
-   (status (slice u8))
+   (status String)
    ; a hash of the text the last sync that looked at the file read of it,
    ; whatever it made of it ("" for a file that is gone); 0 before the first.
    ; The watcher sends a file that says anything else (`watch-files`)
@@ -2531,7 +2538,7 @@
    ; file, as the records it said, and a hash of the text it took: an agent's
    ; hook that asks for the file after the watcher took its save is told what
    ; the save did, once. The server's; "" once told.
-   (took (slice u8))
+   (took String)
    (took-hash i64)])
 
 ;;; Learn the program's files from the state the session adopted: each as the
@@ -2567,8 +2574,8 @@
                                     (canonical a named)
                                     (let [f (jit/jit-env-namespace-file (field s session) env (.module t) a)
                                           at (if (> (len (.path f)) 0) (canonical a (.path f)) (None))]
-                                      (when (> (len (.path f)) 0) (alloc/free a (.path f)) 0)
-                                      (when (> (len (.diagnostic f)) 0) (alloc/free a (.diagnostic f)) 0)
+                                      (when (> (len (.path f)) 0) (String::free! a (.path f)) 0)
+                                      (when (> (len (.diagnostic f)) 0) (String::free! a (.diagnostic f)) 0)
                                       at))]
                       (match found
                         (None []
@@ -2579,13 +2586,13 @@
                             0))
                         (Some [at]
                           (do
-                            (alloc/free a (.path t))
+                            (String::free! a (.path t))
                             (set! (.path t) (copy at))
                             (push! (mut (.files s))
                                    (File :path at
                                          :tracked (load t)
-                                         :failed (ArrayList::new [(slice u8)] a)
-                                         :cancelled (ArrayList::new [(slice u8)] a)
+                                         :failed (ArrayList::new [String] a)
+                                         :cancelled (ArrayList::new [String] a)
                                          :seen (text-hash text)
                                          :status (copy "")
                                          :looked 0
@@ -2596,21 +2603,21 @@
     (jit/jit-env-release! (field s session) env)
     0))
 
-(defn file-at [(s (ptr Server)) (path (slice u8))] (-> i64)
+(defn file-at [(s (ptr Server)) (path String)] (-> i64)
   (let [(mut at) -1]
     (for [i 0 (len (.files s))]
       (when (= (.path (elem (mut (.files s)) i)) path) (set! at i) 0))
     (load at)))
 
 ;;; TEXT as a Coil string literal.
-(defn push-quoted! [(out (ptr StrBuf)) (text (slice u8))] (-> i64)
+(defn push-quoted! [(out (ptr StrBuf)) (text String)] (-> i64)
   (push-str! out "\"")
   (for [i 0 (len text)]
     (let [c (cast i64 (get text i))]
       (cond (= c 34) (push-str! out "\\\"")
             (= c 92) (push-str! out "\\\\")
             (= c 10) (push-str! out "\\n")
-            :else (push-str! out (subslice text i (+ i 1))))))
+            :else (push-str! out (sub text i (+ i 1))))))
   (push-str! out "\"")
   0)
 
@@ -2636,24 +2643,24 @@
 ;;; the edit because it did not compile, for the reason WHY; SENT that the
 ;;; edit being sent has it.
 (defstruct Migration
-  [(path (slice u8))
-   (name (slice u8))
-   (module (slice u8))
-   (text (slice u8))
+  [(path String)
+   (name String)
+   (module String)
+   (text String)
    (forms (ArrayList files/Form))
    (out bool)
-   (why (slice u8))
+   (why String)
    (sent bool)
    ; landed with an edit of this sync: a later edit of it does not send it
    (applied bool :default false)])
 
 ;;; Where migrations wait, beside the program: in the directory it runs in, as
 ;;; `.nrepl-port` is.
-(defn migrations-dir [] (-> (slice u8))
+(defn migrations-dir [] (-> String)
   ".live/migrations")
 
 ;;; Whether X comes before or at Y, byte by byte.
-(defn not-after? [(x (slice u8)) (y (slice u8))] (-> bool)
+(defn not-after? [(x String) (y String)] (-> bool)
   (let [n (if (< (len x) (len y)) (len x) (len y))
         (mut answer) (<= (len x) (len y))]
     (block :found
@@ -2667,7 +2674,7 @@
 ;;; One that does not read, or names no module, is said in REPORT and left
 ;;; where it is.
 (defn read-migrations! [(a (dyn Allocator)) (report (ptr StrBuf))] (-> (ArrayList Migration))
-  (let [(mut names) (ArrayList::new [(slice u8)] a)
+  (let [(mut names) (ArrayList::new [String] a)
         (mut out) (ArrayList::new [Migration] a)]
     (match (fs/Directory::open a (migrations-dir))
       (Err [_] 0)
@@ -2679,7 +2686,7 @@
                 (match entry
                   (Some [e]
                     (let [name (.name e)]
-                      (when (and (> (len name) 5) (= (subslice name (- (len name) 5) (len name)) ".coil"))
+                      (when (and (> (len name) 5) (= (sub name (- (len name) 5) (len name)) ".coil"))
                         (push! (mut names) (copy name))
                         0)
                       0))
@@ -2701,9 +2708,9 @@
       (let [name (get names i)
             relative (text3 a (migrations-dir) "/" name)
             path (match (canonical a relative) (Some [c] c) (None [] (copy relative)))]
-        (alloc/free a relative)
-        (match (fs/read-file a path)
-          (Err [_] (do (alloc/free a path) (alloc/free a name) 0))
+        (String::free! a relative)
+        (match (file-text a path)
+          (Err [_] (do (String::free! a path) (String::free! a name) 0))
           (Ok [text]
             (match (files/read-forms a text)
               (files/Unreadable [message line column]
@@ -2713,7 +2720,7 @@
                     (push-str! report " ") (push-i64! report column)
                     (push-str! report " ") (push-quoted! report message)
                     (push-str! report ")")
-                    (alloc/free a message) (alloc/free a text) (alloc/free a path) (alloc/free a name)
+                    (String::free! a message) (String::free! a text) (String::free! a path) (String::free! a name)
                     0))
               (files/Readable [read]
                 (let [(mut all) read
@@ -2729,7 +2736,7 @@
                           (push-quoted! report path)
                           (push-str! report ")")
                           (files/free-forms! a (mut all)) (free! (mut forms))
-                          (alloc/free a text) (alloc/free a path) (alloc/free a name)
+                          (String::free! a text) (String::free! a path) (String::free! a name)
                           0)
                       (do
                         ; the forms' keys are the forms list's now
@@ -2753,17 +2760,17 @@
       (match (fs/rename-file a (.path m) to)
         (Ok [_] 0)
         (Err [_] (panic "live.nrepl: a migration that landed could not be moved to .live/migrations/applied")))
-      (alloc/free a to))
-    (alloc/free a dir)
+      (String::free! a to))
+    (String::free! a dir)
     0))
 
 (defn migration-free! [(a (dyn Allocator)) (m (ptr Migration))] (-> i64)
   (files/free-forms! a (field m forms))
-  (alloc/free a (.path m))
-  (alloc/free a (.name m))
-  (alloc/free a (.module m))
-  (alloc/free a (.text m))
-  (when (> (len (.why m)) 0) (alloc/free a (.why m)) 0)
+  (String::free! a (.path m))
+  (String::free! a (.name m))
+  (String::free! a (.module m))
+  (String::free! a (.text m))
+  (when (> (len (.why m)) 0) (String::free! a (.why m)) 0)
   0)
 
 ;;; One file's part in a sync: its plan, and which of its touched forms and
@@ -2775,7 +2782,7 @@
    (out-deletes (ArrayList bool))
    ; for each delete left out for a diagnostic of its own, the diagnostic;
    ; "" for one left out with the rest of a submission that did not compile
-   (delete-whys (ArrayList (slice u8)))
+   (delete-whys (ArrayList String))
    ; for each touched form left out, whether it was left out with the rest of
    ; a submission that did not compile, with no diagnostic of its own
    (with-rest (ArrayList bool))
@@ -2801,8 +2808,8 @@
    (landed-deletes (ArrayList bool))])
 
 ;;; N empty diagnostics, one for each delete of a plan.
-(defn blank-whys [(a (dyn Allocator)) (n i64)] (-> (ArrayList (slice u8)))
-  (let [(mut out) (ArrayList::new [(slice u8)] a)]
+(defn blank-whys [(a (dyn Allocator)) (n i64)] (-> (ArrayList String))
+  (let [(mut out) (ArrayList::new [String] a)]
     (for [i 0 n] (push! (mut out) ""))
     (load out)))
 
@@ -2811,7 +2818,7 @@
   (free! (field p out))
   (free! (field p out-deletes))
   (for [i 0 (len (.delete-whys p))]
-    (when (> (len (get (.delete-whys p) i)) 0) (alloc/free a (get (.delete-whys p) i)) 0))
+    (when (> (len (get (.delete-whys p) i)) 0) (String::free! a (get (.delete-whys p) i)) 0))
   (free! (field p delete-whys))
   (free! (field p with-rest))
   (free! (field p after-others))
@@ -2836,7 +2843,7 @@
 ;;; Where in F's cancelled forms (`cancelled`, by CANCEL-TEXTS) the form whose
 ;;; text is TEXT is, when its compile was cancelled and F has it as it was
 ;;; then; -1 otherwise.
-(defn cancelled-at [(f (ptr File)) (text (slice u8))] (-> i64)
+(defn cancelled-at [(f (ptr File)) (text String)] (-> i64)
   (let [(mut at) -1
         n (/ (len (.cancelled f)) CANCEL-TEXTS)]
     (for [i 0 n]
@@ -2848,11 +2855,11 @@
 ;;; Forget the forms of F whose compile was cancelled: all of them when ALL,
 ;;; else those cancelled with the rest of their sync.
 (defn forget-file-cancels! [(a (dyn Allocator)) (f (ptr File)) (all bool)] (-> i64)
-  (let [(mut kept) (ArrayList::new [(slice u8)] a)
+  (let [(mut kept) (ArrayList::new [String] a)
         n (/ (len (.cancelled f)) CANCEL-TEXTS)]
     (for [i 0 n]
       (if (or all (= (get (.cancelled f) (+ (* CANCEL-TEXTS i) 2)) "1"))
-          (for [j 0 CANCEL-TEXTS] (alloc/free a (get (.cancelled f) (+ (* CANCEL-TEXTS i) j))))
+          (for [j 0 CANCEL-TEXTS] (String::free! a (get (.cancelled f) (+ (* CANCEL-TEXTS i) j))))
           (for [j 0 CANCEL-TEXTS] (push! (mut kept) (get (.cancelled f) (+ (* CANCEL-TEXTS i) j))))))
     (free! (field f cancelled))
     (set! (.cancelled f) (load kept))
@@ -2867,11 +2874,11 @@
     (for [i 0 n]
       (let [f (elem (mut (.files s)) (get (.cancel-batch s) (* 2 i)))
             was (get (.cancel-batch s) (+ (* 2 i) 1))]
-        (match (fs/read-file a (.path f))
+        (match (file-text a (.path f))
           (Err [_] (do (set! changed true) 0))
           (Ok [text]
               (do (when (!= (text-hash text) was) (set! changed true) 0)
-                  (alloc/free a text)
+                  (String::free! a text)
                   0)))))
     (when (or retry (load changed))
       (for [i 0 (len (.files s))]
@@ -2887,7 +2894,7 @@
 
 ;;; Push to OUT each name TEXT says, as it is defined: a qualified one without
 ;;; its module (`sh/area` is `area`), each followed by a space.
-(defn push-names! [(out (ptr StrBuf)) (text (slice u8))] (-> i64)
+(defn push-names! [(out (ptr StrBuf)) (text String)] (-> i64)
   (let [(mut from) 0
         (mut slash) -1]
     (for [i 0 (+ (len text) 1)]
@@ -2895,7 +2902,7 @@
           (do
             (let [start (if (>= (load slash) 0) (+ (load slash) 1) (load from))]
               (when (> i start)
-                (push-str! out (subslice text start i))
+                (push-str! out (sub text start i))
                 (push-str! out " ")
                 0))
             (set! from (+ i 1))
@@ -2906,15 +2913,15 @@
 
 ;;; The key of the definition of the sync's files (PARTS, read as TEXTS) that
 ;;; the place PLACE (`PATH:LINE:COLUMN`) is in, or "".
-(defn key-at [(s (ptr Server)) (parts (ptr (ArrayList Part))) (place (slice u8))] (-> (slice u8))
+(defn key-at [(s (ptr Server)) (parts (ptr (ArrayList Part))) (place String)] (-> String)
   (let [(mut last) -1
         (mut before) -1]
     (for [i 0 (len place)]
       (when (= (get place i) 58) (set! before (load last)) (set! last i) 0))
     (if (< (load before) 0)
         ""
-        (let [path (subslice place 0 (load before))
-              line (match (parse-int (subslice place (+ (load before) 1) (load last)))
+        (let [path (sub place 0 (load before))
+              line (match (parse-int (sub place (+ (load before) 1) (load last)))
                      (Some [n] n)
                      (None [] -1))
               (mut key) ""]
@@ -2934,7 +2941,7 @@
 ;;; cancelled. A sync that sends one of them sends the form again (research
 ;;; round 40): the function a `comptime` ran on may be what was fixed.
 (defn cancel-depends [(s (ptr Server)) (a (dyn Allocator)) (parts (ptr (ArrayList Part)))
-                      (text (slice u8)) (diag (slice u8))] (-> (slice u8))
+                      (text String) (diag String)] (-> String)
   (let [(mut out) (StrBuf::new a)
         marker "was running here when it was cancelled"
         arrow "--> "]
@@ -2945,7 +2952,7 @@
         (match (find (load rest) marker)
           (None [] (break))
           (Some [at]
-              (let [after (subslice (load rest) (+ at (len marker)) (len (load rest)))]
+              (let [after (sub (load rest) (+ at (len marker)) (len (load rest)))]
                 (set! rest after)
                 (match (find after arrow)
                   (None [] (break))
@@ -2955,7 +2962,7 @@
                         (loop (if (or (>= (load to) (len after)) (= (get after (load to)) 10))
                                   (break)
                                   (set! to (+ (load to) 1))))
-                        (let [key (key-at s parts (subslice after from (load to)))]
+                        (let [key (key-at s parts (sub after from (load to)))]
                           (when (> (len key) 0)
                             (push-str! (mut out) key)
                             (push-str! (mut out) " ")
@@ -2965,16 +2972,16 @@
 
 ;;; Whether DEPENDS and SENT, names each between spaces (SENT beginning with
 ;;; one), share a name.
-(defn shares-name? [(depends (slice u8)) (sent (slice u8))] (-> bool)
+(defn shares-name? [(depends String) (sent String)] (-> bool)
   (let [(mut from) 0
         (mut shared) false
         a (alloc/malloc-allocator)]
     (for [i 0 (len depends)]
       (when (= (get depends i) 32)
         (when (and (not (load shared)) (> i (load from)))
-          (let [wanted (text3 a " " (subslice depends (load from) i) " ")]
+          (let [wanted (text3 a " " (sub depends (load from) i) " ")]
             (match (find sent wanted) (Some [_] (set! shared true)) (None [] 0))
-            (alloc/free a wanted)
+            (String::free! a wanted)
             0))
         (set! from (+ i 1))
         0))
@@ -2990,8 +2997,8 @@
 (defn resend-cancelled-dependents! [(s (ptr Server))
                                     (a (dyn Allocator))
                                     (parts (ptr (ArrayList Part)))
-                                    (texts (ptr (ArrayList (slice u8))))
-                                    (whys (ptr (ArrayList (ArrayList (slice u8)))))] (-> i64)
+                                    (texts (ptr (ArrayList String)))
+                                    (whys (ptr (ArrayList (ArrayList String))))] (-> i64)
   (let [(mut sent) (StrBuf::new a)]
     (push-str! (mut sent) " ")
     (for [k 0 (len (load parts))]
@@ -3010,7 +3017,7 @@
             (for [i 0 (len (.touched (.plan part)))]
               (when (and (get (.out part) i) (get (.cancelled part) i))
                 (let [form (get (.forms (.plan part)) (get (.touched (.plan part)) i))
-                      at (cancelled-at f (subslice text (.lo form) (.hi form)))]
+                      at (cancelled-at f (sub text (.lo form) (.hi form)))]
                   (when (and (>= at 0) (not (.held s)) (shares-name? (get (.cancelled f) (+ at 3)) names))
                     (set! (field part after) i true)
                     0))
@@ -3023,15 +3030,15 @@
 ;;; cancelled, read from TEXT: one the file has as it was stays, and one it no
 ;;; longer has, or has changed, is forgotten. PARTS are the sync's files, for
 ;;; what each depends on (`cancel-depends`).
-(defn record-cancelled! [(s (ptr Server)) (a (dyn Allocator)) (f (ptr File)) (text (slice u8))
-                         (part (ptr Part)) (whys (ptr (ArrayList (slice u8))))
+(defn record-cancelled! [(s (ptr Server)) (a (dyn Allocator)) (f (ptr File)) (text String)
+                         (part (ptr Part)) (whys (ptr (ArrayList String)))
                          (parts (ptr (ArrayList Part)))] (-> i64)
-  (for [i 0 (len (.cancelled f))] (alloc/free a (get (.cancelled f) i)))
+  (for [i 0 (len (.cancelled f))] (String::free! a (get (.cancelled f) i)))
   (clear! (field f cancelled))
   (for [i 0 (len (.touched (.plan part)))]
     (when (and (get (.out part) i) (get (.cancelled part) i) (not (get (.late part) i)))
       (let [form (get (.forms (.plan part)) (get (.touched (.plan part)) i))
-            form-text (subslice text (.lo form) (.hi form))
+            form-text (sub text (.lo form) (.hi form))
             diag (get (load whys) i)]
         (push! (field f cancelled) (copy form-text))
         (push! (field f cancelled) (copy diag))
@@ -3043,7 +3050,7 @@
 ;;; The file FILE (its index in `files`), whose text is TEXT, was in a sync
 ;;; whose cancel no one form was to blame for: when it changes, the forms
 ;;; cancelled with the rest of that sync are sent again.
-(defn batch-file! [(s (ptr Server)) (file i64) (text (slice u8))] (-> i64)
+(defn batch-file! [(s (ptr Server)) (file i64) (text String)] (-> i64)
   (let [(mut known) false
         n (/ (len (.cancel-batch s)) 2)]
     (for [i 0 n]
@@ -3054,58 +3061,58 @@
       0)
     0))
 
-(defn record-failed! [(a (dyn Allocator)) (f (ptr File)) (text (slice u8))
-                      (part (ptr Part)) (whys (ptr (ArrayList (slice u8))))] (-> i64)
-  (for [i 0 (len (.failed f))] (alloc/free a (get (.failed f) i)))
+(defn record-failed! [(a (dyn Allocator)) (f (ptr File)) (text String)
+                      (part (ptr Part)) (whys (ptr (ArrayList String)))] (-> i64)
+  (for [i 0 (len (.failed f))] (String::free! a (get (.failed f) i)))
   (clear! (field f failed))
   (for [i 0 (len (.touched (.plan part)))]
     (when (get (.out part) i)
       (let [form (get (.forms (.plan part)) (get (.touched (.plan part)) i))]
-        (push! (field f failed) (copy (subslice text (.lo form) (.hi form))))
+        (push! (field f failed) (copy (sub text (.lo form) (.hi form))))
         (push! (field f failed) (copy (get (load whys) i))))
       0))
   0)
 
 ;;; Begin a record of OUT, a list being written, with TEXT: after a space when
 ;;; another record is before it.
-(defn open-record! [(out (ptr StrBuf)) (text (slice u8))] (-> i64)
+(defn open-record! [(out (ptr StrBuf)) (text String)] (-> i64)
   (when (> (len (str (load out))) 1) (push-str! out " ") 0)
   (push-str! out text)
   0)
 
 ;;; The records of LIST, the text of a list of records as an edit's report is
 ;;; (`live/last-report`), among those OUT holds.
-(defn push-records! [(out (ptr StrBuf)) (list (slice u8))] (-> i64)
+(defn push-records! [(out (ptr StrBuf)) (list String)] (-> i64)
   (if (and (>= (len list) 2)
            (= (cast i64 (get list 0)) 40)
            (= (cast i64 (get list (- (len list) 1))) 41))
-      (when (> (len list) 2) (open-record! out (subslice list 1 (- (len list) 1))) 0)
+      (when (> (len list) 2) (open-record! out (sub list 1 (- (len list) 1))) 0)
       (panic "live.nrepl: an edit's report is not a list"))
   0)
 
 ;;; Coil's diagnostic WHY is now why the touched form FORM of the part PART
 ;;; did not land.
 (defn set-why! [(a (dyn Allocator))
-                (whys (ptr (ArrayList (ArrayList (slice u8)))))
+                (whys (ptr (ArrayList (ArrayList String))))
                 (part i64)
                 (form i64)
-                (why (slice u8))] (-> i64)
+                (why String)] (-> i64)
   (let [w (elem whys part)
         old (get (load w) form)]
-    (when (> (len old) 0) (alloc/free a old) 0)
+    (when (> (len old) 0) (String::free! a old) 0)
     (set! w form (copy why))
     0))
 
 
 ;;; Whether MODULE is a module the program has a file of.
-(defn tracked-module? [(s (ptr Server)) (module (slice u8))] (-> bool)
+(defn tracked-module? [(s (ptr Server)) (module String)] (-> bool)
   (let [(mut found) false]
     (for [i 0 (len (.files s))]
       (when (= (.module (.tracked (elem (mut (.files s)) i))) module) (set! found true) 0))
     (load found)))
 
 ;;; Whether PATH, as a file of the program, is followed already.
-(defn tracked-path? [(s (ptr Server)) (path (slice u8))] (-> bool)
+(defn tracked-path? [(s (ptr Server)) (path String)] (-> bool)
   (>= (file-at s path) 0))
 
 ;;; The file at PATH, of the module MODULE, joins the program's files with
@@ -3114,27 +3121,27 @@
 (defn adopt-file! [(s (ptr Server))
                    (a (dyn Allocator))
                    (parts (ptr (ArrayList Part)))
-                   (texts (ptr (ArrayList (slice u8))))
-                   (whys (ptr (ArrayList (ArrayList (slice u8)))))
-                   (path (slice u8))
-                   (module (slice u8))] (-> i64)
+                   (texts (ptr (ArrayList String)))
+                   (whys (ptr (ArrayList (ArrayList String))))
+                   (path String)
+                   (module String)] (-> i64)
   (match (canonical a path)
     (None [] 0)
     (Some [at]
       (if (tracked-path? s at)
-          (do (alloc/free a at) 0)
+          (do (String::free! a at) 0)
           (let [baseline (text3 a "(module " module ")")]
             (match (files/tracked-new a at baseline)
-              (Err [_] (do (alloc/free a at) 0))
+              (Err [_] (do (String::free! a at) 0))
               (Ok [t]
-                (match (fs/read-file a at)
-                  (Err [_] (do (alloc/free a at) 0))
+                (match (file-text a at)
+                  (Err [_] (do (String::free! a at) 0))
                   (Ok [text]
                     (do
                       (push! (mut (.files s))
                              (File :path at :tracked t
-                                   :failed (ArrayList::new [(slice u8)] a)
-                                   :cancelled (ArrayList::new [(slice u8)] a)
+                                   :failed (ArrayList::new [String] a)
+                                   :cancelled (ArrayList::new [String] a)
                                    :seen 0 :status (copy "")
                                    ; this sync sends what it read here
                                    :looked (text-hash text)
@@ -3145,7 +3152,7 @@
                             (let [(mut out) (ArrayList::new [bool] a)
                                   (mut out-deletes) (ArrayList::new [bool] a)
                                   (mut with-rest) (ArrayList::new [bool] a)
-                                  (mut why) (ArrayList::new [(slice u8)] a)]
+                                  (mut why) (ArrayList::new [String] a)]
                               (for [x 0 (len (.touched p))]
                                 (let [twice (get (.twice p) (get (.touched p) x))]
                                   ; a form the file writes twice is not sent
@@ -3169,11 +3176,11 @@
                               0))
                           ; it reads as the module it is when the loader found it
                           ; so: anything else is said by the sync of its importer
-                          (files/NotRead [m l c] (do (alloc/free a m) (alloc/free a text) 0))
-                          (files/ModuleChanged [was now] (do (alloc/free a now) (alloc/free a text) 0))
-                          (files/NoModule [] (do (alloc/free a text) 0))))
+                          (files/NotRead [m l c] (do (String::free! a m) (String::free! a text) 0))
+                          (files/ModuleChanged [was now] (do (String::free! a now) (String::free! a text) 0))
+                          (files/NoModule [] (do (String::free! a text) 0))))
                       0)))))
-            (alloc/free a baseline)
+            (String::free! a baseline)
             0)))))
 
 ;;; A save that imports a module the program has no file of brings that
@@ -3188,14 +3195,14 @@
 (defn adopt-new-modules! [(s (ptr Server))
                           (a (dyn Allocator))
                           (parts (ptr (ArrayList Part)))
-                          (texts (ptr (ArrayList (slice u8))))
-                          (whys (ptr (ArrayList (ArrayList (slice u8)))))] (-> i64)
+                          (texts (ptr (ArrayList String)))
+                          (whys (ptr (ArrayList (ArrayList String))))] (-> i64)
   (let [env (jit/jit-env-current (field s session))
         (mut k) 0]
     ; the parts this adds are looked at too: a new module's own new imports
     (loop
       (when (>= (load k) (len (load parts))) (break))
-      (let [(mut wanted) (ArrayList::new [(slice u8)] a)]
+      (let [(mut wanted) (ArrayList::new [String] a)]
         (let [plan (field (elem parts (load k)) plan)]
           (for [i 0 (len (.touched plan))]
             (let [f (get (.forms plan) (get (.touched plan) i))]
@@ -3215,10 +3222,10 @@
                 (when (and (not (.library found)) (> (len (.path found)) 0))
                   (adopt-file! s a parts texts whys (.path found) name)
                   0)
-                (when (> (len (.path found)) 0) (alloc/free a (.path found)) 0)
-                (when (> (len (.diagnostic found)) 0) (alloc/free a (.diagnostic found)) 0)
+                (when (> (len (.path found)) 0) (String::free! a (.path found)) 0)
+                (when (> (len (.diagnostic found)) 0) (String::free! a (.diagnostic found)) 0)
                 0))
-            (alloc/free a name)))
+            (String::free! a name)))
         (free! (mut wanted))
         (set! k (+ (load k) 1))))
     (jit/jit-env-release! (field s session) env)
@@ -3230,8 +3237,8 @@
 (defn order-parts! [(s (ptr Server))
                     (a (dyn Allocator))
                     (parts (ptr (ArrayList Part)))
-                    (texts (ptr (ArrayList (slice u8))))
-                    (whys (ptr (ArrayList (ArrayList (slice u8)))))] (-> i64)
+                    (texts (ptr (ArrayList String)))
+                    (whys (ptr (ArrayList (ArrayList String))))] (-> i64)
   (let [n (len (load parts))
         (mut placed) (ArrayList::new [bool] a)
         (mut order) (ArrayList::new [i64] a)]
@@ -3259,8 +3266,8 @@
         (set! (mut placed) (load next) true)
         (push! (mut order) (load next))))
     (let [(mut p2) (ArrayList::new [Part] a)
-          (mut t2) (ArrayList::new [(slice u8)] a)
-          (mut w2) (ArrayList::new [(ArrayList (slice u8))] a)]
+          (mut t2) (ArrayList::new [String] a)
+          (mut w2) (ArrayList::new [(ArrayList String)] a)]
       (for [k 0 n]
         (let [i (get order k)]
           (push! (mut p2) (get (load parts) i))
@@ -3282,14 +3289,14 @@
 ;;; CODE, an edit of the module NS sent as forms, has landed: each definition
 ;;; of it is drift until a file says it (an import, and a migration, which
 ;;; describes a change and is no definition, are not).
-(defn drifted! [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8)) (code (slice u8))] (-> i64)
+(defn drifted! [(s (ptr Server)) (a (dyn Allocator)) (ns String) (code String)] (-> i64)
   (match (files/read-forms a code)
-    (files/Unreadable [message line column] (do (alloc/free a message) 0))
+    (files/Unreadable [message line column] (do (String::free! a message) 0))
     (files/Readable [read]
       (let [(mut forms) read]
         (for [i 0 (len forms)]
           (let [f (get forms i)
-                text (subslice code (.lo f) (.hi f))
+                text (sub code (.lo f) (.hi f))
                 definition (match (.kind f)
                              (files/Named [] true)
                              (files/Impl [] true)
@@ -3300,7 +3307,7 @@
             ; round 34). What an eval gave the program of it is gone: it is
             ; not drift (research round 52)
             (when (starts-with text "(live/delete ")
-              (let [name (trim (subslice text (len "(live/delete ") (- (len text) 1)))]
+              (let [name (trim (sub text (len "(live/delete ") (- (len text) 1)))]
                 (undrift! s a ns name)
                 (for [k 0 (len (.files s))]
                   (let [file (elem (mut (.files s)) k)]
@@ -3318,16 +3325,16 @@
 
 ;;; The definition KEY of MODULE is a file's again, or the program no longer has
 ;;; it: it is not drift.
-(defn undrift! [(s (ptr Server)) (a (dyn Allocator)) (module (slice u8)) (key (slice u8))] (-> i64)
+(defn undrift! [(s (ptr Server)) (a (dyn Allocator)) (module String) (key String)] (-> i64)
   (let [(mut k) 0]
     (loop
       (when (>= (load k) (len (.drift s))) (break))
       (let [d (get (.drift s) (load k))]
         (if (and (= (.module d) module) (= (.key d) key))
             (let [last (- (len (.drift s)) 1)]
-              (alloc/free a (.module d))
-              (alloc/free a (.key d))
-              (alloc/free a (.text d))
+              (String::free! a (.module d))
+              (String::free! a (.key d))
+              (String::free! a (.text d))
               (set! (mut (.drift s)) (load k) (get (.drift s) last))
               (pop! (mut (.drift s)))
               0)
@@ -3358,20 +3365,20 @@
           (let [f (elem (mut (.files s)) i)]
             (when (and (not (load taken)) (= (.module (.tracked f)) (.module d)))
               (when (files/has-text? (field f tracked) (.text d)) (set! taken true) 0)
-              (match (fs/read-file a (.path f))
+              (match (file-text a (.path f))
                 (Err [_] 0)
                 (Ok [text]
                   (do
                     (match (files/read-forms a text)
-                      (files/Unreadable [message line column] (do (alloc/free a message) 0))
+                      (files/Unreadable [message line column] (do (String::free! a message) 0))
                       (files/Readable [read]
                         (let [(mut forms) read]
                           (for [j 0 (len forms)]
                             (let [g (get forms j)]
-                              (when (= (subslice text (.lo g) (.hi g)) (.text d)) (set! said true) 0)))
+                              (when (= (sub text (.lo g) (.hi g)) (.text d)) (set! said true) 0)))
                           (files/free-forms! a (mut forms))
                           0)))
-                    (alloc/free a text)
+                    (String::free! a text)
                     0)))
               0)))
         (cond (load taken) (do (undrift! s a (.module d) (.key d)) 0)
@@ -3394,7 +3401,7 @@
 ;;; file as it is from one about an earlier save; and which tells the watcher
 ;;; that a file is not what the last sync read. It decides when the program is
 ;;; sent its files, and nothing about what of them to send.
-(defn text-hash [(text (slice u8))] (-> i64)
+(defn text-hash [(text String)] (-> i64)
   (let [(mut h) (primitive/cast i64 -3750763034362895579)]
     (for [i 0 (len text)]
       (set! h (primitive/imul (primitive/ixor (load h) (cast i64 (get text i)))
@@ -3405,7 +3412,7 @@
 
 ;;; Where the program says what it lacks of its files, beside `.nrepl-port`:
 ;;; read by `coil check` with the live profile (`live.check`).
-(defn status-path [] (-> (slice u8))
+(defn status-path [] (-> String)
   ".live/status")
 
 ;;; Write `.live/status`: the program's process, then for each file the save
@@ -3448,7 +3455,7 @@
                   (Ok [_] 0)
                   (Err [_] (eprintln "live: .live/status could not be written") 0)))
         (Err [_] (eprintln "live: .live/status could not be written") 0))
-      (alloc/free a temporary))
+      (String::free! a temporary))
     (free! (mut out))
     0))
 
@@ -3490,13 +3497,13 @@
 ;;; at the end says. Answers what was done, as a list of records (`sync`'s
 ;;; reply). Called with the edits' turn and the
 ;;; server's lock held; answers with the lock held and the turn let go.
-(defn converge! [(s (ptr Server)) (a (dyn Allocator)) (only (slice u8)) (whole bool) (retry bool)] (-> (slice u8))
+(defn converge! [(s (ptr Server)) (a (dyn Allocator)) (only String) (whole bool) (retry bool)] (-> String)
   (let [(mut report) (StrBuf::new a)
         ; whether what WHOLE sends did not land, and the files are held again
         (mut unlanded) false
         (mut parts) (ArrayList::new [Part] a)
-        (mut texts) (ArrayList::new [(slice u8)] a)
-        (mut whys) (ArrayList::new [(ArrayList (slice u8))] a)
+        (mut texts) (ArrayList::new [String] a)
+        (mut whys) (ArrayList::new [(ArrayList String)] a)
         (mut migrations) (ArrayList::new [Migration] a)
         ; why what was left of the submission did not compile, when no one
         ; form of it was to blame: its category and Coil's diagnostic, said
@@ -3537,7 +3544,7 @@
                   (push-str! (mut report) ")")
                   (set! wanted -2)
                   0)
-                (alloc/free a at)
+                (String::free! a at)
                 0))))
     (when (and (.held s) (>= (load wanted) 0))
       (let [f (elem (mut (.files s)) (load wanted))]
@@ -3551,7 +3558,7 @@
       (for [i 0 (len (.files s))]
         (when (or (< (load wanted) 0) (= i (load wanted)))
           (let [f (elem (mut (.files s)) i)]
-            (match (fs/read-file a (.path f))
+            (match (file-text a (.path f))
               (Err [_] (do (set! (.looked f) (text-hash ""))
                            (open-record! (mut report) "(gone ") (push-quoted! (mut report) (.path f))
                            (push-str! (mut report) ")") 0))
@@ -3565,32 +3572,32 @@
                         (push-str! (mut report) " ") (push-i64! (mut report) column)
                         (push-str! (mut report) " ") (push-quoted! (mut report) message)
                         (push-str! (mut report) ")")
-                        (alloc/free a message) (alloc/free a text) 0))
+                        (String::free! a message) (String::free! a text) 0))
                   (files/ModuleChanged [was now]
                     (do (open-record! (mut report) "(module-changed ")
                         (push-quoted! (mut report) (.path f))
                         (push-str! (mut report) " ") (push-quoted! (mut report) was)
                         (push-str! (mut report) " ") (push-quoted! (mut report) now)
                         (push-str! (mut report) ")")
-                        (alloc/free a now) (alloc/free a text) 0))
+                        (String::free! a now) (String::free! a text) 0))
                   (files/NoModule []
                     (do (open-record! (mut report) "(no-module ")
                         (push-quoted! (mut report) (.path f))
                         (push-str! (mut report) ")")
-                        (alloc/free a text) 0))
+                        (String::free! a text) 0))
                   (files/Planned [plan]
                     (let [(mut out) (ArrayList::new [bool] a)
                           (mut out-deletes) (ArrayList::new [bool] a)
                           (mut with-rest) (ArrayList::new [bool] a)
                           (mut cancelled) (ArrayList::new [bool] a)
                           (mut batch) (ArrayList::new [bool] a)
-                          (mut why) (ArrayList::new [(slice u8)] a)]
+                          (mut why) (ArrayList::new [String] a)]
                       (for [k 0 (len (.touched plan))]
                         (let [form (get (.forms plan) (get (.touched plan) k))
                               twice (get (.twice plan) (get (.touched plan) k))
                               ; a form whose compile was cancelled, as the
                               ; file has it still: Coil's diagnostic of it
-                              at (cancelled-at f (subslice text (.lo form) (.hi form)))
+                              at (cancelled-at f (sub text (.lo form) (.hi form)))
                               again (if (>= at 0) (get (.cancelled f) (+ at 1)) "")]
                           ; a form the file writes twice is not sent, nor one
                           ; that would run on again
@@ -3644,7 +3651,7 @@
               (mut places) (ArrayList::new [Place] a)
               (mut items) (ArrayList::new [Item] a)
               ; the modules whose expressions this submission retires
-              (mut retiring) (ArrayList::new [(slice u8)] a)]
+              (mut retiring) (ArrayList::new [String] a)]
           (for [k 0 (len parts)]
             (let [part (elem (mut parts) k)
                   f (elem (mut (.files s)) (.file part))
@@ -3666,12 +3673,12 @@
                   ; defines again (`live/files-say`)
                   (push-str! (mut source) "(live/files-say)\n")
                   (push-str! (mut source) retired)
-                  (alloc/free a retired)
+                  (String::free! a retired)
                   (for [i 0 (len (.touched (.plan part)))]
                     (when (not (get (.out part) i))
                       (let [form (get (.forms (.plan part)) (get (.touched (.plan part)) i))
                             start (len (str (load source)))]
-                        (push-str! (mut source) (subslice text (.lo form) (.hi form)))
+                        (push-str! (mut source) (sub text (.lo form) (.hi form)))
                         (push! (mut items) (Item :file k :form i :delete -1 :migration -1 :start start
                                                  :end (len (str (load source)))))
                         (push! (mut places) (Place :file (.path f) :line (.line form)
@@ -3692,7 +3699,7 @@
                               (for [i 0 (len (.forms mig))]
                                 (let [form (get (.forms mig) i)
                                       at (len (str (load source)))]
-                                  (push-str! (mut source) (subslice (.text mig) (.lo form) (.hi form)))
+                                  (push-str! (mut source) (sub (.text mig) (.lo form) (.hi form)))
                                   (push! (mut places) (Place :file (.path mig) :line (.line form)
                                                              :column (.column form) :start at
                                                              :end (len (str (load source)))))
@@ -3780,7 +3787,7 @@
                         (push-warnings! (mut report) s (.start (get items 0)) (.end (get items (- (len items) 1)))
                                         (rt/last-report))
                         0)
-                      (alloc/free a (load edit-said))
+                      (String::free! a (load edit-said))
                       (set! edit-said (copy (rt/last-report)))
                       (for [k 0 (len parts)]
                         (let [part (elem (mut parts) k)
@@ -3847,10 +3854,10 @@
                       ; what a sync of every file took, for a hook that asks
                       ; about one of them after it
                       (let [said (str (load report))
-                            records (subslice said (load landed-from) (len said))]
+                            records (sub said (load landed-from) (len said))]
                         (for [t 0 (len took)]
                           (let [f (elem (mut (.files s)) (.file (elem (mut parts) (get took t))))]
-                            (alloc/free a (.took f))
+                            (String::free! a (.took f))
                             (if (= (len only) 0)
                                 (do (set! (.took f) (copy records))
                                     (set! (.took-hash f) (text-hash (get texts (get took t))))
@@ -3918,7 +3925,7 @@
                                             0)
                                           (let [why (with-compile-time-why a (jit/jit-diagnostic-text (field s session) d))]
                                             (set-why! a (mut whys) (.file item) (.form item) why)
-                                            (alloc/free a why))
+                                            (String::free! a why))
                                           0)
                                         (do
                                           (when (not (get (.out-deletes part) (.delete item)))
@@ -3927,7 +3934,7 @@
                                             0)
                                           (set! (field part out-deletes) (.delete item) true)
                                           (let [old (get (.delete-whys part) (.delete item))]
-                                            (when (> (len old) 0) (alloc/free a old) 0)
+                                            (when (> (len old) 0) (String::free! a old) 0)
                                             (set! (field part delete-whys) (.delete item)
                                                   (copy (jit/jit-diagnostic-text (field s session) d))))
                                           0))))
@@ -4033,7 +4040,7 @@
         (when (> (len (.followed s)) 0)
           (push-records! (mut report) (report-after (.followed s) before))
           0)
-        (alloc/free (alloc/malloc-allocator) before))
+        (String::free! (alloc/malloc-allocator) before))
       0)
     ; what an earlier edit of the sync landed was left out of the later ones
     ; only: it landed
@@ -4087,7 +4094,7 @@
               (push-str! (mut st) " ")
               (push-quoted! (mut st) (.key form))
               (push-str! (mut st) ")")))
-          (alloc/free a (.status f))
+          (String::free! a (.status f))
           (set! (.status f) (finish! (mut st)))
           (set! (.seen f) (text-hash text)))
         (for [i 0 (len (.touched (.plan part)))]
@@ -4166,10 +4173,10 @@
             (push-quoted! (mut report) (.key form))
             (push-str! (mut report) ")")))
         (part-free! a part)
-        (alloc/free a text)
+        (String::free! a text)
         (let [w (elem (mut whys) k)]
           (for [i 0 (len (load w))]
-            (when (> (len (get (load w) i)) 0) (alloc/free a (get (load w) i)) 0))
+            (when (> (len (get (load w) i)) 0) (String::free! a (get (load w) i)) 0))
           (free! w))))
     (when (> (len (load rejected-kind)) 0)
       (open-record! (mut report) "(rejected ")
@@ -4191,14 +4198,14 @@
             (push-str! (mut why) ". What the files change is compiled with it as the program has it, and what live builds again of it is built from what the eval said, so the diagnostic may be about that. Say it in the files as the program should have it, or send it from the files")
             (let [text (finish! (mut why))]
               (push-quoted! (mut report) text)
-              (alloc/free a text)))
+              (String::free! a text)))
           (push-quoted! (mut report) (load rejected-why)))
       (push-str! (mut report) ")")
-      (alloc/free a (load rejected-why))
+      (String::free! a (load rejected-why))
       0)
     (let [said (str (load rest))]
       (when (> (len said) 0)
-        (open-record! (mut report) (subslice said (if (= (cast i64 (get said 0)) 32) 1 0) (len said)))
+        (open-record! (mut report) (sub said (if (= (cast i64 (get said 0)) 32) 1 0) (len said)))
         0))
     (free! (mut rest)))
     ; a hook that asks about a file whose save a sync of every file (the
@@ -4210,7 +4217,7 @@
           (open-record! (mut report) "(taken-earlier ")
           (push-quoted! (mut report) (.took f))
           (push-str! (mut report) ")")
-          (alloc/free a (.took f))
+          (String::free! a (.took f))
           (set! (.took f) (copy ""))
           0)
         0))
@@ -4218,7 +4225,7 @@
     ; the constants still behind what computes them
     (let [owed (rt/owed-records)]
       (push-records! (mut report) owed)
-      (alloc/free a owed))
+      (String::free! a owed))
     ; what runs that no file says, and then all of it in `.live/status`,
     ; while the migrations that wait are still here to say
     (report-drift! s a (mut report))
@@ -4234,7 +4241,7 @@
             (push-quoted! (mut waiting) (.why mig))
             (push-str! (mut waiting) ")")
             0)))
-      (alloc/free a (.waiting s))
+      (String::free! a (.waiting s))
       (set! (.waiting s) (finish! (mut waiting))))
     ; what was to land whole did not: the files are held again, and say so
     (when (load unlanded)
@@ -4296,7 +4303,7 @@
         ; `converge!` lets go of the turn
         (let [report (converge! s a (.file request) false (asks-retry? request))]
           (answer! c (.id request) (.session request) (.module s) report)
-          (alloc/free a report)
+          (String::free! a report)
           0))
     (leave-session! s)))))
 
@@ -4344,7 +4351,7 @@
           ; what they say does not land whole
           (let [report (converge! s a "" true (asks-retry? request))]
             (answer! c (.id request) (.session request) (.module s) report)
-            (alloc/free a report)
+            (String::free! a report)
             0)))
     (leave-session! s)))))
 
@@ -4360,7 +4367,7 @@
               (set! at (+ (load at) 1))
               (break)))
     (when (and (<= (+ (load at) 8) (len code))
-               (= (subslice code (load at) (+ (load at) 8)) "(module "))
+               (= (sub code (load at) (+ (load at) 8)) "(module "))
       (let [(mut end) (+ (load at) 8)
             (mut nested) false]
         (loop (if (or (>= (load end) (len code)) (= (get code (load end)) 41))
@@ -4368,10 +4375,10 @@
                   (do (when (= (get code (load end)) 40) (set! nested true) 0)
                       (set! end (+ (load end) 1)))))
         (when (and (< (load end) (len code)) (not (load nested)))
-          (let [name (trim (subslice code (+ (load at) 8) (load end)))]
+          (let [name (trim (sub code (+ (load at) 8) (load end)))]
             (when (> (len name) 0)
               (set! (.ns request) name)
-              (set! (.code request) (subslice code (+ (load end) 1) (len code)))
+              (set! (.code request) (sub code (+ (load end) 1) (len code)))
               0))
           0))
       0)
@@ -4428,7 +4435,7 @@
 ;;; `eval!` with the edits' turn taken when EDITS (CODE is a definition).
 (defn eval-held! [(c (ptr Connection))
                   (request (ptr Request))
-                  (ns (slice u8))
+                  (ns String)
                   (origin Origin)
                   (a (dyn Allocator))
                   (sent Sent)
@@ -4455,14 +4462,14 @@
                   code (.code request)]
               (match sent
                 (After [l]
-                  (evaluate! c id session ns (subslice code 0 (.at l)) origin
-                             (subslice code (.at l) (len code))
+                  (evaluate! c id session ns (sub code 0 (.at l)) origin
+                             (sub code (.at l) (len code))
                              (origin-at origin (.line l) (.column l))
                              print-length))
                 (Several [lo hi count]
-                  (let [why (several-why a (subslice code lo hi) count)]
+                  (let [why (several-why a (sub code lo hi) count)]
                     (refuse! c id session "not-implemented" why)
-                    (alloc/free a why)
+                    (String::free! a why)
                     0))
                 (_ (evaluate! c id session ns "" origin code origin print-length)))))
     (leave-session! s)))
@@ -4500,10 +4507,10 @@
           status
             (if (not needed)
                 0
-                (let [(mut list) (ArrayList::new [(slice u8)] a)]
-                  (push! (mut list) (slice::new keys keys-length))
-                  (rt/undefer! (slice::new module module-length) (slice::new keys keys-length))
-                  (let [status (compile-left! s a (slice::new module module-length) (mut list))]
+                (let [(mut list) (ArrayList::new [String] a)]
+                  (push! (mut list) (cast String (slice::new keys keys-length)))
+                  (rt/undefer! (cast String (slice::new module module-length)) (cast String (slice::new keys keys-length)))
+                  (let [status (compile-left! s a (cast String (slice::new module module-length)) (mut list))]
                     (free! (mut list))
                     status)))]
       (leave-session! s)
@@ -4519,7 +4526,7 @@
 
 ;;; The submission that compiles the functions of NS left for later whose KEYS are
 ;;; given. Called with the session's lock held.
-(defn left-source [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8)) (keys (ptr (ArrayList (slice u8))))] (-> (slice u8))
+(defn left-source [(s (ptr Server)) (a (dyn Allocator)) (ns String) (keys (ptr (ArrayList String)))] (-> String)
   (let [(mut text) (StrBuf::new a)
         retired (retirements s a ns)]
     (push-str! (mut text) "(module ")
@@ -4531,13 +4538,13 @@
         (push-str! (mut text) "(live/deferred ")
         (push-str! (mut text) quoted)
         (push-str! (mut text) ")\n")
-        (alloc/free a quoted)))
-    (alloc/free a retired)
+        (String::free! a quoted)))
+    (String::free! a retired)
     (finish! (mut text))))
 
 ;;; Compile the functions of NS left for later whose KEYS are given. Called with the
 ;;; session's lock held, which it lets go of to wait for the program.
-(defn compile-left! [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8)) (keys (ptr (ArrayList (slice u8))))] (-> i64)
+(defn compile-left! [(s (ptr Server)) (a (dyn Allocator)) (ns String) (keys (ptr (ArrayList String)))] (-> i64)
   (if (not (ready? s))
       1
       (let [text (left-source s a ns keys)
@@ -4550,10 +4557,10 @@
                        status))]
         (say-left! s a ns status)
         (free! (mut places))
-        (alloc/free a text)
+        (String::free! a text)
         status)))
 
-(defn say-left! [(s (ptr Server)) (a (dyn Allocator)) (ns (slice u8)) (status i64)] (-> i64)
+(defn say-left! [(s (ptr Server)) (a (dyn Allocator)) (ns String) (status i64)] (-> i64)
   (if (= status 0)
       (do
         (retired! s ns)
@@ -4569,8 +4576,8 @@
 ;;; (`live.rt/compile-first?`), which is then sent again. Called with the session's
 ;;; lock held. False when some of it could not be compiled.
 (defn compile-all-left! [(s (ptr Server)) (a (dyn Allocator))] (-> bool)
-  (let [(mut keys) (ArrayList::new [(slice u8)] a)
-        (mut ns) ""
+  (let [(mut keys) (ArrayList::new [String] a)
+        (mut ns) (: "" String)
         (mut ok) true]
     (loop
       (if (or (not (load ok)) (= (rt/take-deferred! (mut ns) (mut keys) (later-batch)) 0))
@@ -4582,7 +4589,7 @@
                            (rt/lands-left! before)
                            status))]
             (say-left! s a (load ns) status)
-            (alloc/free a text)
+            (String::free! a text)
             (when (!= status 0)
               ; left as it was, for its callers
               (for [i 0 (len keys)] (rt/defer! (load ns) (get keys i)))
@@ -4602,8 +4609,8 @@
 (defn compile-later [(argument (ptr i8))] (-> (ptr i8))
   (let [a (alloc/malloc-allocator)
         s (server)
-        (mut keys) (ArrayList::new [(slice u8)] a)
-        (mut ns) ""]
+        (mut keys) (ArrayList::new [String] a)
+        (mut ns) (: "" String)]
     (loop
       (rt/await-deferred!)
       ; what is left is taken only with the session, so that whoever has it has
@@ -4635,7 +4642,7 @@
         (panic "live.nrepl: the thread that follows the program's files could not be started"))))
 
 ;;; How long the file at PATH is; -1 when it cannot be opened.
-(defn file-size [(a (dyn Allocator)) (path (slice u8))] (-> i64)
+(defn file-size [(a (dyn Allocator)) (path String)] (-> i64)
   (match (fs/open-file a path fs/O_RDONLY 0)
     (Err [_] -1)
     (Ok [opened]
@@ -4662,7 +4669,7 @@
         (let [why (copy (.unavailable s))]
           (leave-session! s)
           (eprintln "live: the program's files are not followed: {}" why)
-          (alloc/free a why))
+          (String::free! a why))
         (loop
           (time/sleep pause)
           (let [now (file-size a path)
@@ -4696,7 +4703,7 @@
           (let [report (converge! s a "" false false)]
             (leave-session! s)
             (when (!= report "()") (eprintln "live: sync {}" report) 0)
-            (alloc/free a report)
+            (String::free! a report)
             0))))
 
 ;;; Follow the program's files: whenever one of them reads the same on two
@@ -4714,8 +4721,8 @@
         ; for each file: where it is, what it read on the last look and the
         ; hash of that, whether it read otherwise on the look before, and
         ; whether the last sync read something else
-        (mut paths) (ArrayList::new [(slice u8)] a)
-        (mut seen) (ArrayList::new [(slice u8)] a)
+        (mut paths) (ArrayList::new [String] a)
+        (mut seen) (ArrayList::new [String] a)
         (mut hashes) (ArrayList::new [i64] a)
         (mut settling) (ArrayList::new [bool] a)
         (mut unsent) (ArrayList::new [bool] a)
@@ -4736,22 +4743,22 @@
           (push! (mut paths) (copy (.path (elem (mut (.files s)) i)))))
         (leave-session! s)
         (for [i 0 n]
-          (let [now (match (fs/read-file a (get paths i)) (Ok [t] t) (Err [_] (copy "")))]
+          (let [now (match (file-text a (get paths i)) (Ok [t] t) (Err [_] (copy "")))]
             (if (= now (get seen i))
                 (do
-                  (alloc/free a now)
+                  (String::free! a now)
                   ; read the same twice: it is saved
                   (when (or (get settling i) (get unsent i)) (set! due true) 0)
                   (set! (mut settling) i false)
                   0)
                 (do
-                  (alloc/free a (get seen i))
+                  (String::free! a (get seen i))
                   (set! (mut seen) i now)
                   (set! (mut hashes) i (text-hash now))
                   (set! (mut settling) i true)
                   0))))
         (for [i n (len (load paths))]
-          (let [now (match (fs/read-file a (get paths i)) (Ok [t] t) (Err [_] (copy "")))]
+          (let [now (match (file-text a (get paths i)) (Ok [t] t) (Err [_] (copy "")))]
             (push! (mut seen) now)
             (push! (mut hashes) (text-hash now))
             (push! (mut settling) false)
@@ -4765,7 +4772,7 @@
 (defn describe! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
   (let [a (alloc/malloc-allocator)
         (mut reply) (reply-to a (.id request))
-        (mut ops) (primitive/zeroed (array (slice u8) 8))]
+        (mut ops) (primitive/zeroed (array String 8))]
     (set! (primitive/index (mut ops) 0) "clone")
     (set! (primitive/index (mut ops) 1) "close")
     (set! (primitive/index (mut ops) 2) "describe")
@@ -4775,7 +4782,7 @@
     (set! (primitive/index (mut ops) 6) "land")
     (set! (primitive/index (mut ops) 7) "interrupt")
     (reply-ops! (mut reply)
-                (slice::new (primitive/cast (ptr (slice u8)) (mut ops)) 8))
+                (slice::new (primitive/cast (ptr String) (mut ops)) 8))
     (reply-session! (mut reply) (.session request))
     (reply-status! (mut reply) "done")
     (let [bytes (reply-finish! (mut reply))]
@@ -4795,7 +4802,7 @@
       (alloc/free a bytes)
       0)))
 
-(defn done! [(c (ptr Connection)) (request (ptr Request)) (status (slice u8))]
+(defn done! [(c (ptr Connection)) (request (ptr Request)) (status String)]
   (-> i64)
   (let [a (alloc/malloc-allocator)
         (mut reply) (reply-to a (.id request))]
@@ -4827,7 +4834,7 @@
             (let [a (alloc/malloc-allocator)
                   why (text3 a "live: `retry` is \"1\" or \"true\" to send again what was cancelled, and \"0\", \"false\" or nothing not to: it is \"" (.retry request) "\" here, so nothing was done")]
               (refuse! c (.id request) (.session request) "not-implemented" why)
-              (alloc/free a why)
+              (String::free! a why)
               0)
           (= op "eval") (eval-request! c request)
           (= op "describe") (describe! c request)
@@ -4918,14 +4925,14 @@
 
 (defn request-free! [(request Request)] (-> i64)
   (let [a (alloc/malloc-allocator)]
-    (alloc/free a (.id request))
-    (alloc/free a (.session request))
-    (alloc/free a (.op request))
-    (alloc/free a (.code request))
-    (alloc/free a (.ns request))
-    (alloc/free a (.file request))
-    (alloc/free a (.interrupt-id request))
-    (alloc/free a (.retry request))
+    (String::free! a (.id request))
+    (String::free! a (.session request))
+    (String::free! a (.op request))
+    (String::free! a (.code request))
+    (String::free! a (.ns request))
+    (String::free! a (.file request))
+    (String::free! a (.interrupt-id request))
+    (String::free! a (.retry request))
     0))
 
 ;;; Take the request AT out of C's waiting requests; those after it move up.
@@ -5016,13 +5023,13 @@
 ;;; follows its files (`watch-files`) unless `LIVE_WATCH` is 0. Says the port
 ;;; on standard error. MODULE is the module forms are sent to when a request
 ;;; names none.
-(defn start-default! [(module (slice u8))] (-> i64)
+(defn start-default! [(module String)] (-> i64)
   (let [a (alloc/malloc-allocator)
         port (match (os/get-env a "LIVE_NREPL_PORT")
                (Ok [found]
                    (match found
                      (Some [text]
-                           (match (parse-int (.bytes text))
+                           (match (parse-int (os/OwnedString::slice text))
                              (Some [n] (if (and (>= n 0) (<= n 65535))
                                            n
                                            (panic "live: LIVE_NREPL_PORT is not a port")))
@@ -5044,7 +5051,7 @@
 ;;; the port, or -1 with the reason on standard error. A program serves once:
 ;;; a second start answers the port the first bound, wherever it asked. The
 ;;; server follows the program's files (`watch-files`) when `LIVE_WATCH` is 1.
-(defn start! [(host (slice u8)) (port i64) (module (slice u8))] (-> i64)
+(defn start! [(host String) (port i64) (module String)] (-> i64)
   (if (> (.bound (server)) 0)
       (.bound (server))
       (let [bound (serve! host port module)]
@@ -5059,8 +5066,8 @@
     (Ok [found]
         (match found
           (Some [text]
-                (cond (= (.bytes text) "-1") -1
-                      :else (match (parse-int (.bytes text))
+                (cond (= (os/OwnedString::slice text) "-1") -1
+                      :else (match (parse-int (os/OwnedString::slice text))
                               (Some [n] (if (>= n 0)
                                             n
                                             (panic "live: LIVE_PRINT_LENGTH is a number, 0 or more, or -1 for all")))
@@ -5074,13 +5081,13 @@
   (match (os/get-env (alloc/malloc-allocator) "LIVE_WATCH")
     (Ok [found]
         (match found
-          (Some [text] (cond (= (.bytes text) "1") 1
-                             (= (.bytes text) "0") 0
+          (Some [text] (cond (= (os/OwnedString::slice text) "1") 1
+                             (= (os/OwnedString::slice text) "0") 0
                              :else (panic "live: LIVE_WATCH is 1 or 0")))
           (None [] -1)))
     (Err [_] (panic "live: LIVE_WATCH could not be read"))))
 
-(defn serve! [(host (slice u8)) (port i64) (module (slice u8))] (-> i64)
+(defn serve! [(host String) (port i64) (module String)] (-> i64)
   (let [s (server)
         a (alloc/malloc-allocator)]
     (set! (.module s) module)
@@ -5108,7 +5115,7 @@
              (: 0 i32))
           (do (pthread_detach (.handle worker)) 0)
           (panic "live.nrepl: the thread that compiles what edits leave for later could not be started")))
-    (set! (.finished s) (ArrayList::new [(slice u8)] a))
+    (set! (.finished s) (ArrayList::new [String] a))
     (set! (.drift s) (ArrayList::new [Drift] a))
     (set! (.waiting s) (copy ""))
     (set! (.print-length s) (print-length-setting))

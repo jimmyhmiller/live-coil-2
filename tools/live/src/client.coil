@@ -25,31 +25,31 @@
 ;;; What a request was answered: its value, its error and category when it was
 ;;; refused, its statuses, and what was said before it was done.
 (defstruct Reply
-  [(value (slice u8))
-   (err (slice u8))
-   (ex (slice u8))
-   (status (ArrayList (slice u8)))
-   (notes (slice u8))])
+  [(value String)
+   (err String)
+   (ex String)
+   (status (ArrayList String))
+   (notes String)])
 
 (defsum Asked
   (Answered [(reply Reply)])
   ;; nothing answered at the port, or it stopped answering: why
-  (Unreachable [(why (slice u8))]))
+  (Unreachable [(why String)]))
 
 ; ---- bencode ---------------------------------------------------------------------
 
-(defn push-string! [(out (ptr StrBuf)) (text (slice u8))] (-> i64)
+(defn push-string! [(out (ptr StrBuf)) (text String)] (-> i64)
   (push-i64! out (len text))
   (push-str! out ":")
   (push-str! out text)
   0)
 
 ;;; One request: KEYS and VALUES alternately in KV, keys in sorted order.
-(defn encode [(a (dyn Allocator)) (kv (slice (slice u8)))] (-> (slice u8))
+(defn encode [(a (dyn Allocator)) (kv (slice String))] (-> String)
   (encode-with-integers a kv []))
 
 ;;; Whether the byte string X sorts before Y.
-(defn before? [(x (slice u8)) (y (slice u8))] (-> bool)
+(defn before? [(x String) (y String)] (-> bool)
   (block :order
     (for [i 0 (if (< (len x) (len y)) (len x) (len y))]
       (let [p (cast i64 (get x i))
@@ -60,8 +60,8 @@
 ;;; One request: the string entries of KV and the integer entries of INTS, each
 ;;; keys and values alternately with keys in sorted order, and an integer's
 ;;; value its decimal text (`-1`, `20`), which the caller has checked.
-(defn encode-with-integers [(a (dyn Allocator)) (kv (slice (slice u8))) (ints (slice (slice u8)))]
-  (-> (slice u8))
+(defn encode-with-integers [(a (dyn Allocator)) (kv (slice String)) (ints (slice String))]
+  (-> String)
   (let [(mut out) (StrBuf::new a)
         (mut i) 0
         (mut j) 0]
@@ -86,7 +86,7 @@
 (const INCOMPLETE -2)
 (const MALFORMED -1)
 
-(defn decimal [(input (slice u8)) (cursor (ptr i64))] (-> i64)
+(defn decimal [(input String) (cursor (ptr i64))] (-> i64)
   (let [(mut n) 0
         (mut digits) 0]
     (loop
@@ -98,7 +98,7 @@
         (store! cursor (+ (load cursor) 1))))
     (if (= (load digits) 0) -1 (load n))))
 
-(defn decode-string [(input (slice u8)) (cursor (ptr i64))] (-> (slice u8))
+(defn decode-string [(input String) (cursor (ptr i64))] (-> String)
   (let [n (decimal input cursor)]
     (cond (< n 0) (do (store! cursor (if (>= (load cursor) (len input)) INCOMPLETE MALFORMED)) "")
           (>= (load cursor) (len input)) (do (store! cursor INCOMPLETE) "")
@@ -106,11 +106,11 @@
           (> (+ (load cursor) 1 n) (len input)) (do (store! cursor INCOMPLETE) "")
           :else (let [start (+ (load cursor) 1)]
                   (store! cursor (+ start n))
-                  (subslice input start (+ start n))))))
+                  (sub input start (+ start n))))))
 
 ;;; Move CURSOR past the value at it; when the value is a list of strings, add
 ;;; them to INTO (when it is not null).
-(defn skip [(input (slice u8)) (cursor (ptr i64)) (into (ptr (ArrayList (slice u8))))] (-> i64)
+(defn skip [(input String) (cursor (ptr i64)) (into (ptr (ArrayList String)))] (-> i64)
   (if (>= (load cursor) (len input))
       (do (store! cursor INCOMPLETE) 0)
       (let [head (cast i64 (get input (load cursor)))]
@@ -143,7 +143,7 @@
                           (let [item (decode-string input cursor)]
                             (when (>= (load cursor) 0) (push! into item) 0)
                             0)
-                          (skip input cursor (primitive/cast (ptr (ArrayList (slice u8))) 0))))
+                          (skip input cursor (primitive/cast (ptr (ArrayList String)) 0))))
                     (when (< (load cursor) 0) (break)))
                   0)
               :else (do (store! cursor MALFORMED) 0)))))
@@ -152,18 +152,18 @@
 ;;; does not hold a whole one yet, -1 when it is not bencode), with its id,
 ;;; value, err, ex and statuses. The strings are views of INPUT.
 (defstruct Message
-  [(id (slice u8))
-   (value (slice u8))
-   (err (slice u8))
-   (ex (slice u8))
-   (status (ArrayList (slice u8)))])
+  [(id String)
+   (value String)
+   (err String)
+   (ex String)
+   (status (ArrayList String))])
 
-(defn decode [(a (dyn Allocator)) (input (slice u8)) (out (ptr Message))] (-> i64)
+(defn decode [(a (dyn Allocator)) (input String) (out (ptr Message))] (-> i64)
   (if (or (= (len input) 0) (!= (cast i64 (get input 0)) 100))
       (if (= (len input) 0) 0 -1)
       (let [(mut cursor) 1]
         (store! out (Message :id "" :value "" :err "" :ex ""
-                             :status (ArrayList::new [(slice u8)] a)))
+                             :status (ArrayList::new [String] a)))
         (block :done
           (loop
             (when (>= (load cursor) (len input)) (break :done 0))
@@ -186,12 +186,12 @@
                     (skip input (mut cursor)
                           (if (= key "status")
                               (field out status)
-                              (primitive/cast (ptr (ArrayList (slice u8))) 0))))
+                              (primitive/cast (ptr (ArrayList String)) 0))))
                 (when (< (load cursor) 0)
                   (break :done (if (= (load cursor) INCOMPLETE) 0 -1))))))
           0))))
 
-(defn copy [(a (dyn Allocator)) (text (slice u8))] (-> (slice u8))
+(defn copy [(a (dyn Allocator)) (text String)] (-> String)
   (let [(mut out) (StrBuf::new a)]
     (push-str! (mut out) text)
     (finish! (mut out))))
@@ -200,15 +200,15 @@
 ;;; alternately, keys sorted, with an `id`), and wait for its answer. SECONDS
 ;;; is how long it may take; an edit that waits for the program's threads can
 ;;; take long.
-(defn ask [(a (dyn Allocator)) (port i64) (kv (slice (slice u8))) (id (slice u8))] (-> Asked)
+(defn ask [(a (dyn Allocator)) (port i64) (kv (slice String)) (id String)] (-> Asked)
   (ask-with-integers a port kv [] id))
 
 ;;; `ask`, with integer entries INTS as well (`encode-with-integers`).
 (defn ask-with-integers [(a (dyn Allocator))
                          (port i64)
-                         (kv (slice (slice u8)))
-                         (ints (slice (slice u8)))
-                         (id (slice u8))] (-> Asked)
+                         (kv (slice String))
+                         (ints (slice String))
+                         (id String)] (-> Asked)
   (let [(mut connection) (primitive/zeroed socket/TcpConnection)]
     (match (socket/TcpConnection::connect a (mut connection) "127.0.0.1" port)
       (Err [_] (Unreachable (copy a "nothing answers at the port .nrepl-port names: the program is not running")))
@@ -222,7 +222,7 @@
                                                 (- (len request) (load sent)))
               (Ok [n] (set! sent (+ (load sent) n)))
               (Err [_] (break))))
-          (alloc/free a request)
+          (String::free! a request)
           (let [(mut buffer) (StrBuf::new a)
                 (mut notes) (StrBuf::new a)
                 chunk (match (alloc/alloc-bytes a 65536 1)
@@ -239,7 +239,7 @@
                           (do
                             (when (= n 0)
                               (break :answer (Unreachable (copy a "the program closed the connection before it answered"))))
-                            (push-str! (mut buffer) (subslice chunk 0 n))
+                            (push-bytes! (mut buffer) (subslice chunk 0 n))
                             ; every whole reply received so far
                             (loop
                               (let [(mut m) (primitive/zeroed Message)
@@ -256,7 +256,7 @@
                                             (push-str! (mut notes) (.err m))
                                             0)
                                           (when (and (= (.id m) id) (load done))
-                                            (let [(mut status) (ArrayList::new [(slice u8)] a)]
+                                            (let [(mut status) (ArrayList::new [String] a)]
                                               (for [i 0 (len (.status m))]
                                                 (push! (mut status) (copy a (get (.status m) i))))
                                               (break :answer
@@ -267,11 +267,11 @@
                                                                       :notes (copy a (str (load notes))))))))
                                           (free! (mut (.status m)))
                                           ; drop the reply: what follows it moves to the front
-                                          (let [rest (copy a (subslice text took (len text)))]
+                                          (let [rest (copy a (sub text took (len text)))]
                                             (free! (mut buffer))
                                             (set! buffer (StrBuf::new a))
                                             (push-str! (mut buffer) rest)
-                                            (alloc/free a rest))))))
+                                            (String::free! a rest))))))
                             0)))))]
             (alloc/free a chunk)
             (free! (mut buffer))
@@ -281,7 +281,7 @@
 
 ;;; The port of the live program that serves the directory DIR or one of the
 ;;; directories above it: what the nearest `.nrepl-port` says, or -1.
-(defn port-near [(a (dyn Allocator)) (dir (slice u8))] (-> i64)
+(defn port-near [(a (dyn Allocator)) (dir String)] (-> i64)
   (let [(mut at) (copy a dir)
         (mut port) -1]
     (loop
@@ -297,7 +297,7 @@
                             (> (cast i64 (get text (load end))) 57))
                     (break))
                   (set! end (+ (load end) 1)))
-                (match (parse-int (subslice text 0 (load end)))
+                (match (parse-int (cast String (subslice text 0 (load end))))
                   (Some [n] (set! port n))
                   (None [] 0))
                 (alloc/free a text)
@@ -311,5 +311,5 @@
         (for [i 0 (len text)]
           (when (= (cast i64 (get text i)) 47) (set! slash i) 0))
         (when (<= (load slash) 0) (break))
-        (set! at (subslice text 0 (load slash)))))
+        (set! at (sub text 0 (load slash)))))
     (load port)))

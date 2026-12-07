@@ -4,13 +4,13 @@
 (import "coil.str" :use *)
 (import "coil.jit" :as jit)
 
-(defn edit [(s (ptr jit/JitSession)) (what (slice u8)) (source (slice u8))] (-> i64)
+(defn edit [(s (ptr jit/JitSession)) (what String) (source String)] (-> i64)
   (let [r (jit/jit-compile-with-entry! s source "(live/commit)")]
     (println "edit  {} -> {}" what r)
     (when (!= r 0) (println "{}" (jit/jit-diagnostic s)))
     r))
 
-(defn probe [(s (ptr jit/JitSession)) (what (slice u8)) (expression (slice u8))] (-> i64)
+(defn probe [(s (ptr jit/JitSession)) (what String) (expression String)] (-> i64)
   (let [r (jit/jit-compile-with-entry! s "(module app)" expression)]
     (println "probe {} -> {}" what r)
     (when (and (!= r 0) (< r 10)) (println "{}" (jit/jit-diagnostic s)))

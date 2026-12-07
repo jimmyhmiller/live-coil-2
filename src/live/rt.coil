@@ -206,7 +206,7 @@
 
 ;;; Write TEXT to OUT: the source of the printer live made for the value of an
 ;;; expression (`printer-of`).
-(defn answer-text [(out (ptr StrBuf)) (text (slice u8))] (-> i64)
+(defn answer-text [(out (ptr StrBuf)) (text String)] (-> i64)
   (push-str! out text)
   0)
 
@@ -214,7 +214,7 @@
 ;;; has no `Display` is written with. It is never called: live's transform
 ;;; puts the printer's source, as a string, where the call is, from the type
 ;;; the checker inferred for VALUE, and VALUE is not evaluated.
-(defn printer-of [T] [(value T)] (-> (slice u8))
+(defn printer-of [T] [(value T)] (-> String)
   (panic "live: printer-of runs only as live's transform rewrites it, and this call was not rewritten"))
 
 ;;; VALUE, a global or part of one, lent to what prints it.
@@ -223,7 +223,7 @@
 
 ;;; The pieces a printer is made of: TEXT as it is, a value as `{}` prints it,
 ;;; and one as `{:?}` prints it.
-(defn show-text [(out (ptr StrBuf)) (text (slice u8))] (-> i64)
+(defn show-text [(out (ptr StrBuf)) (text String)] (-> i64)
   (push-str! out text)
   0)
 
@@ -266,13 +266,13 @@
               (mut rest) n]
           (loop
             (let [d (& (load rest) 15)]
-              (push-str! (mut digits) (subslice "0123456789abcdef" d (+ d 1)))
+              (push-str! (mut digits) (sub "0123456789abcdef" d (+ d 1)))
               (set! rest (>> (load rest) 4))
               (when (= (load rest) 0) (break))))
           (push-str! out "0x")
           (let [ds (str (load digits))]
             (for [i 0 (len ds)]
-              (push-str! out (subslice ds (- (- (len ds) i) 1) (- (len ds) i)))))
+              (push-str! out (sub ds (- (- (len ds) i) 1) (- (len ds) i)))))
           (free! (mut digits))
           0))
     0))
@@ -324,7 +324,7 @@
 
 ;;; One function a thread in a blocking call is inside: where it returns to,
 ;;; and the function that is in.
-(defstruct Frame [(address i64) (site Site) (start i64) (name (slice u8))])
+(defstruct Frame [(address i64) (site Site) (start i64) (name String)])
 
 ;;; A thread that has entered a region, as the gate knows it.
 (defstruct Member
@@ -334,11 +334,11 @@
    ; it has the program to itself, as an edit or an expression
    (owning bool)
    ; where its region is, and when it entered
-   (region (slice u8))
+   (region String)
    (entered i64)
    ; counted in the gate's `blocked`: it left its region for a blocking call
    (blocked bool)
-   (call (slice u8))
+   (call String)
    (left i64)
    ; counted in the gate's `awaiting` too: it left its region for the compiler, which
    ; is to compile the function it called (`realize!`)
@@ -356,7 +356,7 @@
    (parked bool)
    (awaits i64)
    (pause i64)
-   (awaited (slice u8))
+   (awaited String)
    ; what the thread runs for a client, an expression, as the nREPL server
    ; keeps it, or null: a call of a paused function answers its client
    ; (`set-stop!`)
@@ -365,7 +365,7 @@
    ; said of it; and whether the client asked for it to be stopped
    ; (`interrupt!`)
    (expression (ptr i8))
-   (label (slice u8))
+   (label String)
    (interrupted bool)])
 
 ;;; `lock` guards every other field. `changed` is notified when an edit's cells
@@ -414,7 +414,7 @@
    ; ends its thread (`interrupt!`), or null; and the last such expression,
    ; and when it was stopped: what it locked is locked still
    (end (ptr i8))
-   (stopped (slice u8))
+   (stopped String)
    (stopped-at i64)
    ; whether the session's compile is cancelled: the program's own code it
    ; runs at compile time (a `comptime` that calls a live function) is not
@@ -647,7 +647,7 @@
 ;;; that code (a cancel, a panic, its stack spent) ends the thread wherever it
 ;;; is: a lock it held would stay held, and every request of the program would
 ;;; wait on it (research round 44, live-coil-2-bugs c5auqy8x4ff).
-(defn uncovered! [(name (slice u8)) (said (ptr i64))] (-> i64)
+(defn uncovered! [(name String) (said (ptr i64))] (-> i64)
   (let [g (ready-gate)
         found (key-get (.key g))]
     ; an expression its client asked to be stopped stops at a live call; a
@@ -680,7 +680,7 @@
 (defn compile-time-why-length [] (-> (ptr i64))
   (primitive/alloc-static i64))
 
-(defn say-compile-time-why! [(a (slice u8)) (b (slice u8)) (c (slice u8)) (d (slice u8)) (e (slice u8))]
+(defn say-compile-time-why! [(a String) (b String) (c String) (d String) (e String)]
   (-> i64)
   (let [(mut text) (slice::new (primitive/cast (ptr u8) (compile-time-why-text)) 1024)
         (mut n) 0]
@@ -697,10 +697,10 @@
 (defn say-interrupted-check! [] (-> i64)
   (say-compile-time-why! "live: the check was interrupted: nothing is said of what it would have found\n" "" "" "" ""))
 
-(defn compile-time-why [] (-> (slice u8))
-  (subslice (slice::new (primitive/cast (ptr u8) (compile-time-why-text)) 1024)
-            0
-            (primitive/load (compile-time-why-length))))
+(defn compile-time-why [] (-> String)
+  (cast String (subslice (slice::new (primitive/cast (ptr u8) (compile-time-why-text)) 1024)
+                         0
+                         (primitive/load (compile-time-why-length)))))
 
 ;;; An edit that waited for the program was interrupted (`give-up!`). AHEAD:
 ;;; a part of it had landed first, for a thread parked on a paused function.
@@ -740,7 +740,7 @@
 ;;; A cancel of the compile stops it here (`compile-poll!`), said to have been
 ;;; running at HEAD NAME TAIL, cut to 256 bytes. The text is made on this
 ;;; thread's stack: Coil copies it before the compile fails.
-(defn poll-at! [(head (slice u8)) (name (slice u8)) (tail (slice u8))] (-> i64)
+(defn poll-at! [(head String) (name String) (tail String)] (-> i64)
   (let [(mut text) (slice::new (primitive/cast (ptr u8) (primitive/alloc-stack (array u8 256))) 256)
         (mut n) 0]
     (for part [head name tail]
@@ -749,7 +749,7 @@
           (set! (mut text) (load n) (get part i))
           (set! n (+ (load n) 1))
           0)))
-    (compile-poll! (subslice text 0 (load n)))))
+    (compile-poll! (cast String (subslice text 0 (load n))))))
 
 ;;; F tells a client that its edit waits: it is given the text and its length,
 ;;; and answers 1 when it told one.
@@ -769,7 +769,7 @@
 ;;; says null: one that calls a paused function answers its client at once
 ;;; (`set-stop!`). Whether it had been asked to stop (`interrupt!`), and had not
 ;;; yet, when it says so.
-(defn running! [(running (ptr i8)) (label (slice u8))] (-> bool)
+(defn running! [(running (ptr i8)) (label String)] (-> bool)
   (let [g (ready-gate)
         m (member g)]
     (lock-gate! g)
@@ -834,7 +834,7 @@
     (set! (.expression m) (primitive/cast (ptr i8) 0))
     (when (.interrupted m) (stopping-by! -1) 0)
     (set! (.interrupted m) false)
-    (when (> (len (.stopped g)) 0) (alloc/free (alloc/malloc-allocator) (.stopped g)) 0)
+    (when (> (len (.stopped g)) 0) (String::free! (alloc/malloc-allocator) (.stopped g)) 0)
     (set! (.stopped g) (kept-text (.label m)))
     (set! (.stopped-at g) (now-ms))
     (wake! g)
@@ -900,7 +900,7 @@
 ;;; definition, which the edit has, alone. ORDINARY: it lands as an edit does,
 ;;; waiting for threads inside their regions, and not ahead of them.
 (defstruct Fix
-  [(name (slice u8)) (module (slice u8)) (source (slice u8)) (own bool) (ordinary bool)])
+  [(name String) (module String) (source String) (own bool) (ordinary bool)])
 
 ;;; What the edit whose entry ran last compiles again: the code its cells
 ;;; held, by address; functions that are no cell's, by name; and the types it
@@ -916,15 +916,15 @@
    ; and its definition as the edit writes it, to be sent first, alone, when a
    ; thread parked on it holds what the edit lays out anew (ruling 3)
    (fixes (ArrayList Fix))
-   (named (ArrayList (slice u8)))
-   (types (ArrayList (slice u8)))
+   (named (ArrayList String))
+   (types (ArrayList String))
    ; who may have a copy of a pointer a global keeps into what the edit moves, once the
    ; survey finds that the global keeps one (`copies-held?`)
    (copies (ArrayList Copied))])
 
 ;;; A thread inside the function NAME may have a copy of a pointer the global ROOT keeps.
 ;;; NAMED: it is among the edit's `named` by now.
-(defstruct Copied [(root (slice u8)) (name (slice u8)) (named bool)])
+(defstruct Copied [(root String) (name String) (named bool)])
 
 (defn edit [] (-> (ptr Edit))
   (let [e (primitive/alloc-static Edit)]
@@ -932,8 +932,8 @@
       (set! (.replaced e) (ArrayList::new [i64] (alloc/malloc-allocator)))
       (set! (.cells e) (ArrayList::new [i64] (alloc/malloc-allocator)))
       (set! (.fixes e) (ArrayList::new [Fix] (alloc/malloc-allocator)))
-      (set! (.named e) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
-      (set! (.types e) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
+      (set! (.named e) (ArrayList::new [String] (alloc/malloc-allocator)))
+      (set! (.types e) (ArrayList::new [String] (alloc/malloc-allocator)))
       (set! (.copies e) (ArrayList::new [Copied] (alloc/malloc-allocator)))
       (set! (.ready e) true)
       0)
@@ -941,16 +941,16 @@
 
 ;;; TEXT, copied: what an edit's entry passes is its own, and an entry that
 ;;; stood aside is gone with its submission.
-(defn kept-text [(text (slice u8))] (-> (slice u8))
+(defn kept-text [(text String)] (-> String)
   (let [a (alloc/malloc-allocator)
         (mut out) (StrBuf::new a)]
     (push-str! (mut out) text)
     (finish! (mut out))))
 
-(defn drop-texts! [(texts (ptr (ArrayList (slice u8))))] (-> i64)
+(defn drop-texts! [(texts (ptr (ArrayList String)))] (-> i64)
   (for [i 0 (len (load texts))]
     (when (> (len (get (load texts) i)) 0)
-      (alloc/free (alloc/malloc-allocator) (get (load texts) i))
+      (String::free! (alloc/malloc-allocator) (get (load texts) i))
       0))
   (clear! texts)
   0)
@@ -966,21 +966,21 @@
     (clear! (field e cells))
     (for [i 0 (len (.fixes e))]
       (let [f (get (.fixes e) i)]
-        (alloc/free (alloc/malloc-allocator) (.name f))
-        (alloc/free (alloc/malloc-allocator) (.module f))
-        (alloc/free (alloc/malloc-allocator) (.source f))))
+        (String::free! (alloc/malloc-allocator) (.name f))
+        (String::free! (alloc/malloc-allocator) (.module f))
+        (String::free! (alloc/malloc-allocator) (.source f))))
     (clear! (field e fixes))
     (drop-texts! (field e named))
     (drop-texts! (field e types))
     (for [i 0 (len (.copies e))]
       (let [c (get (.copies e) i)]
-        (alloc/free (alloc/malloc-allocator) (.root c))
-        (alloc/free (alloc/malloc-allocator) (.name c))))
+        (String::free! (alloc/malloc-allocator) (.root c))
+        (String::free! (alloc/malloc-allocator) (.name c))))
     (clear! (field e copies))
     (unlock-gate! g)))
 
 ;;; The edit lays the type NAME out anew.
-(defn affects! [(name (slice u8))] (-> i64)
+(defn affects! [(name String)] (-> i64)
   (let [g (gate)]
     (lock-gate! g)
     (push! (field (edit) types) (kept-text name))
@@ -989,7 +989,7 @@
 ;;; Whether the landing edit lays the type NAME out anew (`affects!`): a
 ;;; trait's, whose objects it makes again. Asked as it lands, of whichever
 ;;; edit that is, by code an earlier edit compiled.
-(defn lays-out? [(name (slice u8))] (-> bool)
+(defn lays-out? [(name String)] (-> bool)
   (let [g (gate)
         e (edit)
         (mut found) false]
@@ -1000,7 +1000,7 @@
     (load found)))
 
 ;;; The edit compiles the function NAME again, one that is no cell's.
-(defn replaces-named! [(name (slice u8))] (-> i64)
+(defn replaces-named! [(name String)] (-> i64)
   (let [g (gate)]
     (lock-gate! g)
     (push! (field (edit) named) (kept-text name))
@@ -1008,14 +1008,14 @@
 
 ;;; A thread inside the function NAME may have a copy of a pointer that the global ROOT
 ;;; keeps: one into what the edit moves, if the survey finds it there (`copies-held?`).
-(defn copies-named! [(root (slice u8)) (name (slice u8))] (-> i64)
+(defn copies-named! [(root String) (name String)] (-> i64)
   (let [g (gate)]
     (lock-gate! g)
     (push! (field (edit) copies) (Copied :root (kept-text root) :name (kept-text name) :named false))
     (unlock-gate! g)))
 
 ;;; The edit defines again NAME, a paused function of MODULE, as SOURCE.
-(defn fixes! [(name (slice u8)) (module (slice u8)) (source (slice u8)) (own bool) (ordinary bool)] (-> i64)
+(defn fixes! [(name String) (module String) (source String) (own bool) (ordinary bool)] (-> i64)
   (let [g (gate)]
     (lock-gate! g)
     (push! (field (edit) fixes)
@@ -1044,7 +1044,7 @@
 (defn drop-frames! [(m (ptr Member))] (-> i64)
   (for [i 0 (len (.frames m))]
     (let [name (.name (get (.frames m) i))]
-      (when (> (len name) 0) (alloc/free (alloc/malloc-allocator) name) 0)))
+      (when (> (len name) 0) (String::free! (alloc/malloc-allocator) name) 0)))
   (clear! (field m frames))
   0)
 
@@ -1071,17 +1071,17 @@
       (let [fixed (get (.named e) i)]
         (when (or (= written fixed)
                   (and (> (len written) (+ (len fixed) 2))
-                       (= (subslice written 0 (len fixed)) fixed)
-                       (= (subslice written (len fixed) (+ (len fixed) 2)) "__")))
+                       (= (sub written 0 (len fixed)) fixed)
+                       (= (sub written (len fixed) (+ (len fixed) 2)) "__")))
           (set! found true)
           0)))
-    (when (> (len written) 0) (alloc/free a written) 0)
+    (when (> (len written) 0) (String::free! a written) 0)
     (for [i 0 (len (.named e))]
       (let [fixed (get (.named e) i)]
         (when (or (= name fixed)
                   (and (> (len name) (+ (len fixed) 2))
-                       (= (subslice name 0 (len fixed)) fixed)
-                       (= (subslice name (len fixed) (+ (len fixed) 2)) "__")))
+                       (= (sub name 0 (len fixed)) fixed)
+                       (= (sub name (len fixed) (+ (len fixed) 2)) "__")))
           (set! found true)
           0)))
     (for [i 0 (len (.types e))]
@@ -1093,24 +1093,24 @@
 ;;; NAME, a function's symbol, as its function is written: an implementation
 ;;; of a live function is an identifier of its own, which its symbol marks
 ;;; between the module and the name (`MODULE.$scopeN@$NAME`).
-(defn written-name [(a (dyn alloc/Allocator)) (name (slice u8))] (-> (slice u8))
+(defn written-name [(a (dyn alloc/Allocator)) (name String)] (-> String)
   (let [(mut out) (StrBuf::new a)]
     (match (find name "$scope")
       (None [] (push-str! (mut out) name))
       (Some [from]
-            (match (find (subslice name from (len name)) "@$")
+            (match (find (sub name from (len name)) "@$")
               (None [] (push-str! (mut out) name))
               (Some [upto]
                     (do
-                      (push-str! (mut out) (subslice name 0 from))
+                      (push-str! (mut out) (sub name 0 from))
                       (push-str! (mut out)
-                                 (subslice name (+ from (+ upto 2)) (len name))))))))
+                                 (sub name (+ from (+ upto 2)) (len name))))))))
     (finish! (mut out))))
 
 ;;; The function M, a thread in a blocking call, is inside that holds what the
 ;;; edit changes, as a name to say; "" when it is inside none. One that could
 ;;; not be read may hold anything.
-(defn holding [(m (ptr Member))] (-> (slice u8))
+(defn holding [(m (ptr Member))] (-> String)
   (let [e (edit)
         (mut found) ""]
     (for [i 0 (len (.frames m))]
@@ -1126,7 +1126,7 @@
 ;;; The paused function a thread waits on that the edit defines again, while
 ;;; the thread holds what the edit lays out anew; "" when there is none.
 ;;; Called with the lock held.
-(defn split-for [(g (ptr Gate))] (-> (slice u8))
+(defn split-for [(g (ptr Gate))] (-> String)
   (let [e (edit)
         (mut found) ""]
     (for [i 0 (len (.members g))]
@@ -1154,12 +1154,12 @@
 ;;; What the landing edit gives NAME, a paused function, to go on with, and its
 ;;; module: `(Some FIX)`, or `(None)`. There may be several, to be tried in turn
 ;;; (`fix-at`).
-(defn fix-of [(name (slice u8))] (-> (Option Fix))
+(defn fix-of [(name String)] (-> (Option Fix))
   (fix-at name 0))
 
 ;;; The one of them after the first N. One that waits for threads inside their
 ;;; regions comes after the others.
-(defn fix-at [(name (slice u8)) (n i64)] (-> (Option Fix))
+(defn fix-at [(name String) (n i64)] (-> (Option Fix))
   (let [e (edit)
         (mut found) (None [Fix])
         (mut left) n]
@@ -1180,7 +1180,7 @@
 
 ;;; The function a thread parked on NAME is inside that holds what the edit
 ;;; lays out anew, as it is written; "" when no such thread holds anything.
-(defn holder-of [(name (slice u8))] (-> (slice u8))
+(defn holder-of [(name String)] (-> String)
   (let [g (ready-gate)
         (mut found) ""]
     (lock-gate! g)
@@ -1195,7 +1195,7 @@
 
 ;;; The paused function the edit that stood aside last has to land without,
 ;;; first (ruling 3); "" when it stood aside for no such reason.
-(defn split-wanted [] (-> (slice u8))
+(defn split-wanted [] (-> String)
   (.split (aside)))
 
 ;;; Which wait for the program an edit is in because a thread parked on a paused
@@ -1276,7 +1276,7 @@
                     ; the object format's leading underscore is not the name's
                     (set! name
                           (if (and (> (len text) 0) (= (get text 0) 95))
-                              (subslice text 1 (len text))
+                              (sub text 1 (len text))
                               text)))
                   0))
             (unless (= (primitive/cast i64 locate) 0)
@@ -1297,7 +1297,7 @@
                           0)
                   (set! site (Program))
                   (set! start at)
-                  (set! name (slice::new text length))
+                  (set! name (cast String (slice::new text length)))
                   (set! owned true)
                   0))
               0))
@@ -1313,7 +1313,7 @@
                   (set! (.name frame) (if (> (len name) 0) (kept-text name) ""))
                   0)))))
         (unlock-gate! g)
-        (when (and owned (> (len name) 0)) (alloc/free a name) 0)
+        (when (and owned (> (len name) 0)) (String::free! a name) 0)
         0))
     (free! (mut todo))
     0))
@@ -1394,7 +1394,7 @@
           (push-str! (mut out) " ms, inside ")
           (let [inside (written-name a (holding m))]
             (push-str! (mut out) inside)
-            (alloc/free a inside))
+            (String::free! a inside))
           (push-str! (mut out)
                      ": the edit lays out anew what that holds, and waits for the thread to come back and leave its region; an edit that defines ")
           (push-str! (mut out) (.awaited m))
@@ -1413,7 +1413,7 @@
           (push-str! (mut out) " ms, inside ")
           (let [inside (written-name a (holding m))]
             (push-str! (mut out) inside)
-            (alloc/free a inside))
+            (String::free! a inside))
           (push-str! (mut out)
                      ": the edit lays out anew what that holds, and waits for the thread to come back and leave its region")
           0)))
@@ -1437,7 +1437,7 @@
                                     (len text))
                 0)]
       (when (= told 0) (eprint "{}" text) 0)
-      (alloc/free a text)
+      (String::free! a text)
       0)))
 
 ;;; Whether the program can be had now: no thread is inside a region, no edit
@@ -1473,7 +1473,7 @@
                      (reshapes bool)
                      (limit-ms i64)
                      (locate (ptr i8))
-                     (split (ptr (slice u8)))] (-> bool)
+                     (split (ptr String))] (-> bool)
   (let [tick
           (must "live: a wait could not be timed"
                 (time/Duration::new 0 20000000))
@@ -1538,7 +1538,7 @@
               (self i64)
               (expression bool)
               (reshapes bool)] (-> i64)
-  (alone-within! g self expression reshapes 0 (primitive/cast (ptr i8) 0) (primitive/cast (ptr (slice u8)) 0))
+  (alone-within! g self expression reshapes 0 (primitive/cast (ptr i8) 0) (primitive/cast (ptr String) 0))
   0)
 
 ;;; Let go of what H says the thread has, so an edit can land. Called with the
@@ -1577,7 +1577,7 @@
 ;;; thread that waits for the program for it (`reserve!`), and whether an
 ;;; interrupt gave the wait up (`give-up!`).
 (defstruct Aside
-  [(stood bool) (reshapes bool) (split (slice u8)) (waiting i64) (gave-up bool) (no-split bool)
+  [(stood bool) (reshapes bool) (split String) (waiting i64) (gave-up bool) (no-split bool)
    ; of the wait: whether its edit lays values out anew, and how many there
    ; have been
    (waits-reshapes bool) (waits i64)])
@@ -1598,7 +1598,7 @@
   (let [g (ready-gate)
         self (thread/current-id)
         a (aside)
-        (mut split) ""]
+        (mut split) (: "" String)]
     (set! (.stood a) false)
     (lock-gate! g)
     (let [reserved (= (.owner g) self)
@@ -1625,7 +1625,7 @@
       (unless took
         (set! (.stood a) true)
         (set! (.reshapes a) reshapes)
-        (when (> (len (.split a)) 0) (alloc/free (alloc/malloc-allocator) (.split a)) 0)
+        (when (> (len (.split a)) 0) (String::free! (alloc/malloc-allocator) (.split a)) 0)
         (set! (.split a) (load split))
         0)
       (when had
@@ -1707,7 +1707,7 @@
   (GaveUp)
   ; a part of the edit is to land first, for a thread parked on the paused
   ; function NAME, which is the caller's
-  (Split [(name (slice u8))]))
+  (Split [(name String)]))
 
 ;;; Wait, for as long as it takes, for the program the edit that stood aside
 ;;; could not have, and keep it: the edit is submitted again by this thread
@@ -1719,7 +1719,7 @@
   (let [g (ready-gate)
         self (thread/current-id)
         a (aside)
-        (mut split) ""]
+        (mut split) (: "" String)]
     (lock-gate! g)
     (set! (.waiting a) self)
     (set! (.gave-up a) false)
@@ -1732,7 +1732,7 @@
       (when (and had stopped) (disown! g) (wake! g) 0)
       (unlock-gate! g)
       (cond stopped (do
-                      (when (> (len (load split)) 0) (alloc/free (alloc/malloc-allocator) (load split)) 0)
+                      (when (> (len (load split)) 0) (String::free! (alloc/malloc-allocator) (load split)) 0)
                       (GaveUp))
             had (Had)
             :else (Split (load split))))))
@@ -1776,10 +1776,10 @@
 
 ;;; What the last published edit did, as the text of a list of records such as
 ;;; `(redefined f)`, `(recompiled g)` and `(paused h "why")`.
-(defn report-cell [] (-> (ptr (slice u8)))
-  (primitive/alloc-static (slice u8)))
+(defn report-cell [] (-> (ptr String))
+  (primitive/alloc-static String))
 
-(defn last-report [] (-> (slice u8))
+(defn last-report [] (-> String)
   (primitive/load (report-cell)))
 
 ;;; How many migrations one edit may have.
@@ -1823,30 +1823,30 @@
 ;;; the edit changed at all (`const-look-later!`). LOOKING: whether the submission
 ;;; `again-source` gave last only looks.
 (defstruct Agains
-  [(ready bool) (modules (ArrayList (slice u8))) (names (ArrayList (slice u8))) (looks (ArrayList bool))
-   (looking bool) (source StrBuf) (carried (slice u8))
-   (sending (ArrayList (slice u8)))
+  [(ready bool) (modules (ArrayList String)) (names (ArrayList String)) (looks (ArrayList bool))
+   (looking bool) (source StrBuf) (carried String)
+   (sending (ArrayList String))
    ; the module SENDING's are of, and the constants left behind what computes
    ; them, until they are computed, defined again or deleted
-   (sending-module (slice u8))
+   (sending-module String)
    (owed (ArrayList Owed))])
 
 ;;; A constant that was to be computed again and was not (`again-failed!`): WHY,
 ;;; whether nothing of the program's ran on as an interrupt stopped it, so it
 ;;; goes with the next sync (LATE), and whether the sync under way has said so.
 (defstruct Owed
-  [(module (slice u8)) (name (slice u8)) (why (slice u8)) (late bool) (said bool)])
+  [(module String) (name String) (why String) (late bool) (said bool)])
 
 (defn agains-of-program [] (-> (ptr Agains))
   (let [a (primitive/alloc-static Agains)]
     (unless (.ready a)
-      (set! (.modules a) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
-      (set! (.names a) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
+      (set! (.modules a) (ArrayList::new [String] (alloc/malloc-allocator)))
+      (set! (.names a) (ArrayList::new [String] (alloc/malloc-allocator)))
       (set! (.looks a) (ArrayList::new [bool] (alloc/malloc-allocator)))
       (set! (.looking a) false)
       (set! (.source a) (StrBuf::new (alloc/malloc-allocator)))
       (set! (.carried a) "")
-      (set! (.sending a) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
+      (set! (.sending a) (ArrayList::new [String] (alloc/malloc-allocator)))
       (set! (.sending-module a) "")
       (set! (.owed a) (ArrayList::new [Owed] (alloc/malloc-allocator)))
       (set! (.ready a) true)
@@ -1855,7 +1855,7 @@
 
 ;;; The constant NAME of MODULE is computed by calling a function the landing
 ;;; edit defines again: it is computed again once the edit has landed.
-(defn const-again-later! [(module (slice u8)) (name (slice u8))] (-> i64)
+(defn const-again-later! [(module String) (name String)] (-> i64)
   ; an edit that moves values looks at its writes before it lands, and may be
   ; refused then
   (if (.surveying (edit)) 0 (again-now! module name false)))
@@ -1863,7 +1863,7 @@
 ;;; The constant NAME of MODULE may be computed from what the landing edit defines
 ;;; again: once the edit has landed, a submission looks, and nothing of the program's
 ;;; runs in it. It is computed again in the one after that, if it is.
-(defn const-look-later! [(module (slice u8)) (name (slice u8))] (-> i64)
+(defn const-look-later! [(module String) (name String)] (-> i64)
   (if (.surveying (edit)) 0 (again-now! module name true)))
 
 ;;; Whether the submission `again-source` gave last only looks (`const-look-later!`).
@@ -1873,7 +1873,7 @@
 ;;; What the submission `again-source` gave last would compute is left to compute still:
 ;;; it is sent again later, with what else there is by then, and SAID, the report it goes
 ;;; on from, is the last again. Others may have landed and said theirs meanwhile.
-(defn again-put-back! [(said (slice u8))] (-> i64)
+(defn again-put-back! [(said String)] (-> i64)
   (let [a (agains-of-program)
         module (.sending-module a)
         looking (.looking a)]
@@ -1883,7 +1883,7 @@
     (primitive/store! (report-cell) (kept-text said))
     0))
 
-(defn again-now! [(module (slice u8)) (name (slice u8)) (look bool)] (-> i64)
+(defn again-now! [(module String) (name String) (look bool)] (-> i64)
   (let [a (agains-of-program)
         (mut there) false]
     (const-settled! module name)
@@ -1902,7 +1902,7 @@
 
 ;;; The constant NAME of MODULE is defined again, deleted, or to be computed:
 ;;; it is not behind any longer (`Owed`).
-(defn const-settled! [(module (slice u8)) (name (slice u8))] (-> i64)
+(defn const-settled! [(module String) (name String)] (-> i64)
   (let [a (agains-of-program)
         m (alloc/malloc-allocator)
         (mut kept) 0]
@@ -1910,7 +1910,7 @@
       (for [i 0 (len (.owed a))]
         (let [o (get (.owed a) i)]
           (if (and (= (.module o) module) (= (.name o) name))
-              (do (alloc/free m (.module o)) (alloc/free m (.name o)) (alloc/free m (.why o)) 0)
+              (do (String::free! m (.module o)) (String::free! m (.name o)) (String::free! m (.why o)) 0)
               (do (set! (mut (.owed a)) (load kept) o) (set! kept (+ (load kept) 1)) 0))))
       (loop (if (<= (len (.owed a)) (load kept)) (break) (do (pop! (mut (.owed a))) 0)))
       0)
@@ -1932,14 +1932,14 @@
         (if (or all (.late o))
             (let [module (kept-text (.module o)) name (kept-text (.name o))]
               (again-now! module name false)
-              (alloc/free (alloc/malloc-allocator) module)
-              (alloc/free (alloc/malloc-allocator) name))
+              (String::free! (alloc/malloc-allocator) module)
+              (String::free! (alloc/malloc-allocator) name))
             (do (set! i (+ (load i) 1)) 0))))
     0))
 
 ;;; The records of the constants left behind that no reply since the last time
 ;;; said, `(not-computed-again "WHY" NAME)` each, as a list. Owned by the caller.
-(defn owed-records [] (-> (slice u8))
+(defn owed-records [] (-> String)
   (let [a (agains-of-program)
         (mut out) (StrBuf::new (alloc/malloc-allocator))]
     (push-str! (mut out) "(")
@@ -1958,7 +1958,7 @@
     (finish! (mut out))))
 
 ;;; `(not-computed-again "WHY"`, with WHY's first line, its names to follow.
-(defn push-not-computed! [(out (ptr StrBuf)) (why (slice u8))] (-> i64)
+(defn push-not-computed! [(out (ptr StrBuf)) (why String)] (-> i64)
   (let [(mut first) (len why)]
     (for [i 0 (len why)]
       (when (and (= (load first) (len why)) (= (get why i) 10)) (set! first i) 0))
@@ -1966,7 +1966,7 @@
     (for [i 0 (load first)]
       (let [c (get why i)]
         (when (or (= c 34) (= c 92)) (push-str! out "\\") 0)
-        (push-str! out (subslice why i (+ i 1)))))
+        (push-str! out (sub why i (+ i 1)))))
     (push-str! out "\"")))
 
 ;;; The submission that follows the last edit and computes again what it left
@@ -1974,11 +1974,11 @@
 ;;; left. What is to be looked at is sent first, `(live/const-look NAME)` for each, and
 ;;; nothing else with it. What the edit said is kept, for that submission's report to
 ;;; go on from.
-(defn again-source [] (-> (slice u8))
+(defn again-source [] (-> String)
   (let [a (agains-of-program)
         (mut module) ""
-        (mut kept-modules) (ArrayList::new [(slice u8)] (alloc/malloc-allocator))
-        (mut kept-names) (ArrayList::new [(slice u8)] (alloc/malloc-allocator))
+        (mut kept-modules) (ArrayList::new [String] (alloc/malloc-allocator))
+        (mut kept-names) (ArrayList::new [String] (alloc/malloc-allocator))
         (mut kept-looks) (ArrayList::new [bool] (alloc/malloc-allocator))
         (mut looking) false]
     (for [i 0 (len (.looks a))]
@@ -2041,7 +2041,7 @@
 ;;; leave several for one function), and what was left to compute again is
 ;;; dropped; each such constant is marked, and computed again when it is sent
 ;;; again (research round 29).
-(defn again-failed! [(why (slice u8)) (late bool)] (-> i64)
+(defn again-failed! [(why String) (late bool)] (-> i64)
   (let [a (agains-of-program)
         report (last-report)
         (mut out) (StrBuf::new (alloc/malloc-allocator))]
@@ -2051,7 +2051,7 @@
     (if (< (len report) 2)
         (push-str! (mut out) "(")
         (do
-          (push-str! (mut out) (subslice report 0 (- (len report) 1)))
+          (push-str! (mut out) (sub report 0 (- (len report) 1)))
           (when (> (len report) 2) (push-str! (mut out) " ") 0)
           0))
     (push-not-computed! (mut out) why)
@@ -2070,9 +2070,9 @@
     0))
 
 (defn again-failed-of-program :cc (cc/C) [(why (ptr u8)) (length i64)] (-> i64)
-  (again-failed! (slice::new why length) false))
+  (again-failed! (cast String (slice::new why length)) false))
 
-(defn owe! [(a (ptr Agains)) (module (slice u8)) (name (slice u8)) (why (slice u8)) (late bool)] (-> i64)
+(defn owe! [(a (ptr Agains)) (module String) (name String) (why String) (late bool)] (-> i64)
   (const-settled! module name)
   (push! (field a owed) (Owed :module (kept-text module) :name (kept-text name) :why (kept-text why)
                               :late late :said true))
@@ -2080,24 +2080,24 @@
 
 ;;; REPORT, a submission's, after the records of the edit it follows, when it
 ;;; follows one (`again-source`).
-(defn with-carried [(report (slice u8))] (-> (slice u8))
+(defn with-carried [(report String)] (-> String)
   (let [a (agains-of-program)
         carried (.carried a)]
     (if (< (len carried) 2)
         report
         (let [(mut out) (StrBuf::new (alloc/malloc-allocator))]
           (set! (.carried a) "")
-          (push-str! (mut out) (subslice carried 0 (- (len carried) 1)))
+          (push-str! (mut out) (sub carried 0 (- (len carried) 1)))
           (when (> (len report) 2)
             (when (> (len carried) 2) (push-str! (mut out) " ") 0)
-            (push-str! (mut out) (subslice report 1 (len report)))
+            (push-str! (mut out) (sub report 1 (len report)))
             0)
           (when (<= (len report) 2) (push-str! (mut out) ")") 0)
           (finish! (mut out))))))
 
 ;;; The edit's cells are written and REPORT says what it did. An edit with
 ;;; migrations keeps the program until `land!` has run them.
-(defn publish-end! [(report (slice u8))] (-> i64)
+(defn publish-end! [(report String)] (-> i64)
   (let [g (gate)]
     (primitive/store! (report-cell) (with-carried (with-repointed report)))
     (if (= (.count (migrations)) 0) (release-gate! g) 0)))
@@ -2139,7 +2139,7 @@
 ;;; Begin a region at WHERE: no edit lands until it ends. True when this call
 ;;; entered one, which `steady-end!` is then given; false inside another region
 ;;; of the same thread, or in code that has the program to itself.
-(defn steady-begin! [(where (slice u8))] (-> bool)
+(defn steady-begin! [(where String)] (-> bool)
   (let [g (ready-gate)
         self (thread/current-id)]
     ; the compiler's thread enters no region: a compile-time failure ends it
@@ -2344,7 +2344,7 @@
 ;;; While a compile is cancelled (`cancel-compile!`): the program's code that
 ;;; this thread runs at compile time for it, if any, stops here, WHERE, and the
 ;;; compile fails as Coil's own poll fails it.
-(defn compile-poll! [(where (slice u8))] (-> i64)
+(defn compile-poll! [(where String)] (-> i64)
   (let [g (gate)]
     (when (and (.cancelling g) (!= (primitive/cast i64 (.cancel-poll g)) 0))
       (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr u8) i64] i64) (.cancel-poll g))
@@ -2356,7 +2356,7 @@
 ;;; expression is to be stopped: one its client asked to be stopped, on this
 ;;; thread, stops here, as at a call of a live function (research round 24);
 ;;; and so does a compile an interrupt cancelled (`cancel-compile!`).
-(defn interrupt-point! [(where (slice u8))] (-> i64)
+(defn interrupt-point! [(where String)] (-> i64)
   (compile-poll! where)
   (let [g (gate)
         found (key-get (.key g))]
@@ -2387,7 +2387,7 @@
 ;;; is blocked. An edit that lays values out anew still waits for it, since the
 ;;; thread holds what it held. Answers what it let go of, which
 ;;; `blocking-end!` is given. An edit's own code keeps the program.
-(defn blocking-begin! [(where (slice u8))] (-> Hold)
+(defn blocking-begin! [(where String)] (-> Hold)
   (if (compiling-here? (ready-gate))
       ; the compiler's thread holds nothing of the gate (`steady-begin!`)
       (Free)
@@ -2415,7 +2415,7 @@
       before)))
 
 ;;; `blocking-begin!`; COMPILER when what the thread waits for is the compiler.
-(defn blocking-held! [(where (slice u8)) (compiler bool)] (-> Hold)
+(defn blocking-held! [(where String) (compiler bool)] (-> Hold)
   (let [g (ready-gate)
         self (thread/current-id)
         m (member g)
@@ -2527,8 +2527,8 @@
 ;;; again (Jimmy, 2026-11-29).
 (defn await-redefinition [(cell (ptr (ptr i8)))
                           (pause (ptr i8))
-                          (name (slice u8))
-                          (record (slice u8))] (-> i64)
+                          (name String)
+                          (record String)] (-> i64)
   ; the compiler's thread, running code at compile time, cannot wait: the
   ; edit that defines NAME again cannot land before the compile it runs for
   ; ends. The compile fails
@@ -2634,7 +2634,7 @@
 
 ;;; Answer the client of the expression the calling thread, M, runs: it called
 ;;; NAME, which is paused, as RECORD says. Once for each expression.
-(defn tell-paused! [(g (ptr Gate)) (m (ptr Member)) (name (slice u8)) (record (slice u8))]
+(defn tell-paused! [(g (ptr Gate)) (m (ptr Member)) (name String) (record String)]
   (-> i64)
   (let [a (alloc/malloc-allocator)
         (mut why) (StrBuf::new a)
@@ -2655,7 +2655,7 @@
                           running
                           (data text)
                           (len text))
-      (alloc/free a text))
+      (String::free! a text))
     0))
 
 ; ---- values across a type edit ----------------------------------------------------
@@ -2729,7 +2729,7 @@
   ;; past: the type's own, or an array's element's.
   (ends [(of (Of Self))] (-> i64))
   ;; The type's name, for what is said of it.
-  (named [(of (Of Self))] (-> (slice u8))))
+  (named [(of (Of Self))] (-> String)))
 
 ;;; A fixed array: each element built as its type says, the elements as they
 ;;; were stepped through as they were laid out. A global of an array type is
@@ -2904,7 +2904,7 @@
 (defstruct Closures
   [(ready bool)
    (lock sync/Mutex)
-   (names (ArrayList (slice u8)))
+   (names (ArrayList String))
    (objects (HashMap i64 Mark))])
 
 (defn closures [] (-> (ptr Closures))
@@ -2915,7 +2915,7 @@
         (lock-gate! g)
         (unless (.ready c)
           (must "live: the closures' lock could not be made" (sync/Mutex::init (field c lock)))
-          (set! (.names c) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
+          (set! (.names c) (ArrayList::new [String] (alloc/malloc-allocator)))
           (set! (.objects c) (HashMap::new-scalar [i64 Mark] (alloc/malloc-allocator)))
           (set! (.ready c) true)
           0)
@@ -2925,7 +2925,7 @@
 
 ;;; Which closure NAME is, by its place among those named so far. Called with
 ;;; the closures' lock held.
-(defn closure-kind [(c (ptr Closures)) (name (slice u8))] (-> i64)
+(defn closure-kind [(c (ptr Closures)) (name String)] (-> i64)
   (let [(mut at) -1]
     (for [i 0 (len (.names c))]
       (when (= (get (.names c) i) name) (set! at i) 0))
@@ -2942,7 +2942,7 @@
         :env (primitive/load (primitive/cast (ptr i64) (primitive/cast (ptr u8) (+ (primitive/cast i64 object) 8))))))
 
 ;;; OBJECT is an object of the closure NAME, which `NAME-new` made.
-(defn closure-made! [(name (slice u8)) (object (ptr u8))] (-> i64)
+(defn closure-made! [(name String) (object (ptr u8))] (-> i64)
   (let [c (closures)]
     (must "live: the closures' lock could not be taken" (lock! (field c lock)))
     (set! (field c objects) (primitive/cast i64 object) (mark-of (closure-kind c name) object))
@@ -2978,7 +2978,7 @@
 ;;; lock stays held until `closures-done!`: a thread outside every region that
 ;;; makes or gives back an object waits for the walk's pass, so no object is
 ;;; given back under it (research round 23).
-(defn closures-of [(name (slice u8))] (-> (ArrayList i64))
+(defn closures-of [(name String)] (-> (ArrayList i64))
   (let [c (closures)
         (mut out) (ArrayList::new [i64] (alloc/malloc-allocator))
         (mut gone) (ArrayList::new [i64] (alloc/malloc-allocator))]
@@ -3261,7 +3261,7 @@
 ;;; map the rewrite found, before the migrations ran (`keys-later!`).
 (defstruct KeyedMap
   [(key i64)
-   (key-name (slice u8))
+   (key-name String)
    ; makes one that is empty one of its keys as they are now
    (again (fnptr (cc/C) [(ptr u8)] i64))
    (count (fnptr (cc/C) [(ptr u8)] i64))
@@ -3275,7 +3275,7 @@
 (defstruct EmptyMap [(map i64) (at (ptr u8))])
 
 (defstruct Found
-  [(at i64) (tag i64) (changes bool) (name (slice u8)) (root (slice u8)) (key bool)])
+  [(at i64) (tag i64) (changes bool) (name String) (root String) (key bool)])
 
 ;;; The walk of the landing edit: MODE 0 when none is under way, 1 while it
 ;;; surveys and checks, 2 while it rewrites. ROOT names the global being
@@ -3287,7 +3287,7 @@
   [(ready bool)
    (mode i64)
    (spans (ArrayList Span))
-   (root (slice u8))
+   (root String)
    (found (ArrayList Found))
    ; how deep the walk is in a map's keys: a key is where its hash says, and
    ; is not made to point elsewhere
@@ -3295,7 +3295,7 @@
    (stale StrBuf)
    (refused bool)
    (answered bool)
-   (reached (ArrayList (slice u8)))
+   (reached (ArrayList String))
    ; the closures' environments the survey, or the rewrite, has been into,
    ; each once
    (envs (HashMap i64 i64))
@@ -3307,15 +3307,15 @@
    (keyed-maps (ArrayList KeyedMap))
    (empties (ArrayList EmptyMap))
    (unreached (ArrayList i64))
-   (refusal (slice u8))
+   (refusal String)
    ; the globals the rewrite made a pointer of point elsewhere, each once
-   (repointed (ArrayList (slice u8)))
+   (repointed (ArrayList String))
    ; storage a value had before the edit built it again, given back once the
    ; rewrite is done: until then nothing new is made where it was, so no
    ; pointer the rewrite has placed is placed again
    (later (ArrayList Later-free))
    ; the last edit's report with them, made here, or ""
-   (told (slice u8))])
+   (told String)])
 
 (defn walk [] (-> (ptr Walk))
   (let [w (primitive/alloc-static Walk)]
@@ -3324,13 +3324,13 @@
       (set! (.found w) (ArrayList::new [Found] (alloc/malloc-allocator)))
       (set! (.stale w) (StrBuf::new (alloc/malloc-allocator)))
       (set! (.unreached w) (ArrayList::new [i64] (alloc/malloc-allocator)))
-      (set! (.reached w) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
+      (set! (.reached w) (ArrayList::new [String] (alloc/malloc-allocator)))
       (set! (.envs w) (HashMap::new-scalar [i64 i64] (alloc/malloc-allocator)))
       (set! (.agains w) (ArrayList::new [(fnptr (cc/C) [] i64)] (alloc/malloc-allocator)))
       (set! (.keyed w) (ArrayList::new [Keyed] (alloc/malloc-allocator)))
       (set! (.keyed-maps w) (ArrayList::new [KeyedMap] (alloc/malloc-allocator)))
       (set! (.empties w) (ArrayList::new [EmptyMap] (alloc/malloc-allocator)))
-      (set! (.repointed w) (ArrayList::new [(slice u8)] (alloc/malloc-allocator)))
+      (set! (.repointed w) (ArrayList::new [String] (alloc/malloc-allocator)))
       (set! (.later w) (ArrayList::new [Later-free] (alloc/malloc-allocator)))
       (set! (.told w) "")
       (set! (.refusal w) "")
@@ -3373,20 +3373,20 @@
 ;;; they call, one to a line, as the compiler says (`live` writes NAMES once
 ;;; the edit is checked): what they can build again. Each is a name the
 ;;; program keeps, as `walking-root!` is given.
-(defn migration-reaches! [(names (slice u8))] (-> i64)
+(defn migration-reaches! [(names String)] (-> i64)
   (let [w (walk)
         (mut from) 0]
     (for [i 0 (+ (len names) 1)]
       (when (or (= i (len names)) (= (get names i) 10))
         (when (> i (load from))
-          (push! (field w reached) (subslice names (load from) i))
+          (push! (field w reached) (sub names (load from) i))
           0)
         (set! from (+ i 1))
         0))
     0))
 
 ;;; Whether a migration of the landing edit uses ROOT, a global.
-(defn reached? [(w (ptr Walk)) (root (slice u8))] (-> bool)
+(defn reached? [(w (ptr Walk)) (root String)] (-> bool)
   (let [(mut found) false]
     (for [i 0 (len (.reached w))]
       (when (= (get (.reached w) i) root) (set! found true) 0))
@@ -3506,7 +3506,7 @@
     (when (and (load held) (.armed g))
       (set! (.stood a) true)
       (set! (.reshapes a) true)
-      (when (> (len (.split a)) 0) (alloc/free (alloc/malloc-allocator) (.split a)) 0)
+      (when (> (len (.split a)) 0) (String::free! (alloc/malloc-allocator) (.split a)) 0)
       (set! (.split a) "")
       0)
     (when (and (load held) (not (.armed g)))
@@ -3527,7 +3527,7 @@
     (unless (.refused w) (set! waits (copies-held? w)) 0)
     (clear! (field w found))
     (when (> (len (.refusal w)) 0)
-      (alloc/free (alloc/malloc-allocator) (.refusal w))
+      (String::free! (alloc/malloc-allocator) (.refusal w))
       0)
     (if (or (.refused w) (load waits))
         (do
@@ -3577,7 +3577,7 @@
         (do (alloc/free-bytes a bytes align) 0))))
 
 ;;; Why the last edit was refused by its survey, or "" when it was not.
-(defn refusal [] (-> (slice u8))
+(defn refusal [] (-> String)
   (.refusal (walk)))
 
 ;;; `refusal`, as the host of a session asks it of the program it compiles:
@@ -3592,7 +3592,7 @@
 (defn forget-refusal! [] (-> i64)
   (let [w (walk)]
     (when (> (len (.refusal w)) 0)
-      (alloc/free (alloc/malloc-allocator) (.refusal w))
+      (String::free! (alloc/malloc-allocator) (.refusal w))
       0)
     (set! (.refusal w) "")
     (free! (field (stranding) text))
@@ -3611,14 +3611,14 @@
       0)
     s))
 
-(defn stranded-why [] (-> (slice u8))
+(defn stranded-why [] (-> String)
   (str (load (field (stranding) text))))
 
 ;;; Whether a thread waits on one of NAMES, live functions the edit that has
 ;;; the program gives another signature, one to a line: it was paused, and the
 ;;; thread is in code that calls it as it was, with the signature it had, so it
 ;;; could not go on (research round 22). Then why is said (`stranded-why`).
-(defn strands? [(names (slice u8))] (-> bool)
+(defn strands? [(names String)] (-> bool)
   (let [g (gate)
         (mut found) false]
     (lock-gate! g)
@@ -3632,7 +3632,7 @@
                          (mut from) 0]
                      (for [k 0 (+ (len names) 1)]
                        (when (or (= k (len names)) (= (get names k) 10))
-                         (when (= (subslice names (load from) k) (.awaited m)) (set! named true) 0)
+                         (when (= (sub names (load from) k) (.awaited m)) (set! named true) 0)
                          (set! from (+ k 1))
                          0))
                      (load named)))
@@ -3651,7 +3651,7 @@
   (forget-refusal!))
 
 ;;; The walk is at the global NAME.
-(defn walking-root! [(name (slice u8))] (-> i64)
+(defn walking-root! [(name String)] (-> i64)
   (set! (.root (walk)) name)
   0)
 
@@ -3793,11 +3793,11 @@
              (load inside))))))
 
 ;;; Say why the edit is refused: the global the walk is at holds WHAT.
-(defn stale! [(what (slice u8))] (-> i64)
+(defn stale! [(what String)] (-> i64)
   (stale-in! (.root (walk)) what))
 
 ;;; Say why the edit is refused: ROOT, a global, holds WHAT.
-(defn stale-in! [(root (slice u8)) (what (slice u8))] (-> i64)
+(defn stale-in! [(root String) (what String)] (-> i64)
   (let [w (walk)]
     (unless (.refused w)
       (push-str! (field w stale) "live: ")
@@ -3852,7 +3852,7 @@
     0))
 
 ;;; ROOT, a global, holds a pointer the rewrite made point elsewhere.
-(defn repointed! [(w (ptr Walk)) (root (slice u8))] (-> i64)
+(defn repointed! [(w (ptr Walk)) (root String)] (-> i64)
   (let [(mut said) false]
     (for [i 0 (len (.repointed w))]
       (when (= (get (.repointed w) i) root) (set! said true) 0))
@@ -3866,7 +3866,7 @@
 ;;; of the edit's map types it is, where it was, and, for one behind pointers,
 ;;; where the first is and how many to go through; and the global it is in.
 (defstruct KeyCheck
-  [(map i64) (at (ptr u8)) (slot (ptr u8)) (depth i64) (root (slice u8))])
+  [(map i64) (at (ptr u8)) (slot (ptr u8)) (depth i64) (root String)])
 
 (defstruct KeyChecks
   [(ready bool)
@@ -3993,28 +3993,28 @@
 
 ;;; REPORT with the `(stale-keys GLOBAL N)` records of the edit that landed
 ;;; last (`keys-checked!`).
-(defn with-stale-keys [(report (slice u8))] (-> (slice u8))
+(defn with-stale-keys [(report String)] (-> String)
   (let [told (str (load (field (key-checks) told)))]
     (if (or (= (len told) 0) (< (len report) 2))
         report
         (let [(mut out) (StrBuf::new (alloc/malloc-allocator))]
-          (push-str! (mut out) (subslice report 0 (- (len report) 1)))
-          (push-str! (mut out) (if (= (len report) 2) (subslice told 1 (len told)) told))
+          (push-str! (mut out) (sub report 0 (- (len report) 1)))
+          (push-str! (mut out) (if (= (len report) 2) (sub told 1 (len told)) told))
           (push-str! (mut out) ")")
           (finish! (mut out))))))
 
 ;;; REPORT, what an edit did as live's transform wrote it, with a
 ;;; `(repointed GLOBAL)` record for each global the rewrite made a pointer of
 ;;; point where the value it pointed at is now.
-(defn with-repointed [(report (slice u8))] (-> (slice u8))
+(defn with-repointed [(report String)] (-> String)
   (let [w (walk)]
     (if (or (= (len (.repointed w)) 0) (< (len report) 2))
         report
         (let [a (alloc/malloc-allocator)
               (mut out) (StrBuf::new a)]
-          (when (> (len (.told w)) 0) (alloc/free a (.told w)) 0)
+          (when (> (len (.told w)) 0) (String::free! a (.told w)) 0)
           ; the records go inside the report's list, after its own
-          (push-str! (mut out) (subslice report 0 (- (len report) 1)))
+          (push-str! (mut out) (sub report 0 (- (len report) 1)))
           (for [i 0 (len (.repointed w))]
             (push-str! (mut out) (if (= (len report) 2) "(repointed " " (repointed "))
             (push-str! (mut out) (get (.repointed w) i))
@@ -4142,7 +4142,7 @@
   (moved-offset [(of (Of T)) (offset i64) (whole i64)] (-> i64)
     (if (and (= offset 0) (= whole (tag-of [T]))) 0 -2))
   (ends [(of (Of T))] (-> i64) (tag-of [T]))
-  (named [(of (Of T))] (-> (slice u8)) "a value"))
+  (named [(of (Of T))] (-> String) "a value"))
 
 (impl [(T Repoint)] Repoint (ptr T)
   (repoint! [(of (Of (ptr T))) (at (ptr u8))] (-> i64)
@@ -4152,7 +4152,7 @@
   (moved-offset [(of (Of (ptr T))) (offset i64) (whole i64)] (-> i64)
     (if (and (= offset 0) (= whole (tag-of [(ptr T)]))) 0 -2))
   (ends [(of (Of (ptr T)))] (-> i64) (tag-of [(ptr T)]))
-  (named [(of (Of (ptr T)))] (-> (slice u8)) "a pointer"))
+  (named [(of (Of (ptr T)))] (-> String) "a pointer"))
 
 ;;; A `(nonnull T)` is a pointer, and what it points at is followed as a `(ptr T)`'s is.
 (impl [(T Repoint)] Repoint (nonnull T)
@@ -4163,7 +4163,7 @@
   (moved-offset [(of (Of (nonnull T))) (offset i64) (whole i64)] (-> i64)
     (if (and (= offset 0) (= whole (tag-of [(ptr T)]))) 0 -2))
   (ends [(of (Of (nonnull T)))] (-> i64) (tag-of [(ptr T)]))
-  (named [(of (Of (nonnull T)))] (-> (slice u8)) "a pointer"))
+  (named [(of (Of (nonnull T)))] (-> String) "a pointer"))
 
 (impl [(T Repoint)] Repoint (slice T)
   (repoint! [(of (Of (slice T))) (at (ptr u8))] (-> i64)
@@ -4185,7 +4185,7 @@
   (moved-offset [(of (Of (slice T))) (offset i64) (whole i64)] (-> i64)
     (if (and (= offset 0) (= whole (tag-of [(slice T)]))) 0 -2))
   (ends [(of (Of (slice T)))] (-> i64) (tag-of [(slice T)]))
-  (named [(of (Of (slice T)))] (-> (slice u8)) "a slice"))
+  (named [(of (Of (slice T)))] (-> String) "a slice"))
 
 ;;; Whether T, what a function value's function takes or returns by value, is of
 ;;; a type the landing edit lays out anew, and the edit does not say that no
@@ -4203,7 +4203,7 @@
 ;;; code is compiled for NAME as it was, and what calls it afterwards passes it,
 ;;; or makes room for, NAME as it is: the edit is refused, unless a migration
 ;;; of it uses the global the value is in (research round 58).
-(defn function-value! [(at (ptr u8)) (name (slice u8))] (-> i64)
+(defn function-value! [(at (ptr u8)) (name String)] (-> i64)
   (let [w (walk)]
     (when (and (= (.mode w) 1)
                (!= (primitive/load (primitive/cast (ptr i64) at)) 0)
@@ -4247,7 +4247,7 @@
          (moved-offset [(of (Of ~type)) (offset i64) (whole i64)] (-> i64)
            (if (and (= offset 0) (= whole (tag-of [~type]))) 0 -2))
          (ends [(of (Of ~type))] (-> i64) (tag-of [~type]))
-         (named [(of (Of ~type))] (-> (slice u8)) "a function value")))))
+         (named [(of (Of ~type))] (-> String) "a function value")))))
 
 ;;; A function type of more parameters than these is walked as any other value
 ;;; is (`Repoint T`).
@@ -4275,7 +4275,7 @@
         0
         (element-shift [T] offset whole)))
   (ends [(of (Of (array T N)))] (-> i64) (tag-of [T]))
-  (named [(of (Of (array T N)))] (-> (slice u8)) "an array"))
+  (named [(of (Of (array T N)))] (-> String) "an array"))
 
 ;;; A list: each element. Built again, as an edit builds a list it holds (its
 ;;; `Reshape`), its storage is a span.
@@ -4295,14 +4295,14 @@
   (moved-offset [(of (Of (ArrayList T))) (offset i64) (whole i64)] (-> i64)
     (if (and (= offset 0) (= whole (tag-of [(ArrayList T)]))) 0 -2))
   (ends [(of (Of (ArrayList T)))] (-> i64) (tag-of [(ArrayList T)]))
-  (named [(of (Of (ArrayList T)))] (-> (slice u8)) "a list"))
+  (named [(of (Of (ArrayList T)))] (-> String) "a list"))
 
 ;;; A library's value at AT keeps, behind a pointer of its own (a slice when
 ;;; SLICE), values of T, a type the landing edit lays out anew, which live
 ;;; does not build again (`live`'s `guard-repoint`). While the survey reads
 ;;; what the program held, one that points at any refuses the edit, unless the
 ;;; edit says how (ruling 2, 2026-11-28).
-(defn behind! [(T Repoint)] [(at (ptr u8)) (slice bool) (what (slice u8))] (-> i64)
+(defn behind! [(T Repoint)] [(at (ptr u8)) (slice bool) (what String)] (-> i64)
   (let [w (walk)
         p (primitive/cast i64 (primitive/load (primitive/cast (ptr (ptr u8)) at)))
         some (and (!= p 0)
@@ -4335,7 +4335,7 @@
 ;;; global the map is in, which can build it again, or `live/unreached`. A
 ;;; migration that does not use it leaves the map as it was, whose keys are
 ;;; found by bytes they no longer have.
-(defn counted-behind! [(T Repoint)] [(count-at (ptr u8)) (what (slice u8))] (-> i64)
+(defn counted-behind! [(T Repoint)] [(count-at (ptr u8)) (what String)] (-> i64)
   (let [w (walk)]
     (when (and (= (.mode w) 1)
                (> (primitive/load (primitive/cast (ptr i64) count-at)) 0)
@@ -4494,7 +4494,7 @@
   (moved-offset [(of (Of (HashMap K V))) (offset i64) (whole i64)] (-> i64)
     (if (and (= offset 0) (= whole (tag-of [(HashMap K V)]))) 0 -2))
   (ends [(of (Of (HashMap K V)))] (-> i64) (tag-of [(HashMap K V)]))
-  (named [(of (Of (HashMap K V)))] (-> (slice u8)) "a map"))
+  (named [(of (Of (HashMap K V)))] (-> String) "a map"))
 
 ;;; A `Var`: the cell it is a reference to, one pointer.
 (impl [(T Repoint)] Repoint (Var T)
@@ -4505,7 +4505,7 @@
   (moved-offset [(of (Of (Var T))) (offset i64) (whole i64)] (-> i64)
     (if (and (= offset 0) (= whole (tag-of [(Var T)]))) 0 -2))
   (ends [(of (Of (Var T)))] (-> i64) (tag-of [(Var T)]))
-  (named [(of (Of (Var T)))] (-> (slice u8)) "a var"))
+  (named [(of (Of (Var T)))] (-> String) "a var"))
 
 ;;; A `FixedList`: the storage it is over, a slice its caller owns.
 (impl [(T Repoint)] Repoint (FixedList T)
@@ -4516,7 +4516,7 @@
   (moved-offset [(of (Of (FixedList T))) (offset i64) (whole i64)] (-> i64)
     (if (and (= offset 0) (= whole (tag-of [(FixedList T)]))) 0 -2))
   (ends [(of (Of (FixedList T)))] (-> i64) (tag-of [(FixedList T)]))
-  (named [(of (Of (FixedList T)))] (-> (slice u8)) "a fixed list"))
+  (named [(of (Of (FixedList T)))] (-> String) "a fixed list"))
 
 ;;; An option: what it holds.
 (impl [(T Repoint)] Repoint (Option T)
@@ -4541,7 +4541,7 @@
           (> offset 0) offset
           :else -2))
   (ends [(of (Of (Option T)))] (-> i64) (tag-of [(Option T)]))
-  (named [(of (Of (Option T)))] (-> (slice u8)) "an option"))
+  (named [(of (Of (Option T)))] (-> String) "an option"))
 
 ; ---- functions compiled when they are called ----------------------------------
 ; An edit that changes a type leaves most of the functions that use it to be
@@ -4553,7 +4553,7 @@
 ;;; A function left to be compiled: the module it is of and its key there, as
 ;;; live's entries have it (`f`, `m of Type`). What is compiled is what the program
 ;;; has by that key then, not what it had (research round 66).
-(defstruct Deferred [(module (slice u8)) (key (slice u8))])
+(defstruct Deferred [(module String) (key String)])
 
 (defstruct Later
   [(lock sync/Mutex)
@@ -4607,7 +4607,7 @@
     0))
 
 ;;; The function KEY of MODULE is to be compiled when the compiler is free.
-(defn defer! [(module (slice u8)) (key (slice u8))] (-> i64)
+(defn defer! [(module String) (key String)] (-> i64)
   (let [l (later)]
     (unless (.set l)
       (panic "live: a function was left to be compiled later, and this program has no compiler: it does not serve edits"))
@@ -4637,7 +4637,7 @@
 
 ;;; Take up to MOST functions left for later, of one module, OUT their module and
 ;;; KEYS their keys: how many. Called with the session's lock held.
-(defn take-deferred! [(out (ptr (slice u8))) (keys (ptr (ArrayList (slice u8)))) (most i64)] (-> i64)
+(defn take-deferred! [(out (ptr String)) (keys (ptr (ArrayList String))) (most i64)] (-> i64)
   (let [l (later)
         (mut at) 0]
     (clear! keys)
@@ -4659,7 +4659,7 @@
 
 ;;; The function KEY of MODULE is being compiled: it is not again. Called with the
 ;;; session's lock held.
-(defn undefer! [(module (slice u8)) (key (slice u8))] (-> i64)
+(defn undefer! [(module String) (key String)] (-> i64)
   (let [l (later)
         (mut i) 0]
     (lock-later! l)
@@ -4706,7 +4706,7 @@
 ;;; edit that lays values out anew waits for it while it is inside a function
 ;;; the edit replaces. One that cannot be compiled waits for its redefinition, as
 ;;; a paused one does.
-(defn realize! [(module (slice u8)) (key (slice u8)) (cell (ptr (ptr i8))) (thunk (ptr i8)) (name (slice u8))]
+(defn realize! [(module String) (key String) (cell (ptr (ptr i8))) (thunk (ptr i8)) (name String)]
   (-> i64)
   (let [l (later)]
     (unless (.set l)

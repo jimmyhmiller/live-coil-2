@@ -50,7 +50,7 @@
 
 ;;; PATH as the file it names, absolute and with no links, or PATH itself
 ;;; when there is no such file.
-(defn canonical [(a (dyn Allocator)) (path (slice u8))] (-> (slice u8))
+(defn canonical [(a (dyn Allocator)) (path String)] (-> String)
   (let [(mut c) (bytes! a (+ (len path) 1))
         buffer (bytes! a 4096)]
     (mem/copy (data (load c)) (data path) (len path))
@@ -66,13 +66,13 @@
       (alloc/free a buffer)
       (finish! (mut out)))))
 
-(defn parent [(path (slice u8))] (-> (slice u8))
+(defn parent [(path String)] (-> String)
   (let [(mut slash) -1]
     (for [i 0 (len path)] (when (= (cast i64 (get path i)) 47) (set! slash i) 0))
-    (if (<= (load slash) 0) "" (subslice path 0 (load slash)))))
+    (if (<= (load slash) 0) "" (sub path 0 (load slash)))))
 
 ;;; The nearest `.live/status` at or above DIR: its text, or "".
-(defn status-near [(a (dyn Allocator)) (dir (slice u8))] (-> (slice u8))
+(defn status-near [(a (dyn Allocator)) (dir String)] (-> String)
   (let [(mut at) dir
         (mut found) ""]
     (loop
@@ -81,14 +81,14 @@
         (push-str! (mut name) (load at))
         (push-str! (mut name) "/.live/status")
         (match (fs/read-file a (str (load name)))
-          (Ok [text] (set! found text))
+          (Ok [text] (set! found (cast String text)))
           (Err [_] 0))
         (free! (mut name)))
       (when (> (len (load found)) 0) (break))
       (set! at (parent (load at))))
     (load found)))
 
-(defn arg-str [(x (ptr reader/Sexp)) (i i64)] (-> (slice u8))
+(defn arg-str [(x (ptr reader/Sexp)) (i i64)] (-> String)
   (if (and (< i (reader/sexp-count x)) (reader/sexp-str? (reader/sexp-nth x i)))
       (reader/sexp-str (reader/sexp-nth x i))
       ""))
@@ -98,15 +98,15 @@
       (reader/sexp-int (reader/sexp-nth x i))
       0))
 
-(defn head [(x (ptr reader/Sexp))] (-> (slice u8))
+(defn head [(x (ptr reader/Sexp))] (-> String)
   (if (and (reader/sexp-list? x) (> (reader/sexp-count x) 0) (reader/sexp-sym? (reader/sexp-nth x 0)))
       (reader/sexp-sym (reader/sexp-nth x 0))
       ""))
 
 ;;; The first line of TEXT.
-(defn first-line [(text (slice u8))] (-> (slice u8))
+(defn first-line [(text String)] (-> String)
   (match (find text "\n")
-    (Some [at] (subslice text 0 at))
+    (Some [at] (sub text 0 at))
     (None [] text)))
 
 ;;; The first form of the module M that its file has: a profile's `use` puts
@@ -121,7 +121,7 @@
     (load found)))
 
 ;;; The module of MODULES, the program, that is the file PATH; or `()`.
-(defn module-of-file [(a (dyn Allocator)) (modules Code) (path (slice u8))] (-> Code)
+(defn module-of-file [(a (dyn Allocator)) (modules Code) (path String)] (-> Code)
   (let [(mut found) `()]
     (for [i 0 (primitive/code-count modules)]
       (let [m (primitive/code-nth modules i)]
@@ -130,13 +130,13 @@
             (when (primitive/code-list? own)
               (let [file (canonical a (primitive/code-file own))]
                 (when (= file path) (set! found m) 0)
-                (alloc/free a file)))
+                (String::free! a file)))
             0))
         0))
     (load found)))
 
 ;;; The module of MODULES named NAME; or `()`.
-(defn module-named [(modules Code) (name (slice u8))] (-> Code)
+(defn module-named [(modules Code) (name String)] (-> Code)
   (let [(mut found) `()]
     (for [i 0 (primitive/code-count modules)]
       (let [m (primitive/code-nth modules i)]
@@ -156,7 +156,7 @@
         0))
     (load found)))
 
-(defn say [(at Code) (a (dyn Allocator)) (parts (slice (slice u8)))] (-> i64)
+(defn say [(at Code) (a (dyn Allocator)) (parts (slice String))] (-> i64)
   (let [(mut b) (StrBuf::new a)]
     (for [i 0 (len parts)] (push-str! (mut b) (get parts i)))
     (primitive/warn at (str (load b)))
@@ -169,7 +169,7 @@
           ; where the check runs, the project's directory, which is where the
           ; program runs and says what it lacks, as `.nrepl-port` is found
           here (match (os/current-dir a)
-                 (Ok [d] (canonical a (.bytes d)))
+                 (Ok [d] (canonical a (os/OwnedString::slice d)))
                  (Err [_] ""))]
       (let [text (if (> (len here) 0) (status-near a here) "")]
         (when (> (len text) 0)

@@ -9,13 +9,13 @@
 ; compile is rejected with Coil's own diagnostic, and leaves no trace: not a
 ; cell written, not a function retyped, not a dependent paused.
 
-(defn edit [(s (ptr jit/JitSession)) (source (slice u8))] (-> i64)
+(defn edit [(s (ptr jit/JitSession)) (source String)] (-> i64)
   (jit/jit-compile-with-entry! s source "(live/commit)"))
 
-(defn value [(s (ptr jit/JitSession)) (expression (slice u8))] (-> i64)
+(defn value [(s (ptr jit/JitSession)) (expression String)] (-> i64)
   (jit/jit-compile-with-entry! s "(module app)" expression))
 
-(defn says? [(s (ptr jit/JitSession)) (part (slice u8))] (-> bool)
+(defn says? [(s (ptr jit/JitSession)) (part String)] (-> bool)
   (match (find (jit/jit-diagnostic s) part) (Some [_] true) (None [] false)))
 
 (defn main [] (-> i64)
