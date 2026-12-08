@@ -256,6 +256,13 @@ about.
 (`skills/live-coil`) that says how to work on a running program. It needs
 `live` on the `PATH`.
 
+### Emacs
+
+The [Emacs client](editor/emacs/README.md) uses Coil mode and CIDER's nREPL
+codec. Run `M-x live-coil-jack-in` from a Coil project to build it with
+compiler state, launch it, and open its REPL. For an application that is
+already running, use `M-x live-coil-connect`.
+
 ### Live in development only
 
 A program that imports `live` is live in every build. To be live only while
