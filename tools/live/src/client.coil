@@ -9,7 +9,7 @@
 (import "coil.alloc" :as alloc :use [Allocator malloc-allocator])
 (import "coil.primitive" :as primitive)
 (import "coil.slice" :use *)
-(import "coil.str" :use *)
+(import "coil.string" :use *)
 (import "coil.arraylist" :use *)
 (import "coil.fs" :as fs)
 (import "coil.socket" :as socket)
@@ -38,8 +38,8 @@
 
 ; ---- bencode ---------------------------------------------------------------------
 
-(defn push-string! [(out (ptr StrBuf)) (text String)] (-> i64)
-  (push-i64! out (len text))
+(defn push-string! [(out (ptr StringBuilder)) (text String)] (-> i64)
+  (format! out "{}" (len text))
   (push-str! out ":")
   (push-str! out text)
   0)
@@ -62,7 +62,7 @@
 ;;; value its decimal text (`-1`, `20`), which the caller has checked.
 (defn encode-with-integers [(a (dyn Allocator)) (kv (slice String)) (ints (slice String))]
   (-> String)
-  (let [(mut out) (StrBuf::new a)
+  (let [(mut out) (StringBuilder::new a)
         (mut i) 0
         (mut j) 0]
     (push-str! (mut out) "d")
@@ -86,7 +86,7 @@
 (const INCOMPLETE -2)
 (const MALFORMED -1)
 
-(defn decimal [(input String) (cursor (ptr i64))] (-> i64)
+(defn decimal [(input (slice u8)) (cursor (ptr i64))] (-> i64)
   (let [(mut n) 0
         (mut digits) 0]
     (loop
@@ -98,7 +98,7 @@
         (store! cursor (+ (load cursor) 1))))
     (if (= (load digits) 0) -1 (load n))))
 
-(defn decode-string [(input String) (cursor (ptr i64))] (-> String)
+(defn decode-string [(input (slice u8)) (cursor (ptr i64))] (-> String)
   (let [n (decimal input cursor)]
     (cond (< n 0) (do (store! cursor (if (>= (load cursor) (len input)) INCOMPLETE MALFORMED)) "")
           (>= (load cursor) (len input)) (do (store! cursor INCOMPLETE) "")
@@ -106,11 +106,13 @@
           (> (+ (load cursor) 1 n) (len input)) (do (store! cursor INCOMPLETE) "")
           :else (let [start (+ (load cursor) 1)]
                   (store! cursor (+ start n))
-                  (sub input start (+ start n))))))
+                  (match (String::from-utf8 (subslice input start (+ start n)))
+                    (Ok [value] value)
+                    (Err [_] (do (store! cursor MALFORMED) "")))))))
 
 ;;; Move CURSOR past the value at it; when the value is a list of strings, add
 ;;; them to INTO (when it is not null).
-(defn skip [(input String) (cursor (ptr i64)) (into (ptr (ArrayList String)))] (-> i64)
+(defn skip [(input (slice u8)) (cursor (ptr i64)) (into (ptr (ArrayList String)))] (-> i64)
   (if (>= (load cursor) (len input))
       (do (store! cursor INCOMPLETE) 0)
       (let [head (cast i64 (get input (load cursor)))]
@@ -158,12 +160,10 @@
    (ex String)
    (status (ArrayList String))])
 
-(defn decode [(a (dyn Allocator)) (input String) (out (ptr Message))] (-> i64)
+(defn decode [(input (slice u8)) (out (ptr Message))] (-> i64)
   (if (or (= (len input) 0) (!= (cast i64 (get input 0)) 100))
       (if (= (len input) 0) 0 -1)
       (let [(mut cursor) 1]
-        (store! out (Message :id "" :value "" :err "" :ex ""
-                             :status (ArrayList::new [String] a)))
         (block :done
           (loop
             (when (>= (load cursor) (len input)) (break :done 0))
@@ -192,7 +192,7 @@
           0))))
 
 (defn copy [(a (dyn Allocator)) (text String)] (-> String)
-  (let [(mut out) (StrBuf::new a)]
+  (let [(mut out) (StringBuilder::new a)]
     (push-str! (mut out) text)
     (finish! (mut out))))
 
@@ -223,8 +223,8 @@
               (Ok [n] (set! sent (+ (load sent) n)))
               (Err [_] (break))))
           (String::free! a request)
-          (let [(mut buffer) (StrBuf::new a)
-                (mut notes) (StrBuf::new a)
+          (let [(mut buffer) (ArrayList::new [u8] a)
+                (mut notes) (StringBuilder::new a)
                 chunk (match (alloc/alloc-bytes a 65536 1)
                         (Some [m] m)
                         (None [] (panic "live: out of memory")))
@@ -239,12 +239,14 @@
                           (do
                             (when (= n 0)
                               (break :answer (Unreachable (copy a "the program closed the connection before it answered"))))
-                            (push-bytes! (mut buffer) (subslice chunk 0 n))
+                            (extend! (mut buffer) (data chunk) n)
                             ; every whole reply received so far
                             (loop
-                              (let [(mut m) (primitive/zeroed Message)
-                                    text (str (load buffer))
-                                    took (decode a text (mut m))]
+                              (let [(mut m) (Message :id "" :value "" :err "" :ex ""
+                                                     :status (ArrayList::new [String] a))
+                                    text (slice (load buffer))
+                                    took (decode text (mut m))]
+                                (defer (free! (mut (.status m))))
                                 (cond (< took 0)
                                         (break :answer (Unreachable (copy a "the program's reply is not bencode")))
                                       (= took 0) (break)
@@ -264,14 +266,13 @@
                                                                       :err (copy a (.err m))
                                                                       :ex (copy a (.ex m))
                                                                       :status (load status)
-                                                                      :notes (copy a (str (load notes))))))))
-                                          (free! (mut (.status m)))
+                                                                      :notes (copy a (as-str (load notes))))))))
                                           ; drop the reply: what follows it moves to the front
-                                          (let [rest (copy a (sub text took (len text)))]
+                                          (let [rest (subslice text took (len text))
+                                                (mut next) (ArrayList::new [u8] a)]
+                                            (extend! (mut next) (data rest) (len rest))
                                             (free! (mut buffer))
-                                            (set! buffer (StrBuf::new a))
-                                            (push-str! (mut buffer) rest)
-                                            (String::free! a rest))))))
+                                            (set! buffer (load next)))))))
                             0)))))]
             (alloc/free a chunk)
             (free! (mut buffer))
@@ -285,10 +286,10 @@
   (let [(mut at) (copy a dir)
         (mut port) -1]
     (loop
-      (let [(mut name) (StrBuf::new a)]
+      (let [(mut name) (StringBuilder::new a)]
         (push-str! (mut name) (load at))
         (push-str! (mut name) "/.nrepl-port")
-        (match (fs/read-file a (str (load name)))
+        (match (fs/read-file a (as-str (load name)))
           (Ok [text]
               (let [(mut end) 0]
                 (loop
@@ -297,7 +298,7 @@
                             (> (cast i64 (get text (load end))) 57))
                     (break))
                   (set! end (+ (load end) 1)))
-                (match (parse-int (cast String (subslice text 0 (load end))))
+                (match (String::parse-int (cast String (subslice text 0 (load end))))
                   (Some [n] (set! port n))
                   (None [] 0))
                 (alloc/free a text)

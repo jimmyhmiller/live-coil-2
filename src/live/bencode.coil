@@ -7,7 +7,7 @@
 (import "coil.alloc" :use [Allocator])
 (import "coil.primitive" :as primitive)
 (import "coil.slice" :use *)
-(import "coil.str" :use *)
+(import "coil.string" :use *)
 
 (export Request
         decode-request
@@ -205,15 +205,15 @@
               0))))
 
 ;;; A reply being written: a dictionary, open until `reply-finish!`.
-(defstruct Reply [(out StrBuf)])
+(defstruct Reply [(out StringBuilder)])
 
 (defn reply-new [(a (dyn Allocator))] (-> Reply)
-  (let [(mut out) (StrBuf::new a)]
+  (let [(mut out) (StringBuilder::new a)]
     (push-str! (mut out) "d")
     (Reply :out (load out))))
 
-(defn string! [(out (ptr StrBuf)) (value String)] (-> i64)
-  (push-i64! out (len value))
+(defn string! [(out (ptr StringBuilder)) (value String)] (-> i64)
+  (format! out "{}" (len value))
   (push-str! out ":")
   (push-str! out value)
   0)
@@ -257,4 +257,4 @@
 ;;; The reply's bytes, owned by the allocator it was made with.
 (defn reply-finish! [(reply (ptr Reply))] (-> (slice u8))
   (push-str! (field reply out) "e")
-  (finish-bytes! (field reply out)))
+  (into-bytes! (field reply out)))

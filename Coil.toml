@@ -5,3 +5,6 @@ source-roots = ["src", "tests"]
 [test]
 roots = ["tests"]
 suffixes = ["_test.coil"]
+
+[dependencies]
+interop = { path = "../meta-meta-coil" }

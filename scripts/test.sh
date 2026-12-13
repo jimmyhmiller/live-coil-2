@@ -8,6 +8,10 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 COIL=${COIL:-$(command -v coil)}
 [ -x "$COIL" ] || { echo "FAIL: no compiler (set COIL)"; exit 2; }
+if [ ! "$COIL" -ef "$PWD/scripts/test-compiler" ]; then
+  export LIVE_COIL_COMPILER=$COIL
+  COIL="$PWD/scripts/test-compiler"
+fi
 # each test's whole output, of which what follows prints the end
 LOGS=${LIVE_TEST_LOGS:-$(mktemp -d)}
 mkdir -p "$LOGS"

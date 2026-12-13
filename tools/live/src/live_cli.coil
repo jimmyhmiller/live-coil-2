@@ -45,7 +45,7 @@
 (import "coil.alloc" :as alloc :use [Allocator malloc-allocator])
 (import "coil.primitive" :as primitive)
 (import "coil.slice" :use *)
-(import "coil.str" :use *)
+(import "coil.string" :use *)
 (import "coil.io" :use *)
 (import "coil.arraylist" :use *)
 (import "coil.args" :as args)
@@ -59,15 +59,15 @@
 ;;; What a sync's records say, sorted for whoever reads them: what landed,
 ;;; what the program keeps until it starts again, and what it did not take.
 (defstruct Verdict
-  [(landed StrBuf)
-   (kept StrBuf)
-   (problems StrBuf)
+  [(landed StringBuilder)
+   (kept StringBuilder)
+   (problems StringBuilder)
    (count i64)
    ; what the program runs that no file says (sent with `eval`), and how many
-   (drift StrBuf)
+   (drift StringBuilder)
    (drifts i64)
    ; what is said but asks nothing of the agent: a file that is not the program's
-   (notes StrBuf)
+   (notes StringBuilder)
    ; how many functions compile again on their next call: their names say
    ; nothing an agent acts on, and a struct edit can defer hundreds
    (deferred i64)
@@ -78,20 +78,20 @@
    ; checks and waits to land, file by file, and how many; and of those, what
    ; is of the file the request named, and how many
    (holding bool)
-   (held StrBuf)
+   (held StringBuilder)
    (helds i64)
    (held-path String)
-   (held-asked StrBuf)
+   (held-asked StringBuilder)
    (helds-asked i64)
    ; the file the request named, while the files are held (`asked`)
    (asked String)
    ; how many forms did not land for a diagnostic of their own, and the forms
    ; that did not land with the rest of a submission that did not compile
    (pendings i64)
-   (rest StrBuf)
+   (rest StringBuilder)
    ; the diagnostics of forms found wrong only once others had been left out, with
    ; nothing landed: said with the rest of the submission, and not as mistakes apart
-   (others StrBuf)
+   (others StringBuilder)
    ; how many things the program keeps as they were until it restarts: a
    ; changed definition live does not give it again, one the files no longer
    ; have. The program lacks what its files say until then.
@@ -140,7 +140,7 @@
 ;;; Say what V has of the rest of a submission that did not compile, refused as KIND for
 ;;; WHY: what was wrong once others had been left out, WHY, and the forms it was.
 (defn say-rest! [(a (dyn Allocator)) (v (ptr Verdict)) (kind String) (why String)] (-> i64)
-  (let [(mut b) (StrBuf::new a)
+  (let [(mut b) (StringBuilder::new a)
         after (> (.pendings v) 0)]
     (push-str! (mut b) (cond (and after (.holding v))
                                "with those left out, the rest of the held change does not compile either, so none of it would land yet ("
@@ -151,34 +151,34 @@
                              :else "nothing of this edit landed ("))
     (push-str! (mut b) kind)
     (push-str! (mut b) "):")
-    (problem! v (str (load b)))
-    (when (> (len (str (.others v))) 0) (problem-detail! v (str (.others v))) 0)
+    (problem! v (as-str (load b)))
+    (when (> (len (as-str (.others v))) 0) (problem-detail! v (as-str (.others v))) 0)
     (when (> (len why) 0) (problem-detail! v why) 0)
-    (when (> (len (str (.rest v))) 0)
-      (let [(mut w) (StrBuf::new a)]
+    (when (> (len (as-str (.rest v))) 0)
+      (let [(mut w) (StringBuilder::new a)]
         (push-str! (mut w) (if (.holding v) "  waiting with it: " "  not landed with it: "))
-        (push-str! (mut w) (str (.rest v)))
-        (problem-detail! v (str (load w)))
+        (push-str! (mut w) (as-str (.rest v)))
+        (problem-detail! v (as-str (load w)))
         (free! (mut w))))
     (free! (mut b))
     0))
 
 ;;; Read the reply VALUE of a sync, a list of records, into a verdict.
 (defn verdict-of [(a (dyn Allocator)) (value String)] (-> Verdict)
-  (let [(mut v) (Verdict :landed (StrBuf::new a) :kept (StrBuf::new a)
-                         :problems (StrBuf::new a) :count 0
-                         :drift (StrBuf::new a) :drifts 0
-                         :notes (StrBuf::new a) :deferred 0
+  (let [(mut v) (Verdict :landed (StringBuilder::new a) :kept (StringBuilder::new a)
+                         :problems (StringBuilder::new a) :count 0
+                         :drift (StringBuilder::new a) :drifts 0
+                         :notes (StringBuilder::new a) :deferred 0
                          :earlier false
-                         :holding false :held (StrBuf::new a) :helds 0
-                         :held-path "" :held-asked (StrBuf::new a) :helds-asked 0 :asked ""
-                         :pendings 0 :rest (StrBuf::new a) :others (StrBuf::new a)
+                         :holding false :held (StringBuilder::new a) :helds 0
+                         :held-path "" :held-asked (StringBuilder::new a) :helds-asked 0 :asked ""
+                         :pendings 0 :rest (StringBuilder::new a) :others (StringBuilder::new a)
                          :restarts 0)]
     (match (reader/read-all a value 0)
-      (Err [_] (let [(mut b) (StrBuf::new a)]
+      (Err [_] (let [(mut b) (StringBuilder::new a)]
                  (push-str! (mut b) "the program's answer does not read: ")
                  (push-str! (mut b) value)
-                 (problem! (mut v) (str (load b)))))
+                 (problem! (mut v) (as-str (load b)))))
       (Ok [forms]
         (when (> (len (load forms)) 0)
           (let [top (elem forms 0)
@@ -199,7 +199,7 @@
                             (push-str! (mut (.others v)) (arg value r 4))
                             (push-str! (mut (.others v)) "\n")
                             0)
-                          (when (> (len (str (.rest v))) 0) (push-str! (mut (.rest v)) ", ") 0)
+                          (when (> (len (as-str (.rest v))) 0) (push-str! (mut (.rest v)) ", ") 0)
                           (push-str! (mut (.rest v)) "`")
                           (push-str! (mut (.rest v)) (arg value r 3))
                           (push-str! (mut (.rest v)) "` (")
@@ -217,7 +217,7 @@
                              "")]
                 (cond (with-others-left-out? value r head) 0
                       (= head "pending")
-                        (let [(mut b) (StrBuf::new a)]
+                        (let [(mut b) (StringBuilder::new a)]
                           (set! (.pendings v) (+ (.pendings v) 1))
                           (push-str! (mut b) "`") (push-str! (mut b) (arg value r 3))
                           (push-str! (mut b) "` (") (push-str! (mut b) (shown-path a (arg value r 1)))
@@ -225,14 +225,14 @@
                           (push-str! (mut b) (if (.holding v)
                                                  ") does not compile with the rest of the held change, so it would not land; fix it:"
                                                  ") does not compile, so the program still runs the old one; fix it and it lands:"))
-                          (problem! (mut v) (str (load b)))
+                          (problem! (mut v) (as-str (load b)))
                           (problem-detail! (mut v) (arg value r 4))
                           (free! (mut b)))
                       ; its compile was cancelled by an interrupt, as it ran
                       ; something at compile time that went on: not sent
                       ; again until the form changes
                       (= head "cancelled")
-                        (let [(mut b) (StrBuf::new a)]
+                        (let [(mut b) (StringBuilder::new a)]
                           (set! (.pendings v) (+ (.pendings v) 1))
                           (push-str! (mut b) "`") (push-str! (mut b) (arg value r 3))
                           (push-str! (mut b) "` (") (push-str! (mut b) (shown-path a (arg value r 1)))
@@ -243,41 +243,41 @@
                                                      ") was interrupted as it compiled, with the rest of its save: something ran on at compile time (a comptime or a macro) where it says, and no one form could be blamed, so none of them landed. They are sent again when a file of that save changes, or with `--retry` (`live sync --retry`, or `live land --retry` of held files):"
                                                    :else
                                                      ") was interrupted as it compiled, running at compile time (a comptime or a macro) where it says, so the program still runs the old one. It is not sent again until you change it, or with `--retry` (`live sync --retry`, or `live land --retry` of held files):"))
-                          (problem! (mut v) (str (load b)))
+                          (problem! (mut v) (as-str (load b)))
                           (problem-detail! (mut v) (arg value r 4))
                           (free! (mut b)))
                       ; what a constant is computed with landed, and the
                       ; constant was not computed again with it
                       (= head "not-computed-again")
-                        (let [(mut b) (StrBuf::new a)]
+                        (let [(mut b) (StringBuilder::new a)]
                           (set! (.pendings v) (+ (.pendings v) 1))
                           (push-str! (mut b) "what is computed at compile time with what landed was not computed again, and keeps the value it had, until what it calls changes or `live sync --retry`: ")
                           (push-str! (mut b) (text-of value r))
-                          (problem! (mut v) (str (load b)))
+                          (problem! (mut v) (as-str (load b)))
                           (free! (mut b)))
                       (= head "pending-delete")
-                        (let [(mut b) (StrBuf::new a)]
+                        (let [(mut b) (StringBuilder::new a)]
                           (set! (.pendings v) (+ (.pendings v) 1))
                           (push-str! (mut b) "`") (push-str! (mut b) (arg value r 2))
                           (push-str! (mut b) "` is no longer in ") (push-str! (mut b) (shown-path a (arg value r 1)))
                           (push-str! (mut b) (if (.holding v)
                                                  ", but deleting it would not land, so the program would keep it:"
                                                  ", but deleting it did not land, so the program still has it:"))
-                          (problem! (mut v) (str (load b)))
+                          (problem! (mut v) (as-str (load b)))
                           (problem-detail! (mut v) (arg value r 3))
                           (free! (mut b)))
                       (= head "paused")
-                        (let [(mut b) (StrBuf::new a)]
+                        (let [(mut b) (StringBuilder::new a)]
                           (push-str! (mut b) "`") (push-str! (mut b) (arg value r 1))
                           (push-str! (mut b) "` no longer typechecks against this edit and is PAUSED: a thread that calls it waits until it is fixed. Fix it next:")
-                          (problem! (mut v) (str (load b)))
+                          (problem! (mut v) (as-str (load b)))
                           (problem-detail! (mut v) (arg value r 2))
                           (free! (mut b)))
                       (= head "pending-migration")
-                        (let [(mut b) (StrBuf::new a)]
+                        (let [(mut b) (StringBuilder::new a)]
                           (push-str! (mut b) "the migration ") (push-str! (mut b) (shown-path a (arg value r 1)))
                           (push-str! (mut b) " did not land, and waits with the edit it is for; fix it:")
-                          (problem! (mut v) (str (load b)))
+                          (problem! (mut v) (as-str (load b)))
                           (problem-detail! (mut v) (arg value r 2))
                           (free! (mut b)))
                       (= head "rejected")
@@ -287,29 +287,29 @@
                       (= head "with-rest") 0
                       (= head "asked") 0
                       (= head "unreadable")
-                        (let [(mut b) (StrBuf::new a)]
+                        (let [(mut b) (StringBuilder::new a)]
                           (push-str! (mut b) (shown-path a (arg value r 1))) (push-str! (mut b) ":")
                           (push-str! (mut b) (arg value r 2)) (push-str! (mut b) ":")
                           (push-str! (mut b) (arg value r 3))
                           (push-str! (mut b) " does not read (") (push-str! (mut b) (arg value r 4))
                           (push-str! (mut b) "), so nothing of the file was sent")
-                          (problem! (mut v) (str (load b)))
+                          (problem! (mut v) (as-str (load b)))
                           (free! (mut b)))
                       (= head "module-changed")
-                        (let [(mut b) (StrBuf::new a)]
+                        (let [(mut b) (StringBuilder::new a)]
                           (push-str! (mut b) (shown-path a (arg value r 1)))
                           (push-str! (mut b) " now says it is the module ") (push-str! (mut b) (arg value r 3))
                           (push-str! (mut b) ", not ") (push-str! (mut b) (arg value r 2))
                           (push-str! (mut b) ": the running program cannot take that; restart it for the rename")
-                          (problem! (mut v) (str (load b)))
+                          (problem! (mut v) (as-str (load b)))
                           (free! (mut b)))
                       (or (= head "no-module") (= head "gone"))
-                        (let [(mut b) (StrBuf::new a)]
+                        (let [(mut b) (StringBuilder::new a)]
                           (push-str! (mut b) (shown-path a (arg value r 1)))
                           (push-str! (mut b) (if (= head "no-module")
                                                  ": the file has no (module …) form, so nothing of it was sent"
                                                  ": the file is gone; the program keeps what it had of it until it restarts"))
-                          (problem! (mut v) (str (load b)))
+                          (problem! (mut v) (as-str (load b)))
                           (free! (mut b)))
                       (= head "not-in-program")
                         (do
@@ -330,7 +330,7 @@
                         (do (set! (.holding v) true) 0)
                       (= head "held")
                         (let [path (shown-path a (arg value r 1))
-                              (mut item) (StrBuf::new a)]
+                              (mut item) (StringBuilder::new a)]
                           (push-str! (mut item) "`")
                           (push-str! (mut item) (arg value r 3))
                           (push-str! (mut item) "`")
@@ -346,23 +346,23 @@
                                 (push-str! (mut (.held v)) ": ")
                                 (set! (.held-path v) path)
                                 0))
-                          (push-str! (mut (.held v)) (str (load item)))
+                          (push-str! (mut (.held v)) (as-str (load item)))
                           (set! (.helds v) (+ (.helds v) 1))
                           (when (= path (.asked v))
                             (when (> (.helds-asked v) 0) (push-str! (mut (.held-asked v)) ", ") 0)
-                            (push-str! (mut (.held-asked v)) (str (load item)))
+                            (push-str! (mut (.held-asked v)) (as-str (load item)))
                             (set! (.helds-asked v) (+ (.helds-asked v) 1))
                             0)
                           (free! (mut item)))
                       (= head "taken-earlier")
-                        (let [(mut list) (StrBuf::new a)]
+                        (let [(mut list) (StringBuilder::new a)]
                           (push-str! (mut list) "(")
                           (push-str! (mut list) (arg value r 1))
                           (push-str! (mut list) ")")
-                          (let [(mut w) (verdict-of a (str (load list)))]
-                            (when (> (len (str (.landed w))) 0)
-                              (when (> (len (str (.landed v))) 0) (push-str! (mut (.landed v)) " ") 0)
-                              (push-str! (mut (.landed v)) (str (.landed w)))
+                          (let [(mut w) (verdict-of a (as-str (load list)))]
+                            (when (> (len (as-str (.landed w))) 0)
+                              (when (> (len (as-str (.landed v))) 0) (push-str! (mut (.landed v)) " ") 0)
+                              (push-str! (mut (.landed v)) (as-str (.landed w)))
                               0)
                             (set! (.deferred v) (+ (.deferred v) (.deferred w)))
                             (set! (.earlier v) true)
@@ -397,10 +397,10 @@
                           0)
                       :else
                         (do
-                          (when (> (len (str (.landed v))) 0) (push-str! (mut (.landed v)) " ") 0)
+                          (when (> (len (as-str (.landed v))) 0) (push-str! (mut (.landed v)) " ") 0)
                           (push-str! (mut (.landed v)) (text-of value r))
                           0))))
-            (when (and (not (load rejected)) (> (len (str (.others v))) 0))
+            (when (and (not (load rejected)) (> (len (as-str (.others v))) 0))
               (say-rest! a (mut v) "does-not-compile" "")
               0)
             0))))
@@ -411,7 +411,7 @@
 (defn shown-path [(a (dyn Allocator)) (path String)] (-> String)
   (let [dir (here a)]
     (if (and (> (len path) (+ (len dir) 1))
-             (starts-with path dir)
+             (String::starts-with? path dir)
              (= (cast i64 (get path (len dir))) 47))
         (sub path (+ (len dir) 1) (len path))
         path)))
@@ -419,7 +419,7 @@
 ;;; What V says, for a person or an agent. SAVED: it answers a save of one
 ;;; file (the hook), and of what is held it names what is of that file.
 (defn describe [(a (dyn Allocator)) (v (ptr Verdict)) (saved bool)] (-> String)
-  (let [(mut out) (StrBuf::new a)
+  (let [(mut out) (StringBuilder::new a)
         _ (when (.holding v)
             (push-str! (mut out) "live: the program's files are HELD (`live hold`): each save is checked against the running program, and none of it lands until `live land` (the end of the turn lands it too).\n")
             (cond (= (.helds v) 0) 0
@@ -428,17 +428,17 @@
                       (if (> (.helds-asked v) 0)
                           (do
                             (push-str! (mut out) "live: checked; of this file, waiting to land: ")
-                            (push-str! (mut out) (str (load (field v held-asked))))
+                            (push-str! (mut out) (as-str (load (field v held-asked))))
                             (when (> others 0)
                               (push-str! (mut out) "; and ")
-                              (push-i64! (mut out) others)
+                              (format! (mut out) "{}" others)
                               (push-str! (mut out) (if (= others 1) " form" " forms"))
                               (push-str! (mut out) " of other files (`live sync` lists them all)")
                               0)
                             0)
                           (do
                             (push-str! (mut out) "live: checked; ")
-                            (push-i64! (mut out) others)
+                            (format! (mut out) "{}" others)
                             (push-str! (mut out) (if (= others 1) " form" " forms"))
                             (push-str! (mut out) " of other files wait to land (`live sync` lists them)")
                             0))
@@ -447,13 +447,13 @@
                   :else
                     (do
                       (push-str! (mut out) "live: checked, and waiting to land as one edit:")
-                      (push-str! (mut out) (str (load (field v held))))
+                      (push-str! (mut out) (as-str (load (field v held))))
                       (push-str! (mut out) "\n")
                       0))
             0)
-        landed (str (load (field v landed)))
-        kept (str (load (field v kept)))
-        problems (str (load (field v problems)))]
+        landed (as-str (load (field v landed)))
+        kept (as-str (load (field v kept)))
+        problems (as-str (load (field v problems)))]
     (when (> (len landed) 0)
       (push-str! (mut out) (if (.earlier v)
                                "live: the running program had already taken this save (its own file watcher, or another sync, got to it first): "
@@ -463,27 +463,27 @@
       0)
     (when (> (.deferred v) 0)
       (push-str! (mut out) "live: ")
-      (push-i64! (mut out) (.deferred v))
+      (format! (mut out) "{}" (.deferred v))
       (push-str! (mut out) (if (= (.deferred v) 1)
                                " function that uses what changed compiles again on its next call\n"
                                " functions that use what changed compile again on their next call\n"))
       0)
-    (when (> (len (str (load (field v notes)))) 0)
-      (push-str! (mut out) (str (load (field v notes))))
+    (when (> (len (as-str (load (field v notes)))) 0)
+      (push-str! (mut out) (as-str (load (field v notes))))
       0)
     (when (> (len kept) 0)
       (push-str! (mut out) "live: the running program keeps these as they were until it RESTARTS, so it lacks what the files say until then. Restarting is the user's call: if you were asked not to restart it, say that a restart is needed for these:\n")
       (push-str! (mut out) kept)
       0)
-    (when (> (len (str (load (field v drift)))) 0)
+    (when (> (len (as-str (load (field v drift)))) 0)
       (push-str! (mut out) "live: the running program has these, sent with eval, and no file says them: a restart, which builds from the files, would lose them. Put them in their files, or leave them out on purpose:\n")
-      (push-str! (mut out) (str (load (field v drift))))
+      (push-str! (mut out) (as-str (load (field v drift))))
       0)
     (when (> (len problems) 0)
       (push-str! (mut out) "live: the running program did NOT take all of what the files say:\n")
       (push-str! (mut out) problems)
       0)
-    (when (= (len (str (load out))) 0)
+    (when (= (len (as-str (load out))) 0)
       (push-str! (mut out) "live: the running program already has the files as they are\n")
       0)
     (finish! (mut out))))
@@ -492,7 +492,7 @@
 
 (defn here [(a (dyn Allocator))] (-> String)
   (match (os/current-dir a)
-    (Ok [d] (os/OwnedString::slice d))
+    (Ok [d] d)
     (Err [_] (panic "live: the current directory cannot be read"))))
 
 (defn port-or-exit [(a (dyn Allocator)) (dir String)] (-> i64)
@@ -510,7 +510,7 @@
         ; whole, as the program, which runs elsewhere, cannot read it from here
         file (if (or (= (len given) 0) (= (cast i64 (get given 0)) 47))
                  given
-                 (let [(mut b) (StrBuf::new a)]
+                 (let [(mut b) (StringBuilder::new a)]
                    (push-str! (mut b) (here a))
                    (push-str! (mut b) "/")
                    (push-str! (mut b) given)
@@ -564,7 +564,7 @@
 ;;; Whether TEXT is a number `--print-length` takes: 0 or more, or -1.
 (defn print-length? [(text String)] (-> bool)
   (or (= text "-1")
-      (match (parse-int text) (Some [n] (>= n 0)) (None [] false))))
+      (match (String::parse-int text) (Some [n] (>= n 0)) (None [] false))))
 
 (defn eval-command [(a (dyn Allocator))] (-> i64)
   (let [(mut positional) (ArrayList::new [String] a)
@@ -605,7 +605,7 @@
               (do (println "{}" (.value reply)) 0)))))))
 
 ;;; TEXT as a JSON string.
-(defn push-json! [(out (ptr StrBuf)) (text String)] (-> i64)
+(defn push-json! [(out (ptr StringBuilder)) (text String)] (-> i64)
   (push-str! out "\"")
   (for [i 0 (len text)]
     (let [c (cast i64 (get text i))]
@@ -634,10 +634,19 @@
             (match (json/string-decode a d (json/token d at)) (Ok [s] s) (Err [_] ""))
             ""))))
 
+(defn hook-input! [(input (mut (ArrayList u8)))] (-> (Option String))
+  (match (read-to-end (stdin) (mut input))
+    (Err [_] (None))
+    (Ok [_] (match (String::from-utf8 (slice (load input)))
+              (Ok [text] (Some text))
+              (Err [_] (None))))))
+
 (defn hook-command [(a (dyn Allocator))] (-> i64)
-  (let [input (match (read-to-end a (stdin))
-                (Ok [b] (cast String (.bytes b)))
-                (Err [_] (panic "live: the hook's input cannot be read")))]
+  (let [(mut data) (ArrayList::new [u8] a)
+        input (match (hook-input! (mut data))
+                (Some [s] s)
+                (None [] (panic "live: the hook's input cannot be read")))]
+    (defer (free! (mut data)))
     (match (json/parse a input)
       (Err [_] (do (eprintln "live: the hook's input is not JSON") 0))
       (Ok [d]
@@ -658,16 +667,16 @@
                           0)
                         (push! (mut kv) "id") (push! (mut kv) "1")
                         (push! (mut kv) "op") (push! (mut kv) "sync")
-                        (let [(mut out) (StrBuf::new a)]
+                        (let [(mut out) (StringBuilder::new a)]
                           (match (client/ask a port (slice kv) "1")
                             (client/Unreachable [why]
                               (do
                                 (push-str! (mut out) "{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":")
-                                (let [(mut b) (StrBuf::new a)]
+                                (let [(mut b) (StringBuilder::new a)]
                                   (push-str! (mut b) "live: this project has a .nrepl-port, but ")
                                   (push-str! (mut b) why)
                                   (push-str! (mut b) ". The edit is only on disk.")
-                                  (push-json! (mut out) (str (load b))))
+                                  (push-json! (mut out) (as-str (load b))))
                                 (push-str! (mut out) "}}")
                                 0))
                             (client/Answered [reply]
@@ -691,7 +700,7 @@
                                       (push-json! (mut out) text)
                                       (push-str! (mut out) "}}")
                                       0)))))
-                          (println "{}" (str (load out)))
+                          (println "{}" (as-str (load out)))
                           0)))))))))))
 
 ;;; How to work on a live program, for an agent that is starting to.
@@ -725,7 +734,9 @@
 
 ;;; The directory a hook's input says the session is in, or the current one.
 (defn hook-dir [(a (dyn Allocator))] (-> String)
-  (let [input (match (read-to-end a (stdin)) (Ok [b] (cast String (.bytes b))) (Err [_] ""))]
+  (let [(mut data) (ArrayList::new [u8] a)
+        input (match (hook-input! (mut data)) (Some [s] s) (None [] ""))]
+    (defer (free! (mut data)))
     (match (json/parse a input)
       (Err [_] (here a))
       (Ok [d]
@@ -743,7 +754,9 @@
         0))))
 
 (defn stop-hook-command [(a (dyn Allocator))] (-> i64)
-  (let [input (match (read-to-end a (stdin)) (Ok [b] (cast String (.bytes b))) (Err [_] ""))]
+  (let [(mut data) (ArrayList::new [u8] a)
+        input (match (hook-input! (mut data)) (Some [s] s) (None [] ""))]
+    (defer (free! (mut data)))
     (match (json/parse a input)
       (Err [_] 0)
       (Ok [d]
@@ -761,11 +774,11 @@
                                     (match (ask-near a cwd "land" false) (Some [w] w) (None [] v1))
                                     v1)]
                     (when (> (+ (+ (.count v) (.drifts v)) (.restarts v)) 0)
-                      (let [(mut out) (StrBuf::new a)]
+                      (let [(mut out) (StringBuilder::new a)]
                         (push-str! (mut out) "{\"decision\":\"block\",\"reason\":")
                         (push-json! (mut out) (describe a (mut v) false))
                         (push-str! (mut out) "}")
-                        (println "{}" (str (load out)))
+                        (println "{}" (as-str (load out)))
                         0))
                     0)))))))))
 

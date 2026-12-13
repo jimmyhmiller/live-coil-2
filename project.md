@@ -10,9 +10,14 @@ callers. Built by the `live-coil` factory in `coil-factory`.
 
 ## Using it
 
-A program that loads `live` is live as a whole: every module of it, the
-toolchain's library excluded (the compiler says which files are the
-library's). A module that registers a checker or a transform is made live too. One `(import "live")` anywhere does it, or `coil build --use live`.
+Keep a checkout of `meta-meta-coil` beside `live-coil-2`. The dependency in
+[Coil.toml](Coil.toml) supplies the `interop` modules. Rebuild saved states
+when moving to this version.
+
+By default `(import "live")` anywhere, or `coil build --use live`, makes
+the whole program live. That includes modules that register a checker or
+transform. The toolchain's library, prebuilt interfaces, Live itself and
+the interop support modules are outside that set.
 The module that serves nREPL imports `live.nrepl` as well:
 
 ```coil
@@ -31,7 +36,7 @@ The module that serves nREPL imports `live.nrepl` as well:
 Build it with the compiler state the running program edits from, and run it:
 
 ```sh
-COIL_NAMESPACE_ROOTS=path/to/live-coil-2/src:. \
+COIL_NAMESPACE_ROOTS=path/to/live-coil-2/src:path/to/meta-meta-coil/src:. \
   coil build app.coil -o app --emit-state app.state
 ./app                       # the port is also in .nrepl-port
 ```
@@ -105,11 +110,36 @@ the server):
   program's state file is missing or is another build's, every `eval` replies
   `state-unavailable` and says where it looked.
 
-What is live: every `defn` of the program (generic or not, with pattern or
+What is live: every `defn` of the selected modules (generic or not, with pattern or
 constant type parameters), every method of its impls, every struct and every
 sum. A
 `defn*`, a function that takes or returns `Code`, and a function with a calling
 convention of its own (`:cc`) are compiled as written.
+
+### Composing metaprograms
+
+To make the app and host editable while leaving the project policy fixed,
+write `(live/only app.core platform.host)` literally at top level in the
+initial program. Use the modules' declared names. The form may appear once.
+Live remembers that choice for later submissions and rejects attempts to
+change it in an edit. This selects modules for lowering. The project still
+decides who can submit edits and which changes to accept.
+
+Import [live.interop](src/live/interop.coil) to inspect `contract` without
+loading Live. In a retained build or JIT session that loads `live`, include
+`(live.interop/pass)` in the project's checked plan. The `live.publication`
+source reports the public and implementation bindings of ordinary functions
+in the submission, generated helpers, installation entries and changes.
+The binding pair can have the same printed name. Compare compiler identities.
+The project chooses which mappings and omissions to approve for its checks.
+In a plain build where Live does no lowering, the project can explicitly
+choose `interop.publication/direct`.
+
+Live uses `interop.session` for `live.program` and `live.selection`. Other
+participants can own their own cells in the same compiler transaction. A
+failed check discards all the proposed changes. See
+`../meta-meta-coil/examples/live-safe` for a working project and
+`../meta-meta-coil/docs/contracts.md` for the protocol.
 
 ### Editing the files
 
@@ -1283,6 +1313,17 @@ apply in order (`demo/steps`), and any number in the source drags. Both windows
 are Coil on Veneer (`../veneer`).
 
 ## Tests
+
+The test drivers that set `COIL_NAMESPACE_ROOTS` explicitly can use
+`scripts/test-compiler` to include the sibling dependency. To exercise the
+shared session and an edit that changes stored data, run
+
+```sh
+COIL="$PWD/scripts/test-compiler" python3 tests/running/run.py -j 1 tests/running/scenarios/interop.scn
+```
+
+On Coil versions without `coil.str` or `HashMap::new-scalar`, older host,
+scenario runner and owner fixtures still refer to those removed APIs.
 
 `scripts/test.sh` runs everything:
 

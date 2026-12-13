@@ -12,7 +12,7 @@
 (import "coil.primitive" :as primitive)
 (import "coil.cc" :as cc)
 (import "coil.slice" :use *)
-(import "coil.str" :use *)
+(import "coil.string" :use *)
 (import "coil.arraylist" :use *)
 (import "coil.io" :use *)
 (import "coil.fs" :as fs)
@@ -200,7 +200,7 @@
 ;;; X, Y and Z joined, owned by A.
 (defn text3 [(a (dyn Allocator)) (x String) (y String) (z String)]
   (-> String)
-  (let [(mut out) (StrBuf::new a)]
+  (let [(mut out) (StringBuilder::new a)]
     (push-str! (mut out) x)
     (push-str! (mut out) y)
     (push-str! (mut out) z)
@@ -254,7 +254,7 @@
   (match (os/get-env a "LIVE_STATE")
     (Ok [found]
         (match found
-          (Some [text] (os/OwnedString::slice text))
+          (Some [text] text)
           (None [] (text3 a (self-path a) ".state" ""))))
     (Err [_] (text3 a (self-path a) ".state" ""))))
 
@@ -503,7 +503,7 @@
                       (set! (.adopted s) true)
                       (know-files! s)
                       true)
-                  (let [(mut why) (StrBuf::new a)]
+                  (let [(mut why) (StringBuilder::new a)]
                     (push-str! (mut why) "live: the compiler state at ")
                     (push-str! (mut why) path)
                     (push-str! (mut why) " is not this program's: ")
@@ -712,7 +712,7 @@
 ;;; forms are named `def…`, with the few exceptions listed.
 (defn definition? [(code String)] (-> bool)
   (let [head (head-of code)]
-    (or (starts-with head "def")
+    (or (starts-with? head "def")
         (or (= head "impl")
             (or (= head "const")
                 (or (= head "import")
@@ -791,10 +791,10 @@
 ;;; Why code that is COUNT forms, the first of them TEXT and no definition, is
 ;;; refused. Owned by A.
 (defn several-why [(a (dyn Allocator)) (text String) (count i64)] (-> String)
-  (let [(mut why) (StrBuf::new a)
+  (let [(mut why) (StringBuilder::new a)
         named (named-form a text)]
     (push-str! (mut why) "live: an eval is definitions, which land together, or one expression, which runs. This one is ")
-    (push-i64! (mut why) count)
+    (format! (mut why) "{}" count)
     (push-str! (mut why) " forms, and the first, ")
     (push-str! (mut why) named)
     (push-str! (mut why) ", is not a definition. Nothing of it was run or defined. Send each expression by itself, or several as one `(do …)`, and definitions in an eval of their own\n")
@@ -812,7 +812,7 @@
           (text3 a "" "" "")))
     (files/Readable [read]
       (let [(mut forms) read
-            (mut why) (StrBuf::new a)]
+            (mut why) (StringBuilder::new a)]
         (for [i 0 (len forms)]
           (let [f (get forms i)
                 text (sub code (.lo f) (.hi f))]
@@ -843,7 +843,7 @@
           (text3 a "" "" "")))
     (files/Readable [read]
       (let [(mut forms) read
-            (mut names) (StrBuf::new a)
+            (mut names) (StringBuilder::new a)
             (mut count) 0
             env (jit/jit-env-current (field s session))]
         (for [i 0 (len forms)]
@@ -860,7 +860,7 @@
             (String::free! a name)))
         (when (and others (= (load count) (len forms)))
           (free! (mut names))
-          (set! names (StrBuf::new a))
+          (set! names (StringBuilder::new a))
           0)
         (jit/jit-env-release! (field s session) env)
         (files/free-forms! a (mut forms))
@@ -898,7 +898,7 @@
 ;;; was cancelled as the program's own ran on there.
 (defn failed-computing? [(s (ptr Server))] (-> bool)
   (let [text (jit/jit-diagnostic (field s session))]
-    (or (match (find text "error: code run at compile time ") (Some [_] true) (None [] false))
+    (or (match (String::find text "error: code run at compile time ") (Some [_] true) (None [] false))
         (ran-on? s))))
 
 ;;; What the client of the edit of NS that Coil just refused is told besides its
@@ -906,7 +906,7 @@
 ;;; OFFSET in its submission.
 (defn stray-in-edit [(s (ptr Server)) (a (dyn Allocator)) (ns String) (code String) (offset i64)] (-> String)
   (cond (failed-computing? s) (ran-as-it-was-why s a ns code)
-        (match (find (jit/jit-diagnostic (field s session)) "so it exists only while compiling and cannot run")
+        (match (String::find (jit/jit-diagnostic (field s session)) "so it exists only while compiling and cannot run")
           (Some [_] true)
           (None [] false))
           (only-compiled-why s a ns code)
@@ -939,7 +939,7 @@
    ; the function the expression was compiled as
    (name String)
    ; what it writes its value to
-   (out StrBuf)
+   (out StringBuilder)
    ; whether its client was answered already: it called a paused function
    (answered bool)
    ; its turn among the expressions that are to begin (`live.rt/expression-next!`)
@@ -961,7 +961,7 @@
     (let [runs (not (.cancelled run))]
       (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))
       (when runs
-        (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr StrBuf)] i64)
+        (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr StringBuilder)] i64)
                                             (.code run))
                             (field run out))
         0)
@@ -975,11 +975,11 @@
               asked
                 (let [why (text3 (alloc/malloc-allocator)
                                  "live: the expression had run to its end as its interrupt came: all of it was done, and it answered "
-                                 (str (load (field run out))) "\n")]
+                                 (as-str (load (field run out))) "\n")]
                   (interrupted! (.connection run) (.id run) (.session run) why)
                   (String::free! (alloc/malloc-allocator) why))
               :else
-                (answer! (.connection run) (.id run) (.session run) (.ns run) (str (load (field run out)))))))
+                (answer! (.connection run) (.id run) (.session run) (.ns run) (as-str (load (field run out)))))))
     (ran! run)
     (primitive/cast (ptr i8) 0)))
 
@@ -1342,14 +1342,14 @@
 (defn ran-on? [(s (ptr Server))] (-> bool)
   (let [text (jit/jit-diagnostic (field s session))
         here "compile-time evaluation was running here when it was cancelled"]
-    (if (match (find text "compile-time evaluation was running at ") (Some [_] true) (None [] false))
+    (if (match (String::find text "compile-time evaluation was running at ") (Some [_] true) (None [] false))
         ; compiled code of the program, which says its own place
         true
-        (match (find text here)
+        (match (String::find text here)
           (None [] false)
           (Some [at]
             (let [rest (sub text (+ at (len here)) (len text))]
-              (match (find rest "--> ")
+              (match (String::find rest "--> ")
                 (None [] false)
                 (Some [arrow]
                   (let [from (+ arrow 4)
@@ -1357,9 +1357,9 @@
                     (loop (if (or (>= (load to) (len rest)) (= (cast i64 (get rest (load to))) 10)) (break) (set! to (+ (load to) 1))))
                     ; a turn of a loop of the program's is live.rt's to look at
                     (let [place (sub rest from (load to))]
-                      (not (or (starts-with place "<bundled")
-                               (starts-with place "<prelude")
-                               (match (find place "/live.coil:") (Some [_] true) (None [] false))))))))))))))
+                      (not (or (starts-with? place "<bundled")
+                               (starts-with? place "<prelude")
+                               (match (String::find place "/live.coil:") (Some [_] true) (None [] false))))))))))))))
 
 ;;; What to say of the session's last submission, which an interrupt stopped:
 ;;; Coil's diagnostic, or live's word when it compiled and did not land.
@@ -1423,7 +1423,7 @@
 ;;; lock held.
 (defn retirements [(s (ptr Server)) (a (dyn Allocator)) (ns String)]
   (-> String)
-  (let [(mut forms) (StrBuf::new a)]
+  (let [(mut forms) (StringBuilder::new a)]
     (for [i 0 (/ (len (.finished s)) 2)]
       (when (= (get (.finished s) (* i 2)) ns)
         (push-str! (mut forms) "(retire-defn ")
@@ -1575,7 +1575,7 @@
 ;;; the server's lock held.
 ;;; TEXT as a string of Coil's, owned by A.
 (defn quoted-text [(a (dyn Allocator)) (text String)] (-> String)
-  (let [(mut out) (StrBuf::new a)]
+  (let [(mut out) (StringBuilder::new a)]
     (push-quoted! (mut out) text)
     (finish! (mut out))))
 
@@ -1637,7 +1637,7 @@
                 status (compile-ahead! s a source ordinary)]
             (let [landed (= status 0)]
               (unless landed
-                (let [(mut why) (StrBuf::new a)]
+                (let [(mut why) (StringBuilder::new a)]
                   (push-str! (mut why) "live: a thread waits on the paused function ")
                   (push-str! (mut why) name)
                   (push-str! (mut why) ", inside ")
@@ -1939,12 +1939,12 @@
       (let [at (jit/jit-diagnostic-offset session d)]
         (when (and (not (jit/jit-diagnostic-error? session d)) (and (>= at from) (< at to)))
           (let [whole (jit/jit-diagnostic-text session d)
-                text (if (starts-with whole "warning: ") (sub whole 9 (len whole)) whole)
+                text (if (starts-with? whole "warning: ") (sub whole 9 (len whole)) whole)
                 trimmed (if (and (> (len text) 0) (= (cast i64 (get text (- (len text) 1))) 10))
                             (sub text 0 (- (len text) 1))
                             text)
-                first (match (find trimmed "\n") (Some [end] (sub trimmed 0 end)) (None [] trimmed))
-                (mut had) (match (find said first) (Some [_] true) (None [] false))]
+                first (match (String::find trimmed "\n") (Some [end] (sub trimmed 0 end)) (None [] trimmed))
+                (mut had) (match (String::find said first) (Some [_] true) (None [] false))]
             (for [i 0 (len out)] (when (= (get out i) trimmed) (set! had true) 0))
             (unless (load had) (push! (mut out) trimmed) 0)
             0)
@@ -1953,7 +1953,7 @@
 
 ;;; Add to OUT, a list of records being written, `(warning TEXT)` for each of
 ;;; `kept-warnings`.
-(defn push-warnings! [(out (ptr StrBuf)) (s (ptr Server)) (from i64) (to i64) (said String)] (-> i64)
+(defn push-warnings! [(out (ptr StringBuilder)) (s (ptr Server)) (from i64) (to i64) (said String)] (-> i64)
   (let [(mut warnings) (kept-warnings s from to said)]
     (for [i 0 (len warnings)]
       (open-record! out "(warning ")
@@ -1964,10 +1964,10 @@
 
 ;;; The records of `push-warnings!`, as a list, or "" for none. Owned by A.
 (defn warnings-of [(s (ptr Server)) (a (dyn Allocator)) (from i64) (to i64) (said String)] (-> String)
-  (let [(mut out) (StrBuf::new a)]
+  (let [(mut out) (StringBuilder::new a)]
     (push-str! (mut out) "(")
     (push-warnings! (mut out) s from to said)
-    (if (= (len (str (load out))) 1)
+    (if (= (len (as-str (load out))) 1)
         (do (free! (mut out)) (copy ""))
         (do (push-str! (mut out) ")") (finish! (mut out))))))
 
@@ -1976,7 +1976,7 @@
 (defn with-warnings [(a (dyn Allocator)) (report String) (warnings String)] (-> String)
   (if (= (len warnings) 0)
       (text3 a report "" "")
-      (let [(mut out) (StrBuf::new a)]
+      (let [(mut out) (StringBuilder::new a)]
         (push-str! (mut out) "(")
         (push-records! (mut out) report)
         (push-records! (mut out) warnings)
@@ -2121,7 +2121,7 @@
                         :session (copy session)
                         :ns (copy ns)
                         :name (copy name)
-                        :out (StrBuf::new a)
+                        :out (StringBuilder::new a)
                         :answered false
                         :label (text3 a "the expression sent as `" id "`")
                         :began false
@@ -2170,20 +2170,20 @@
                            (tail String)
                            (origin Origin)
                            (entry String)] (-> Compiled)
-  (let [(mut source) (StrBuf::new a)]
+  (let [(mut source) (StringBuilder::new a)]
     (push-str! (mut source) "(module ")
     (push-str! (mut source) ns)
     (push-str! (mut source) ")\n(import \"live\")\n")
-    (let [imports-start (len (str (load source)))]
+    (let [imports-start (len (as-str (load source)))]
     (push-str! (mut source) imports)
-    (let [imports-end (len (str (load source)))]
+    (let [imports-end (len (as-str (load source)))]
     (when (> (len imports) 0) (push-str! (mut source) "\n") 0)
     (push-str! (mut source) retired)
     (push-str! (mut source) head)
     (push-str! (mut source) "\n")
-    (let [start (len (str (load source)))]
+    (let [start (len (as-str (load source)))]
       (push-str! (mut source) code)
-      (let [end (len (str (load source)))
+      (let [end (len (as-str (load source)))
             ; in order, as Coil takes them: the imports' place, then the code's
             (mut places) (if (> (len imports) 0)
                              (places-of a imports-origin imports-start imports-end)
@@ -2199,8 +2199,8 @@
                        (submitting! s)
                        (let [status (loop
                                       (let [status (if (= (len entry) 0)
-                                                       (jit/jit-compile! (field s session) (str (load source)))
-                                                       (jit/jit-compile-with-entry! (field s session) (str (load source)) entry))]
+                                                       (jit/jit-compile! (field s session) (as-str (load source)))
+                                                       (jit/jit-compile-with-entry! (field s session) (as-str (load source)) entry))]
                                         (unless (again-when-free? s) (break status))))]
                          (submitted! s false)
                          status))
@@ -2222,14 +2222,14 @@
 ;;; The next expression's function name, owned by A.
 (defn expression-name! [(s (ptr Server)) (a (dyn Allocator))] (-> String)
   (set! (.expressions s) (+ (.expressions s) 1))
-  (let [(mut name) (StrBuf::new a)]
+  (let [(mut name) (StringBuilder::new a)]
     (push-str! (mut name) "live--expression-")
-    (push-i64! (mut name) (.expressions s))
+    (format! (mut name) "{}" (.expressions s))
     (finish! (mut name))))
 
 ;;; TEXT with each FROM in it replaced by TO. Owned by A.
 (defn replaced [(a (dyn Allocator)) (text String) (from String) (to String)] (-> String)
-  (let [(mut out) (StrBuf::new a)
+  (let [(mut out) (StringBuilder::new a)
         (mut i) 0]
     (loop
       (when (>= (load i) (len text)) (break))
@@ -2248,22 +2248,22 @@
 ;;; none, at what live wrote around it, is left out. Owned by A.
 (defn expression-diagnostic [(s (ptr Server)) (a (dyn Allocator)) (ns String) (name String) (in-code bool)]
   (-> String)
-  (let [(mut text) (StrBuf::new a)
+  (let [(mut text) (StringBuilder::new a)
         (mut left-out) false
         wrapper (text3 a "in '" ns ".")
         whole (text3 a wrapper name "': ")]
     (when in-code
       (for [d 0 (jit/jit-diagnostic-count (field s session))]
         (let [one (jit/jit-diagnostic-text (field s session) d)]
-          (match (find one "live: the checker inferred no type for this value")
+          (match (String::find one "live: the checker inferred no type for this value")
             (Some [_] (set! left-out true))
             (None []
-              (do (when (> (len (str (load text))) 0) (push-str! (mut text) "\n") 0)
+              (do (when (> (len (as-str (load text))) 0) (push-str! (mut text) "\n") 0)
                   (push-str! (mut text) one)
                   0)))))
       0)
     (let [said (replaced a
-                         (if (load left-out) (str (load text)) (jit/jit-diagnostic (field s session)))
+                         (if (load left-out) (as-str (load text)) (jit/jit-diagnostic (field s session)))
                          whole
                          "")]
       (free! (mut text))
@@ -2307,7 +2307,7 @@
     (String::free! a head)
     (let [whole (jit/jit-diagnostic (field s session))
           ; where it is, is the entry, which the client never wrote
-          said (match (find whole "\n  -->")
+          said (match (String::find whole "\n  -->")
                  (Some [at] (sub whole 0 at))
                  (None [] whole))
           reaches (text3 a "the entry reaches '" ns ".")
@@ -2315,7 +2315,7 @@
           once (replaced a said itself "the expression")
           ; the entry ran, and rejected the submission: Coil has nothing to say
           unsaid (or (= (.status compiled) 0)
-                     (match (find whole "the transaction entry rejected the candidate")
+                     (match (String::find whole "the transaction entry rejected the candidate")
                        (Some [_] true)
                        (None [] false)))
           why (if unsaid
@@ -2354,9 +2354,9 @@
 ;;; the list length it prints, PRINT-LENGTH, bound to `live--length`, and the
 ;;; printer. Owned by A.
 (defn printer-tail! [(a (dyn Allocator)) (print-length i64) (printer String)] (-> String)
-  (let [(mut tail) (StrBuf::new a)]
+  (let [(mut tail) (StringBuilder::new a)]
     (push-str! (mut tail) "live--length ")
-    (push-i64! (mut tail) print-length)
+    (format! (mut tail) "{}" print-length)
     (push-str! (mut tail) "]\n(do ")
     (push-str! (mut tail) printer)
     (push-str! (mut tail) " 0))")
@@ -2459,7 +2459,7 @@
               (refuse! c id session "does-not-compile" why))
           (String::free! a why)
           0)
-        (let [(mut printer) (StrBuf::new a)]
+        (let [(mut printer) (StringBuilder::new a)]
           (retired! s ns)
           (reclaim! s)
           (when (> (len imports) 0)
@@ -2476,10 +2476,10 @@
                 (do
                   ; it only writes the printer's source: it reads nothing of the
                   ; program, so it runs here
-                  (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr StrBuf)] i64) writes)
+                  (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr StringBuilder)] i64) writes)
                                       (mut printer))
                   (evaluate-printed! c id session ns imports imports-origin code origin print-length
-                                     (str (load printer))))))
+                                     (as-str (load printer))))))
           (free! (mut printer))
           0))
     (String::free! a subject)
@@ -2565,7 +2565,7 @@
               (let [(mut t) t0]
                 ; live's own modules are code the program is made live with,
                 ; not the program: no edit is sent to them (`live/own-module?`)
-                (if (or (= (.module t) "live") (starts-with (.module t) "live."))
+                (if (or (= (.module t) "live") (starts-with? (.module t) "live."))
                     (do (files/tracked-free! a (mut t)) 0)
                     ; where the file is from here: a path the build named
                     ; whole is that file; one it named from where it ran is
@@ -2610,7 +2610,7 @@
     (load at)))
 
 ;;; TEXT as a Coil string literal.
-(defn push-quoted! [(out (ptr StrBuf)) (text String)] (-> i64)
+(defn push-quoted! [(out (ptr StringBuilder)) (text String)] (-> i64)
   (push-str! out "\"")
   (for [i 0 (len text)]
     (let [c (cast i64 (get text i))]
@@ -2673,7 +2673,7 @@
 ;;; The migrations waiting in `migrations-dir`, in the order of their names.
 ;;; One that does not read, or names no module, is said in REPORT and left
 ;;; where it is.
-(defn read-migrations! [(a (dyn Allocator)) (report (ptr StrBuf))] (-> (ArrayList Migration))
+(defn read-migrations! [(a (dyn Allocator)) (report (ptr StringBuilder))] (-> (ArrayList Migration))
   (let [(mut names) (ArrayList::new [String] a)
         (mut out) (ArrayList::new [Migration] a)]
     (match (fs/Directory::open a (migrations-dir))
@@ -2716,8 +2716,8 @@
               (files/Unreadable [message line column]
                 (do (open-record! report "(unreadable ")
                     (push-quoted! report path)
-                    (push-str! report " ") (push-i64! report line)
-                    (push-str! report " ") (push-i64! report column)
+                    (push-str! report " ") (format! report "{}" line)
+                    (push-str! report " ") (format! report "{}" column)
                     (push-str! report " ") (push-quoted! report message)
                     (push-str! report ")")
                     (String::free! a message) (String::free! a text) (String::free! a path) (String::free! a name)
@@ -2757,7 +2757,7 @@
       (Ok [there] (when (not there) (fs/create-dir a dir 493) 0))
       (Err [_] 0))
     (let [to (text3 a dir "/" (.name m))]
-      (match (fs/rename-file a (.path m) to)
+      (match (fs/rename a (.path m) to)
         (Ok [_] 0)
         (Err [_] (panic "live.nrepl: a migration that landed could not be moved to .live/migrations/applied")))
       (String::free! a to))
@@ -2894,7 +2894,7 @@
 
 ;;; Push to OUT each name TEXT says, as it is defined: a qualified one without
 ;;; its module (`sh/area` is `area`), each followed by a space.
-(defn push-names! [(out (ptr StrBuf)) (text String)] (-> i64)
+(defn push-names! [(out (ptr StringBuilder)) (text String)] (-> i64)
   (let [(mut from) 0
         (mut slash) -1]
     (for [i 0 (+ (len text) 1)]
@@ -2921,7 +2921,7 @@
     (if (< (load before) 0)
         ""
         (let [path (sub place 0 (load before))
-              line (match (parse-int (sub place (+ (load before) 1) (load last)))
+              line (match (String::parse-int (sub place (+ (load before) 1) (load last)))
                      (Some [n] n)
                      (None [] -1))
               (mut key) ""]
@@ -2942,19 +2942,19 @@
 ;;; round 40): the function a `comptime` ran on may be what was fixed.
 (defn cancel-depends [(s (ptr Server)) (a (dyn Allocator)) (parts (ptr (ArrayList Part)))
                       (text String) (diag String)] (-> String)
-  (let [(mut out) (StrBuf::new a)
+  (let [(mut out) (StringBuilder::new a)
         marker "was running here when it was cancelled"
         arrow "--> "]
     (push-str! (mut out) " ")
     (push-names! (mut out) text)
     (let [(mut rest) diag]
       (loop
-        (match (find (load rest) marker)
+        (match (String::find (load rest) marker)
           (None [] (break))
           (Some [at]
               (let [after (sub (load rest) (+ at (len marker)) (len (load rest)))]
                 (set! rest after)
-                (match (find after arrow)
+                (match (String::find after arrow)
                   (None [] (break))
                   (Some [p]
                       (let [from (+ p (len arrow))
@@ -2980,7 +2980,7 @@
       (when (= (get depends i) 32)
         (when (and (not (load shared)) (> i (load from)))
           (let [wanted (text3 a " " (sub depends (load from) i) " ")]
-            (match (find sent wanted) (Some [_] (set! shared true)) (None [] 0))
+            (match (String::find sent wanted) (Some [_] (set! shared true)) (None [] 0))
             (String::free! a wanted)
             0))
         (set! from (+ i 1))
@@ -2999,7 +2999,7 @@
                                     (parts (ptr (ArrayList Part)))
                                     (texts (ptr (ArrayList String)))
                                     (whys (ptr (ArrayList (ArrayList String))))] (-> i64)
-  (let [(mut sent) (StrBuf::new a)]
+  (let [(mut sent) (StringBuilder::new a)]
     (push-str! (mut sent) " ")
     (for [k 0 (len (load parts))]
       (let [part (elem parts k)]
@@ -3008,7 +3008,7 @@
             (push-str! (mut sent) (.key (get (.forms (.plan part)) (get (.touched (.plan part)) i))))
             (push-str! (mut sent) " ")
             0))))
-    (let [names (str (load sent))]
+    (let [names (as-str (load sent))]
       (when (> (len names) 1)
         (for [k 0 (len (load parts))]
           (let [part (elem parts k)
@@ -3075,14 +3075,14 @@
 
 ;;; Begin a record of OUT, a list being written, with TEXT: after a space when
 ;;; another record is before it.
-(defn open-record! [(out (ptr StrBuf)) (text String)] (-> i64)
-  (when (> (len (str (load out))) 1) (push-str! out " ") 0)
+(defn open-record! [(out (ptr StringBuilder)) (text String)] (-> i64)
+  (when (> (len (as-str (load out))) 1) (push-str! out " ") 0)
   (push-str! out text)
   0)
 
 ;;; The records of LIST, the text of a list of records as an edit's report is
 ;;; (`live/last-report`), among those OUT holds.
-(defn push-records! [(out (ptr StrBuf)) (list String)] (-> i64)
+(defn push-records! [(out (ptr StringBuilder)) (list String)] (-> i64)
   (if (and (>= (len list) 2)
            (= (cast i64 (get list 0)) 40)
            (= (cast i64 (get list (- (len list) 1))) 41))
@@ -3210,7 +3210,7 @@
                 (files/Import []
                   (when (and (> (len (.key f)) 0)
                              (not (= (.key f) "live"))
-                             (not (starts-with (.key f) "live."))
+                             (not (starts-with? (.key f) "live."))
                              (not (tracked-module? s (.key f))))
                     (push! (mut wanted) (copy (.key f)))
                     0))
@@ -3300,14 +3300,14 @@
                 definition (match (.kind f)
                              (files/Named [] true)
                              (files/Impl [] true)
-                             (files/Other [] (not (starts-with text "(live/")))
+                             (files/Other [] (not (starts-with? text "(live/")))
                              (_ false))]
             ; a definition a file has that an eval deletes: the file's
             ; tracker forgets it, and the next sync sends it again (research
             ; round 34). What an eval gave the program of it is gone: it is
             ; not drift (research round 52)
-            (when (starts-with text "(live/delete ")
-              (let [name (trim (sub text (len "(live/delete ") (- (len text) 1)))]
+            (when (starts-with? text "(live/delete ")
+              (let [name (String::trim (sub text (len "(live/delete ") (- (len text) 1)))]
                 (undrift! s a ns name)
                 (for [k 0 (len (.files s))]
                   (let [file (elem (mut (.files s)) k)]
@@ -3354,7 +3354,7 @@
 ;;; file says so and the program has not taken from it (a save that was rejected,
 ;;; or is not sent yet) is not said, and is kept: the file may be put back, and
 ;;; then no file says it (research round 63).
-(defn report-drift! [(s (ptr Server)) (a (dyn Allocator)) (report (ptr StrBuf))] (-> i64)
+(defn report-drift! [(s (ptr Server)) (a (dyn Allocator)) (report (ptr StringBuilder))] (-> i64)
   (let [(mut k) 0]
     (loop
       (when (>= (load k) (len (.drift s))) (break))
@@ -3422,16 +3422,16 @@
 ;;; FILE MODULE DIAGNOSTIC)`, as the last sync left them). Written whole and then moved in,
 ;;; so a reader never sees half of it.
 (defn write-status! [(s (ptr Server)) (a (dyn Allocator))] (-> i64)
-  (let [(mut out) (StrBuf::new a)]
+  (let [(mut out) (StringBuilder::new a)]
     (push-str! (mut out) "(live-status\n  (pid ")
-    (push-i64! (mut out) (primitive/cast i64 (getpid)))
+    (format! (mut out) "{}" (primitive/cast i64 (getpid)))
     (push-str! (mut out) ")")
     (for [i 0 (len (.files s))]
       (let [f (elem (mut (.files s)) i)]
         (push-str! (mut out) "\n  (file ")
         (push-quoted! (mut out) (.path f))
         (push-str! (mut out) " ")
-        (push-i64! (mut out) (.seen f))
+        (format! (mut out) "{}" (.seen f))
         (push-str! (mut out) (.status f))
         (push-str! (mut out) ")")))
     (for [i 0 (len (.drift s))]
@@ -3450,8 +3450,8 @@
       (Ok [there] (when (not there) (fs/create-dir a ".live" 493) 0))
       (Err [_] 0))
     (let [temporary (text3 a (status-path) ".new" "")]
-      (match (fs/write-file a temporary (str (load out)))
-        (Ok [_] (match (fs/rename-file a temporary (status-path))
+      (match (fs/write-file a temporary (as-str (load out)))
+        (Ok [_] (match (fs/rename a temporary (status-path))
                   (Ok [_] 0)
                   (Err [_] (eprintln "live: .live/status could not be written") 0)))
         (Err [_] (eprintln "live: .live/status could not be written") 0))
@@ -3498,7 +3498,7 @@
 ;;; reply). Called with the edits' turn and the
 ;;; server's lock held; answers with the lock held and the turn let go.
 (defn converge! [(s (ptr Server)) (a (dyn Allocator)) (only String) (whole bool) (retry bool)] (-> String)
-  (let [(mut report) (StrBuf::new a)
+  (let [(mut report) (StringBuilder::new a)
         ; whether what WHOLE sends did not land, and the files are held again
         (mut unlanded) false
         (mut parts) (ArrayList::new [Part] a)
@@ -3568,8 +3568,8 @@
                   (files/NotRead [message line column]
                     (do (open-record! (mut report) "(unreadable ")
                         (push-quoted! (mut report) (.path f))
-                        (push-str! (mut report) " ") (push-i64! (mut report) line)
-                        (push-str! (mut report) " ") (push-i64! (mut report) column)
+                        (push-str! (mut report) " ") (format! (mut report) "{}" line)
+                        (push-str! (mut report) " ") (format! (mut report) "{}" column)
                         (push-str! (mut report) " ") (push-quoted! (mut report) message)
                         (push-str! (mut report) ")")
                         (String::free! a message) (String::free! a text) 0))
@@ -3647,7 +3647,7 @@
       (loop
         (when (load done) (break))
         (for [m 0 (len migrations)] (set! (.sent (elem (mut migrations) m)) false))
-        (let [(mut source) (StrBuf::new a)
+        (let [(mut source) (StringBuilder::new a)
               (mut places) (ArrayList::new [Place] a)
               (mut items) (ArrayList::new [Item] a)
               ; the modules whose expressions this submission retires
@@ -3677,13 +3677,13 @@
                   (for [i 0 (len (.touched (.plan part)))]
                     (when (not (get (.out part) i))
                       (let [form (get (.forms (.plan part)) (get (.touched (.plan part)) i))
-                            start (len (str (load source)))]
+                            start (len (as-str (load source)))]
                         (push-str! (mut source) (sub text (.lo form) (.hi form)))
                         (push! (mut items) (Item :file k :form i :delete -1 :migration -1 :start start
-                                                 :end (len (str (load source)))))
+                                                 :end (len (as-str (load source)))))
                         (push! (mut places) (Place :file (.path f) :line (.line form)
                                                    :column (.column form) :start start
-                                                   :end (len (str (load source)))))
+                                                   :end (len (as-str (load source)))))
                         (push-str! (mut source) "\n"))
                       0))
                   ; the migrations of this module, after the definitions they
@@ -3695,28 +3695,28 @@
                       (for [m 0 (len migrations)]
                         (let [mig (elem (mut migrations) m)]
                           (when (and (not (.out mig)) (not (.applied mig)) (= (.module mig) module))
-                            (let [start (len (str (load source)))]
+                            (let [start (len (as-str (load source)))]
                               (for [i 0 (len (.forms mig))]
                                 (let [form (get (.forms mig) i)
-                                      at (len (str (load source)))]
+                                      at (len (as-str (load source)))]
                                   (push-str! (mut source) (sub (.text mig) (.lo form) (.hi form)))
                                   (push! (mut places) (Place :file (.path mig) :line (.line form)
                                                              :column (.column form) :start at
-                                                             :end (len (str (load source)))))
+                                                             :end (len (as-str (load source)))))
                                   (push-str! (mut source) "\n")))
                               (push! (mut items) (Item :file -1 :form -1 :delete -1 :migration m
-                                                       :start start :end (len (str (load source)))))
+                                                       :start start :end (len (as-str (load source)))))
                               (set! (.sent mig) true))
                             0)))
                       0))
                   (for [i 0 (len (.deletes (.plan part)))]
                     (when (not (get (.out-deletes part) i))
-                      (let [start (len (str (load source)))]
+                      (let [start (len (as-str (load source)))]
                         (push-str! (mut source) "(live/delete ")
                         (push-str! (mut source) (get (.deletes (.plan part)) i))
                         (push-str! (mut source) ")")
                         (push! (mut items) (Item :file k :form -1 :delete i :migration -1 :start start
-                                                 :end (len (str (load source)))))
+                                                 :end (len (as-str (load source)))))
                         (push-str! (mut source) "\n"))
                       0))
                   0))))
@@ -3724,12 +3724,12 @@
               (do (set! done true) 0)
               (let [status (if (.held s)
                                (do (forget-interrupted! s)
-                                   (check-edit! s a (str (load source)) (mut places)))
+                                   (check-edit! s a (as-str (load source)) (mut places)))
                                (do
                                  ; what it waits for is said to its client
                                  (editing-asker! s)
                                  (forget-interrupted! s)
-                                 (let [status (compile-edit! s a (str (load source)) (mut places) whole)]
+                                 (let [status (compile-edit! s a (as-str (load source)) (mut places) whole)]
                                    (set! (.editing s) (primitive/cast (ptr Connection) 0))
                                    status)))
                     kind (jit/jit-condition-kind (field s session))
@@ -3754,7 +3754,7 @@
                                 (open-record! (mut report) "(held ")
                                 (push-quoted! (mut report) (.path f))
                                 (push-str! (mut report) " ")
-                                (push-i64! (mut report) (.line form))
+                                (format! (mut report) "{}" (.line form))
                                 (push-str! (mut report) " ")
                                 (push-quoted! (mut report) (.key form))
                                 (push-str! (mut report) ")"))
@@ -3778,7 +3778,7 @@
                           (for [i 0 (len (.after part))]
                             (when (get (.after part) i) (set! later true) 0))))
                       ; the records of the sync's first edit on are what it took
-                      (unless (load sent) (set! landed-from (len (str (load report)))) 0)
+                      (unless (load sent) (set! landed-from (len (as-str (load report)))) 0)
                       (set! sent true)
                       (for [r 0 (len retiring)] (retired! s (get retiring r)))
                       ; the edit's own records, then what each file now has
@@ -3853,7 +3853,7 @@
                           (free! (mut in-deletes))))
                       ; what a sync of every file took, for a hook that asks
                       ; about one of them after it
-                      (let [said (str (load report))
+                      (let [said (as-str (load report))
                             records (sub said (load landed-from) (len said))]
                         (for [t 0 (len took)]
                           (let [f (elem (mut (.files s)) (.file (elem (mut parts) (get took t))))]
@@ -3888,7 +3888,7 @@
                           ; lands when sent alone
                           (let [at (if (and (jit/jit-diagnostic-error? (field s session) d)
                                             (not (and cancel
-                                                      (match (find (jit/jit-diagnostic-text (field s session) d)
+                                                      (match (String::find (jit/jit-diagnostic-text (field s session) d)
                                                                    "compile-time evaluation was running ")
                                                         (Some [_] true)
                                                         (None [] false)))))
@@ -4053,7 +4053,7 @@
     ; what did not land, and what the program keeps that the files do not have:
     ; the forms left out for diagnostics of their own first, then why the rest
     ; did not compile, with the forms that went with it (`rest`)
-    (let [(mut rest) (StrBuf::new a)]
+    (let [(mut rest) (StringBuilder::new a)]
     (for [k 0 (len parts)]
       (let [part (elem (mut parts) k)
             f (elem (mut (.files s)) (.file part))
@@ -4061,12 +4061,12 @@
         (record-failed! a f text part (elem (mut whys) k))
         (record-cancelled! s a f text part (elem (mut whys) k) (mut parts))
         ; what this sync found of the file, for `.live/status`
-        (let [(mut st) (StrBuf::new a)]
+        (let [(mut st) (StringBuilder::new a)]
           (for [i 0 (len (.touched (.plan part)))]
             (when (get (.out part) i)
               (let [form (get (.forms (.plan part)) (get (.touched (.plan part)) i))]
                 (push-str! (mut st) (if (get (.cancelled part) i) " (cancelled " " (pending "))
-                (push-i64! (mut st) (.line form))
+                (format! (mut st) "{}" (.line form))
                 (push-str! (mut st) " ")
                 (push-quoted! (mut st) (.key form))
                 (push-str! (mut st) " ")
@@ -4090,7 +4090,7 @@
           (for [i 0 (len (.restart (.plan part)))]
             (let [form (get (.forms (.plan part)) (get (.restart (.plan part)) i))]
               (push-str! (mut st) " (restart ")
-              (push-i64! (mut st) (.line form))
+              (format! (mut st) "{}" (.line form))
               (push-str! (mut st) " ")
               (push-quoted! (mut st) (.key form))
               (push-str! (mut st) ")")))
@@ -4106,7 +4106,7 @@
                     (open-record! (mut rest) "(with-rest ")
                     (push-quoted! (mut rest) (.path f))
                     (push-str! (mut rest) " ")
-                    (push-i64! (mut rest) (.line form))
+                    (format! (mut rest) "{}" (.line form))
                     (push-str! (mut rest) " ")
                     (push-quoted! (mut rest) (.key form))
                     (push-str! (mut rest) ")")
@@ -4115,7 +4115,7 @@
                     (open-record! (mut report) (if (get (.cancelled part) i) "(cancelled " "(pending "))
                     (push-quoted! (mut report) (.path f))
                     (push-str! (mut report) " ")
-                    (push-i64! (mut report) (.line form))
+                    (format! (mut report) "{}" (.line form))
                     (push-str! (mut report) " ")
                     (push-quoted! (mut report) (.key form))
                     (push-str! (mut report) " ")
@@ -4168,7 +4168,7 @@
             (open-record! (mut report) "(restart ")
             (push-quoted! (mut report) (.path f))
             (push-str! (mut report) " ")
-            (push-i64! (mut report) (.line form))
+            (format! (mut report) "{}" (.line form))
             (push-str! (mut report) " ")
             (push-quoted! (mut report) (.key form))
             (push-str! (mut report) ")")))
@@ -4186,7 +4186,7 @@
       ; files change, as the program has it: the diagnostic may be about it,
       ; at a place of live's own (research round 10)
       (if (> (len (.drift s)) 0)
-          (let [(mut why) (StrBuf::new a)]
+          (let [(mut why) (StringBuilder::new a)]
             (push-str! (mut why) (load rejected-why))
             (push-str! (mut why) "\nlive: the program also has what an eval defined and no file says (drift):")
             (for [i 0 (len (.drift s))]
@@ -4203,7 +4203,7 @@
       (push-str! (mut report) ")")
       (String::free! a (load rejected-why))
       0)
-    (let [said (str (load rest))]
+    (let [said (as-str (load rest))]
       (when (> (len said) 0)
         (open-record! (mut report) (sub said (if (= (cast i64 (get said 0)) 32) 1 0) (len said)))
         0))
@@ -4229,7 +4229,7 @@
     ; what runs that no file says, and then all of it in `.live/status`,
     ; while the migrations that wait are still here to say
     (report-drift! s a (mut report))
-    (let [(mut waiting) (StrBuf::new a)]
+    (let [(mut waiting) (StringBuilder::new a)]
       (for [m 0 (len migrations)]
         (let [mig (elem (mut migrations) m)]
           (when (.out mig)
@@ -4375,7 +4375,7 @@
                   (do (when (= (get code (load end)) 40) (set! nested true) 0)
                       (set! end (+ (load end) 1)))))
         (when (and (< (load end) (len code)) (not (load nested)))
-          (let [name (trim (sub code (+ (load at) 8) (load end)))]
+          (let [name (String::trim (sub code (+ (load at) 8) (load end)))]
             (when (> (len name) 0)
               (set! (.ns request) name)
               (set! (.code request) (sub code (+ (load end) 1) (len code)))
@@ -4388,7 +4388,7 @@
 ;;; nothing else: it is answered `()` (research round 31).
 (defn eval-request! [(c (ptr Connection)) (request (ptr Request))] (-> i64)
   (module-prefix! request)
-  (if (= (len (trim (.code request))) 0)
+  (if (= (len (String::trim (.code request))) 0)
       (answer! c (.id request) (.session request)
                (if (> (len (.ns request)) 0) (.ns request) (.module (server)))
                "()")
@@ -4527,7 +4527,7 @@
 ;;; The submission that compiles the functions of NS left for later whose KEYS are
 ;;; given. Called with the session's lock held.
 (defn left-source [(s (ptr Server)) (a (dyn Allocator)) (ns String) (keys (ptr (ArrayList String)))] (-> String)
-  (let [(mut text) (StrBuf::new a)
+  (let [(mut text) (StringBuilder::new a)
         retired (retirements s a ns)]
     (push-str! (mut text) "(module ")
     (push-str! (mut text) ns)
@@ -4564,7 +4564,7 @@
   (if (= status 0)
       (do
         (retired! s ns)
-        (match (find (rt/last-report) "(paused ")
+        (match (String::find (rt/last-report) "(paused ")
           (Some [_] (do (eprintln "live: compiled when called: {}" (rt/last-report)) 0))
           (None [] 0)))
       (do
@@ -5029,7 +5029,7 @@
                (Ok [found]
                    (match found
                      (Some [text]
-                           (match (parse-int (os/OwnedString::slice text))
+                           (match (String::parse-int text)
                              (Some [n] (if (and (>= n 0) (<= n 65535))
                                            n
                                            (panic "live: LIVE_NREPL_PORT is not a port")))
@@ -5066,8 +5066,8 @@
     (Ok [found]
         (match found
           (Some [text]
-                (cond (= (os/OwnedString::slice text) "-1") -1
-                      :else (match (parse-int (os/OwnedString::slice text))
+                (cond (= text "-1") -1
+                      :else (match (String::parse-int text)
                               (Some [n] (if (>= n 0)
                                             n
                                             (panic "live: LIVE_PRINT_LENGTH is a number, 0 or more, or -1 for all")))
@@ -5081,8 +5081,8 @@
   (match (os/get-env (alloc/malloc-allocator) "LIVE_WATCH")
     (Ok [found]
         (match found
-          (Some [text] (cond (= (os/OwnedString::slice text) "1") 1
-                             (= (os/OwnedString::slice text) "0") 0
+          (Some [text] (cond (= text "1") 1
+                             (= text "0") 0
                              :else (panic "live: LIVE_WATCH is 1 or 0")))
           (None [] -1)))
     (Err [_] (panic "live: LIVE_WATCH could not be read"))))
@@ -5132,11 +5132,11 @@
           (match (socket/TcpListener::port (field s listener))
             (Err [e] (do (eprintln "live: nREPL has no port: {}" e) -1))
             (Ok [bound]
-                (let [(mut text) (StrBuf::new a)
+                (let [(mut text) (StringBuilder::new a)
                       (mut acceptor) (primitive/zeroed thread/Thread)]
-                  (push-i64! (mut text) bound)
+                  (format! (mut text) "{}" bound)
                   (push-str! (mut text) "\n")
-                  (match (fs/write-file a ".nrepl-port" (str (load text)))
+                  (match (fs/write-file a ".nrepl-port" (as-str (load text)))
                     (Err [_]
                          (do
                            (eprintln "live: .nrepl-port could not be written")

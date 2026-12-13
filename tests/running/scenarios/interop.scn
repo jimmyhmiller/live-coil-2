@@ -1,0 +1,62 @@
+; A second metaprogram can own a policy cell without disturbing Live's
+; dispatch table or its account of the values that the program owns.
+;;@ scenario interop.map: one authorized change, then a refusal, then a layout edit
+;;@ module rules
+(module rules)
+(import "coil.primitive" :as p)
+(import "coil.slice" :use *)
+(import "interop.session" :as session)
+(import "interop.plan" :as plan)
+(import "interop.define" :use [define])
+(import "live.interop" :as changes)
+
+(define allow-once
+  (check allow-once (reads (Changes many Name Code)) (owns rules.changed) (at checked))
+  (for row (iter Changes)
+    (when (and (p/code-eq (get row 0) `replace-body) (p/code-eq (get row 1) `bonus))
+      (when (p/code-eq (session/accepted `rules.changed `no) `yes)
+        (p/error "bonus already changed"))
+      (session/stage! `rules.changed `yes))))
+
+(defn check [(ms Code)] (-> Code)
+  (plan/run ms `() `((Changes live.publication)) [(allow-once) (changes/pass)]))
+(checker check)
+
+;;@ edit
+(module app)
+(import "live")
+(import "rules")
+(import "coil.primitive" :as p)
+(import "coil.var" :use [Var var-static])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.hashmap" :use *)
+(live/only app serve)
+(def drops (var-static i64 0))
+(defstruct Item [(points i64)])
+(impl Drop Item
+  (drop [(self (mut Item))] (-> void) (set drops (+ (get drops) 1))))
+(def items (Var :cell (p/alloc-static (HashMap i64 Item))))
+(defn fill! [] (-> i64)
+  (p/store! (.cell items) (HashMap::new [i64 Item] (malloc-allocator)))
+  (set! (.cell items) 21 (Item :points 7))
+  0)
+(defn bonus [] (-> i64) 1)
+(defn score [] (-> i64)
+  (match (get-ptr (.cell items) 21)
+    (Some [item] (+ (.points item) (bonus)))
+    (None [] -1)))
+;;@ expect (fill!) = 0
+;;@ expect (score) = 8
+;;@ edit
+(module app)
+(defn bonus [] (-> i64) 5)
+;;@ expect (score) = 12
+;;@ reject bonus already changed
+(module app)
+(defn bonus [] (-> i64) 1000)
+;;@ expect (score) = 12
+;;@ edit
+(module app)
+(defstruct Item [(extra i64 :default 3) (points i64)])
+;;@ expect (score) = 12
+;;@ expect (get drops) = 0

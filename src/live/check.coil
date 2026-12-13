@@ -28,7 +28,7 @@
 (import "coil.mem" :as mem)
 (import "coil.os" :as os)
 (import "coil.slice" :use *)
-(import "coil.str" :use *)
+(import "coil.string" :use *)
 (import "coil.reader" :as reader)
 (import "coil.meta" :use [user-module?])
 
@@ -57,7 +57,7 @@
     (set! (mut c) (len path) (: 0 u8))
     (let [found (realpath (primitive/cast (ptr i8) (data (load c)))
                           (primitive/cast (ptr i8) (data buffer)))
-          (mut out) (StrBuf::new a)]
+          (mut out) (StringBuilder::new a)]
       (push-str! (mut out)
                  (if (= (primitive/cast i64 found) 0)
                      path
@@ -77,10 +77,10 @@
         (mut found) ""]
     (loop
       (when (= (len (load at)) 0) (break))
-      (let [(mut name) (StrBuf::new a)]
+      (let [(mut name) (StringBuilder::new a)]
         (push-str! (mut name) (load at))
         (push-str! (mut name) "/.live/status")
-        (match (fs/read-file a (str (load name)))
+        (match (fs/read-file a (as-str (load name)))
           (Ok [text] (set! found (cast String text)))
           (Err [_] 0))
         (free! (mut name)))
@@ -105,7 +105,7 @@
 
 ;;; The first line of TEXT.
 (defn first-line [(text String)] (-> String)
-  (match (find text "\n")
+  (match (String::find text "\n")
     (Some [at] (sub text 0 at))
     (None [] text)))
 
@@ -115,7 +115,7 @@
   (let [(mut found) `()]
     (for [i 1 (primitive/code-count m)]
       (when (and (= (primitive/code-count (load found)) 0)
-                 (not (starts-with (primitive/code-file (primitive/code-nth m i)) "<")))
+                 (not (starts-with? (primitive/code-file (primitive/code-nth m i)) "<")))
         (set! found (primitive/code-nth m i))
         0))
     (load found)))
@@ -151,15 +151,15 @@
   (let [(mut found) (first-own-form m)]
     (for [i 1 (primitive/code-count m)]
       (when (and (= (primitive/code-line (primitive/code-nth m i)) line)
-                 (not (starts-with (primitive/code-file (primitive/code-nth m i)) "<")))
+                 (not (starts-with? (primitive/code-file (primitive/code-nth m i)) "<")))
         (set! found (primitive/code-nth m i))
         0))
     (load found)))
 
 (defn say [(at Code) (a (dyn Allocator)) (parts (slice String))] (-> i64)
-  (let [(mut b) (StrBuf::new a)]
+  (let [(mut b) (StringBuilder::new a)]
     (for [i 0 (len parts)] (push-str! (mut b) (get parts i)))
-    (primitive/warn at (str (load b)))
+    (primitive/warn at (as-str (load b)))
     (free! (mut b))
     0))
 
@@ -169,7 +169,7 @@
           ; where the check runs, the project's directory, which is where the
           ; program runs and says what it lacks, as `.nrepl-port` is found
           here (match (os/current-dir a)
-                 (Ok [d] (canonical a (os/OwnedString::slice d)))
+                 (Ok [d] (canonical a d))
                  (Err [_] ""))]
       (let [text (if (> (len here) 0) (status-near a here) "")]
         (when (> (len text) 0)

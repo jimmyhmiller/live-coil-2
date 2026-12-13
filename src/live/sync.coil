@@ -17,7 +17,7 @@
 (import "coil.alloc" :as alloc :use [Allocator])
 (import "coil.primitive" :as primitive)
 (import "coil.slice" :use *)
-(import "coil.str" :use *)
+(import "coil.string" :use *)
 (import "coil.arraylist" :use *)
 (import "coil.reader" :as reader)
 (import "coil.scratch" :use [ScratchArena])
@@ -141,7 +141,7 @@
         at (if (and (> n 1) (reader/sexp-vec? (reader/sexp-nth x 1))) 2 1)
         inherent (or (>= (+ at 1) n) (method? (reader/sexp-nth x (+ at 1))))
         end (+ at (if inherent 1 2))
-        (mut out) (StrBuf::new a)]
+        (mut out) (StringBuilder::new a)]
     (push-str! (mut out) "impl")
     (for [i 1 (if (> end n) n end)]
       (push-str! (mut out) " ")
@@ -149,7 +149,7 @@
     (finish! (mut out))))
 
 (defn copy [(a (dyn Allocator)) (text String)] (-> String)
-  (let [(mut out) (StrBuf::new a)]
+  (let [(mut out) (StringBuilder::new a)]
     (push-str! (mut out) text)
     (finish! (mut out))))
 
@@ -158,7 +158,7 @@
 ;;; so `(derive (Debug (variant …)) Event)` is `derive (Debug …) Event`. At
 ;;; most four arguments are named, then `…`.
 (defn other-key [(a (dyn Allocator)) (text String) (x (ptr reader/Sexp))] (-> String)
-  (let [(mut out) (StrBuf::new a)
+  (let [(mut out) (StringBuilder::new a)
         n (reader/sexp-count x)]
     (for [i 0 (if (> n 5) 5 n)]
       (when (> i 0) (push-str! (mut out) " ") 0)
@@ -185,7 +185,7 @@
     (finish! (mut out))))
 
 (defn named-head? [(head String)] (-> bool)
-  (or (starts-with head "def") (or (= head "const") (= head "extern"))))
+  (or (starts-with? head "def") (or (= head "const") (= head "extern"))))
 
 ;;; Whether S ends with SUFFIX.
 (defn suffix? [(s String) (suffix String)] (-> bool)
@@ -280,7 +280,7 @@
 ;;; X, a form Coil's reader read from TEXT, as the reader sees it: its atoms
 ;;; and lists, one space between, so two spellings of one form (spacing, line
 ;;; breaks, comments) have one shape. A string is its length and bytes.
-(defn push-shape! [(out (ptr StrBuf)) (text String) (x (ptr reader/Sexp))] (-> i64)
+(defn push-shape! [(out (ptr StringBuilder)) (text String) (x (ptr reader/Sexp))] (-> i64)
   (cond (reader/sexp-list? x)
           (do
             (push-str! out "(")
@@ -299,18 +299,18 @@
             0)
         :else
           (match (.kind x)
-            (reader/KInt [v] (do (push-i64! out v) 0))
-            (reader/KFloat [bits] (do (push-str! out "#f") (push-i64! out bits) 0))
+            (reader/KInt [v] (do (format! out "{}" v) 0))
+            (reader/KFloat [bits] (do (push-str! out "#f") (format! out "{}" bits) 0))
             (reader/KSym [s] (do (push-str! out s) 0))
             (reader/KKw [s] (do (push-str! out ":") (push-str! out s) 0))
-            (reader/KStr [s] (do (push-str! out "\"") (push-i64! out (len s)) (push-str! out ":")
+            (reader/KStr [s] (do (push-str! out "\"") (format! out "{}" (len s)) (push-str! out ":")
                                  (push-str! out s) 0))
-            (reader/KCStr [s] (do (push-str! out "c\"") (push-i64! out (len s)) (push-str! out ":")
+            (reader/KCStr [s] (do (push-str! out "c\"") (format! out "{}" (len s)) (push-str! out ":")
                                   (push-str! out s) 0))
             (_ (do (push-str! out (sub text (.lo x) (.hi x))) 0)))))
 
 (defn shape-of [(a (dyn Allocator)) (text String) (x (ptr reader/Sexp))] (-> String)
-  (let [(mut out) (StrBuf::new a)]
+  (let [(mut out) (StringBuilder::new a)]
     (push-shape! (mut out) text x)
     (finish! (mut out))))
 
@@ -323,7 +323,7 @@
 
 ;;; The names of the methods of X, an inherent impl, each between spaces.
 (defn method-names [(a (dyn Allocator)) (x (ptr reader/Sexp))] (-> String)
-  (let [(mut out) (StrBuf::new a)]
+  (let [(mut out) (StringBuilder::new a)]
     (push-str! (mut out) " ")
     (for [i 1 (reader/sexp-count x)]
       (let [m (reader/sexp-nth x i)]
@@ -341,7 +341,7 @@
       (when (= (cast i64 (get methods k)) 32)
         (when (and (= (len (load found)) 0) (> k (load from)))
           (let [name (sub methods (- (load from) 1) (+ k 1))]
-            (match (find other name)
+            (match (String::find other name)
               (Some [_] (set! found (sub name 1 (- (len name) 1))))
               (None [] 0)))
           0)
@@ -549,7 +549,7 @@
 ;;; it is, and Coil takes the two as one: the program has both when it has either
 ;;; (research round 72).
 (defn extern-shape? [(shape String)] (-> bool)
-  (starts-with shape "(extern "))
+  (starts-with? shape "(extern "))
 
 (defn key-touched? [(text String) (p (ptr Plan)) (key String)] (-> bool)
   (let [(mut found) false]
@@ -655,7 +655,7 @@
             (push! (mut twice)
                    (if (< (load other) 0)
                        ""
-                       (let [(mut why) (StrBuf::new a)]
+                       (let [(mut why) (StringBuilder::new a)]
                          (push-str! (mut why) "live: `")
                          (push-str! (mut why) (if (> (len (load method)) 0) (load method) (.key f)))
                          (push-str! (mut why) (if (> (len (load method)) 0) "` is a method of `" "` is written twice in this file (also at line "))
@@ -664,7 +664,7 @@
                            (push-str! (mut why) (sub (.key f) 5 (len (.key f))))
                            (push-str! (mut why) "` written twice in this file's impls of it (also at line ")
                            0)
-                         (push-i64! (mut why) (.line (elem (mut forms) (load other))))
+                         (format! (mut why) "{}" (.line (elem (mut forms) (load other))))
                          (push-str! (mut why) "), as a build of the file refuses: this is not sent, and the program keeps what it has")
                          (finish! (mut why)))))))
         ; a form sent goes with the file's other inherent impls of its type:

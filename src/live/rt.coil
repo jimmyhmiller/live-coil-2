@@ -13,7 +13,7 @@
 (import "coil.var" :use [Var])
 (import "coil.fixedlist" :use [FixedList])
 (import "coil.thread" :as thread)
-(import "coil.str" :use *)
+(import "coil.string" :use *)
 (import "coil.io" :use *)
 (import "coil.fmt" :use [Display Debug])
 (import "coil.os" :as os)
@@ -206,7 +206,7 @@
 
 ;;; Write TEXT to OUT: the source of the printer live made for the value of an
 ;;; expression (`printer-of`).
-(defn answer-text [(out (ptr StrBuf)) (text String)] (-> i64)
+(defn answer-text [(out (ptr StringBuilder)) (text String)] (-> i64)
   (push-str! out text)
   0)
 
@@ -223,18 +223,18 @@
 
 ;;; The pieces a printer is made of: TEXT as it is, a value as `{}` prints it,
 ;;; and one as `{:?}` prints it.
-(defn show-text [(out (ptr StrBuf)) (text String)] (-> i64)
+(defn show-text [(out (ptr StringBuilder)) (text String)] (-> i64)
   (push-str! out text)
   0)
 
-(defn show-display [(T Display)] [(out (ptr StrBuf)) (value (ref T))] (-> i64)
+(defn show-display [(T Display)] [(out (ptr StringBuilder)) (value (ref T))] (-> i64)
   (let [(mut w) (primitive/zeroed Writer)]
-    (fmt (StrBuf::writer (mut w) out) "{}" value)
+    (fmt (StringBuilder::writer (mut w) out) "{}" value)
     0))
 
-(defn show-debug [(T Debug)] [(out (ptr StrBuf)) (value (ref T))] (-> i64)
+(defn show-debug [(T Debug)] [(out (ptr StringBuilder)) (value (ref T))] (-> i64)
   (let [(mut w) (primitive/zeroed Writer)]
-    (fmt (StrBuf::writer (mut w) out) "{:?}" value)
+    (fmt (StringBuilder::writer (mut w) out) "{:?}" value)
     0))
 
 ;;; How many of a list's N elements a printer writes, when it writes at most
@@ -245,12 +245,12 @@
 ;;; Write to OUT how many of a list's N elements a printer that writes at most
 ;;; LIMIT of them left out, when it left out any: ` … 7 more` after the
 ;;; elements it wrote.
-(defn show-more [(out (ptr StrBuf)) (limit i64) (n i64)] (-> i64)
+(defn show-more [(out (ptr StringBuilder)) (limit i64) (n i64)] (-> i64)
   (let [written (shown limit n)]
     (when (< written n)
       (when (> written 0) (push-str! out " ") 0)
       (push-str! out "… ")
-      (push-i64! out (- n written))
+      (format! out "{}" (- n written))
       (push-str! out " more")
       0)
     0))
@@ -258,11 +258,11 @@
 ;;; Write to OUT where P points, in hexadecimal (`0x10a3c`), or `null`: a
 ;;; pointer inside a value, which a printer does not follow, as it may point
 ;;; at nothing the program still has.
-(defn show-address [T] [(out (ptr StrBuf)) (p (ptr T))] (-> i64)
+(defn show-address [T] [(out (ptr StringBuilder)) (p (ptr T))] (-> i64)
   (let [n (primitive/cast i64 p)]
     (if (= n 0)
         (push-str! out "null")
-        (let [(mut digits) (StrBuf::new (alloc/malloc-allocator))
+        (let [(mut digits) (StringBuilder::new (alloc/malloc-allocator))
               (mut rest) n]
           (loop
             (let [d (& (load rest) 15)]
@@ -270,7 +270,7 @@
               (set! rest (>> (load rest) 4))
               (when (= (load rest) 0) (break))))
           (push-str! out "0x")
-          (let [ds (str (load digits))]
+          (let [ds (as-str (load digits))]
             (for [i 0 (len ds)]
               (push-str! out (sub ds (- (- (len ds) i) 1) (- (len ds) i)))))
           (free! (mut digits))
@@ -521,9 +521,7 @@
         (notify-all! (field g changed))))
 
 (defn now-ms [] (-> i64)
-  (match (time/monotonic-now-ms)
-    (Ok [ms] ms)
-    (Err [_] 0)))
+  (let [t (time/Instant::now)] (+ (* (.sec t) 1000) (/ (.nsec t) 1000000))))
 
 ;;; The calling thread's `Member`, made and listed the first time. Called
 ;;; without the gate's lock.
@@ -722,8 +720,8 @@
 ;;; (`publish-allowed!`), or as it waited for the program (`give-up!`): it
 ;;; compiles, and would land sent again.
 (defn interrupted-landing? [] (-> bool)
-  (or (starts-with (compile-time-why) "live: it was interrupted as it was about to land")
-      (starts-with (compile-time-why) "live: it was interrupted as it waited for the program")))
+  (or (starts-with? (compile-time-why) "live: it was interrupted as it was about to land")
+      (starts-with? (compile-time-why) "live: it was interrupted as it waited for the program")))
 
 (defn forget-compile-time-why! [] (-> i64)
   (primitive/store! (compile-time-why-length) 0)
@@ -943,7 +941,7 @@
 ;;; stood aside is gone with its submission.
 (defn kept-text [(text String)] (-> String)
   (let [a (alloc/malloc-allocator)
-        (mut out) (StrBuf::new a)]
+        (mut out) (StringBuilder::new a)]
     (push-str! (mut out) text)
     (finish! (mut out))))
 
@@ -1094,7 +1092,7 @@
 ;;; of a live function is an identifier of its own, which its symbol marks
 ;;; between the module and the name (`MODULE.$scopeN@$NAME`).
 (defn written-name [(a (dyn alloc/Allocator)) (name String)] (-> String)
-  (let [(mut out) (StrBuf::new a)]
+  (let [(mut out) (StringBuilder::new a)]
     (match (find name "$scope")
       (None [] (push-str! (mut out) name))
       (Some [from]
@@ -1346,7 +1344,7 @@
 (defn tell! [(g (ptr Gate)) (expression bool) (reshapes bool) (now i64)]
   (-> i64)
   (let [a (alloc/malloc-allocator)
-        (mut out) (StrBuf::new a)]
+        (mut out) (StringBuilder::new a)]
     (push-str! (mut out) "live: ")
     (push-str! (mut out) (if expression "the expression" "the edit"))
     (push-str! (mut out) " is waiting; it lands as soon as it can.")
@@ -1357,7 +1355,7 @@
               (push-str! (mut out) "\n  ")
               (push-str! (mut out) (.label om))
               (push-str! (mut out) " has had the program to itself for ")
-              (push-i64! (mut out) (- now (.entered om)))
+              (format! (mut out) "{}" (- now (.entered om)))
               (push-str! (mut out) " ms; nREPL's interrupt stops it at its next call of a live function, or turn of a loop of the program's own code")
               0)
             (do
@@ -1375,14 +1373,14 @@
                 (push-str! (mut out) "\n  ")
                 (push-str! (mut out) (.label m))
                 (push-str! (mut out) ", which waited on a paused function and goes on inside a region, has been in it for ")
-                (push-i64! (mut out) (- now (.entered m)))
+                (format! (mut out) "{}" (- now (.entered m)))
                 (push-str! (mut out) " ms; nREPL's interrupt stops it at its next call of a live function, or turn of a loop of the program's own code")
                 0)
               (do
                 (push-str! (mut out) "\n  a thread has been inside (live/steady) at ")
                 (push-str! (mut out) (.region m))
                 (push-str! (mut out) " for ")
-                (push-i64! (mut out) (- now (.entered m)))
+                (format! (mut out) "{}" (- now (.entered m)))
                 (push-str! (mut out) " ms")
                 0))
           0)
@@ -1390,7 +1388,7 @@
           (push-str! (mut out) "\n  a thread has been waiting on the paused function ")
           (push-str! (mut out) (.awaited m))
           (push-str! (mut out) " for ")
-          (push-i64! (mut out) (- now (.left m)))
+          (format! (mut out) "{}" (- now (.left m)))
           (push-str! (mut out) " ms, inside ")
           (let [inside (written-name a (holding m))]
             (push-str! (mut out) inside)
@@ -1402,14 +1400,14 @@
           0)
         (when (.awaiting m)
           (push-str! (mut out) "\n  a thread has been waiting for ")
-          (push-i64! (mut out) (- now (.left m)))
+          (format! (mut out) "{}" (- now (.left m)))
           (push-str! (mut out) " ms for a function an edit left to be compiled when it is called")
           0)
         (when (and reshapes (.blocked m) (not (.parked m)) (not (.awaiting m)) (> (len (holding m)) 0))
           (push-str! (mut out) "\n  a thread has been in (live/blocking) at ")
           (push-str! (mut out) (.call m))
           (push-str! (mut out) " for ")
-          (push-i64! (mut out) (- now (.left m)))
+          (format! (mut out) "{}" (- now (.left m)))
           (push-str! (mut out) " ms, inside ")
           (let [inside (written-name a (holding m))]
             (push-str! (mut out) inside)
@@ -1422,7 +1420,7 @@
       (push-str! (mut out) "\n  ")
       (push-str! (mut out) (.stopped g))
       (push-str! (mut out) " was interrupted ")
-      (push-i64! (mut out) (- now (.stopped-at g)))
+      (format! (mut out) "{}" (- now (.stopped-at g)))
       (push-str! (mut out) " ms ago, and its defers did not run: what it locked is locked still, and a thread that waits on that inside its region waits for good")
       0)
     (push-str! (mut out) "\n")
@@ -1824,7 +1822,7 @@
 ;;; `again-source` gave last only looks.
 (defstruct Agains
   [(ready bool) (modules (ArrayList String)) (names (ArrayList String)) (looks (ArrayList bool))
-   (looking bool) (source StrBuf) (carried String)
+   (looking bool) (source StringBuilder) (carried String)
    (sending (ArrayList String))
    ; the module SENDING's are of, and the constants left behind what computes
    ; them, until they are computed, defined again or deleted
@@ -1844,7 +1842,7 @@
       (set! (.names a) (ArrayList::new [String] (alloc/malloc-allocator)))
       (set! (.looks a) (ArrayList::new [bool] (alloc/malloc-allocator)))
       (set! (.looking a) false)
-      (set! (.source a) (StrBuf::new (alloc/malloc-allocator)))
+      (set! (.source a) (StringBuilder::new (alloc/malloc-allocator)))
       (set! (.carried a) "")
       (set! (.sending a) (ArrayList::new [String] (alloc/malloc-allocator)))
       (set! (.sending-module a) "")
@@ -1941,12 +1939,12 @@
 ;;; said, `(not-computed-again "WHY" NAME)` each, as a list. Owned by the caller.
 (defn owed-records [] (-> String)
   (let [a (agains-of-program)
-        (mut out) (StrBuf::new (alloc/malloc-allocator))]
+        (mut out) (StringBuilder::new (alloc/malloc-allocator))]
     (push-str! (mut out) "(")
     (for [i 0 (len (.owed a))]
       (let [(mut o) (get (.owed a) i)]
         (unless (.said o)
-          (when (> (len (str (load out))) 1) (push-str! (mut out) " ") 0)
+          (when (> (len (as-str (load out))) 1) (push-str! (mut out) " ") 0)
           (push-not-computed! (mut out) (.why o))
           (push-str! (mut out) " ")
           (push-str! (mut out) (.name o))
@@ -1958,7 +1956,7 @@
     (finish! (mut out))))
 
 ;;; `(not-computed-again "WHY"`, with WHY's first line, its names to follow.
-(defn push-not-computed! [(out (ptr StrBuf)) (why String)] (-> i64)
+(defn push-not-computed! [(out (ptr StringBuilder)) (why String)] (-> i64)
   (let [(mut first) (len why)]
     (for [i 0 (len why)]
       (when (and (= (load first) (len why)) (= (get why i) 10)) (set! first i) 0))
@@ -1985,7 +1983,7 @@
       (when (get (.looks a) i) (set! looking true) 0))
     (set! (.looking a) (load looking))
     (free! (field a source))
-    (set! (.source a) (StrBuf::new (alloc/malloc-allocator)))
+    (set! (.source a) (StringBuilder::new (alloc/malloc-allocator)))
     (clear! (field a sending))
     (for [i 0 (len (.modules a))]
       (let [m (get (.modules a) i)
@@ -2027,13 +2025,13 @@
     (when (> (len (load module)) 0)
       (set! (.carried a) (kept-text (last-report)))
       0)
-    (str (load (field a source)))))
+    (as-str (load (field a source)))))
 
 (defn again-address-of-program :cc (cc/C) [] (-> (ptr u8))
   (data (again-source)))
 
 (defn again-length-of-program :cc (cc/C) [] (-> i64)
-  (len (str (load (field (agains-of-program) source)))))
+  (len (as-str (load (field (agains-of-program) source)))))
 
 ;;; The submission that followed the last edit was refused, for WHY: the last
 ;;; report, the edit's, says so, `(not-computed-again "WHY" NAME…)`, naming
@@ -2044,7 +2042,7 @@
 (defn again-failed! [(why String) (late bool)] (-> i64)
   (let [a (agains-of-program)
         report (last-report)
-        (mut out) (StrBuf::new (alloc/malloc-allocator))]
+        (mut out) (StringBuilder::new (alloc/malloc-allocator))]
     (for [i 0 (len (.sending a))] (owe! a (.sending-module a) (get (.sending a) i) why late))
     (for [i 0 (len (.names a))] (owe! a (get (.modules a) i) (get (.names a) i) why late))
     (set! (.carried a) "")
@@ -2085,7 +2083,7 @@
         carried (.carried a)]
     (if (< (len carried) 2)
         report
-        (let [(mut out) (StrBuf::new (alloc/malloc-allocator))]
+        (let [(mut out) (StringBuilder::new (alloc/malloc-allocator))]
           (set! (.carried a) "")
           (push-str! (mut out) (sub carried 0 (- (len carried) 1)))
           (when (> (len report) 2)
@@ -2637,7 +2635,7 @@
 (defn tell-paused! [(g (ptr Gate)) (m (ptr Member)) (name String) (record String)]
   (-> i64)
   (let [a (alloc/malloc-allocator)
-        (mut why) (StrBuf::new a)
+        (mut why) (StringBuilder::new a)
         running (.running m)]
     (push-str! (mut why) "live: the expression called `")
     (push-str! (mut why) name)
@@ -2832,7 +2830,7 @@
 (defn moves [] (-> (ptr Moves))
   (let [m (primitive/alloc-static Moves)]
     (unless (.ready m)
-      (set! (.to m) (HashMap::new-scalar [i64 i64] (alloc/malloc-allocator)))
+      (set! (.to m) (HashMap::new [i64 i64] (alloc/malloc-allocator)))
       (set! (.ready m) true)
       0)
     (when (!= (.epoch m) (epoch))
@@ -2916,7 +2914,7 @@
         (unless (.ready c)
           (must "live: the closures' lock could not be made" (sync/Mutex::init (field c lock)))
           (set! (.names c) (ArrayList::new [String] (alloc/malloc-allocator)))
-          (set! (.objects c) (HashMap::new-scalar [i64 Mark] (alloc/malloc-allocator)))
+          (set! (.objects c) (HashMap::new [i64 Mark] (alloc/malloc-allocator)))
           (set! (.ready c) true)
           0)
         (unlock-gate! g))
@@ -3108,7 +3106,6 @@
     (set! (.len out) (.len held))
     (set! (.tombs out) (.tombs held))
     (set! (.alc out) a)
-    (set! (.ops out) (.ops held))
     (when (> cap 0)
       (match (alloc/alloc [(Entry K V)] a cap)
         (None [] (panic "live: no memory to build a map's entries again"))
@@ -3292,7 +3289,7 @@
    ; how deep the walk is in a map's keys: a key is where its hash says, and
    ; is not made to point elsewhere
    (keys i64)
-   (stale StrBuf)
+   (stale StringBuilder)
    (refused bool)
    (answered bool)
    (reached (ArrayList String))
@@ -3322,10 +3319,10 @@
     (unless (.ready w)
       (set! (.spans w) (ArrayList::new [Span] (alloc/malloc-allocator)))
       (set! (.found w) (ArrayList::new [Found] (alloc/malloc-allocator)))
-      (set! (.stale w) (StrBuf::new (alloc/malloc-allocator)))
+      (set! (.stale w) (StringBuilder::new (alloc/malloc-allocator)))
       (set! (.unreached w) (ArrayList::new [i64] (alloc/malloc-allocator)))
       (set! (.reached w) (ArrayList::new [String] (alloc/malloc-allocator)))
-      (set! (.envs w) (HashMap::new-scalar [i64 i64] (alloc/malloc-allocator)))
+      (set! (.envs w) (HashMap::new [i64 i64] (alloc/malloc-allocator)))
       (set! (.agains w) (ArrayList::new [(fnptr (cc/C) [] i64)] (alloc/malloc-allocator)))
       (set! (.keyed w) (ArrayList::new [Keyed] (alloc/malloc-allocator)))
       (set! (.keyed-maps w) (ArrayList::new [KeyedMap] (alloc/malloc-allocator)))
@@ -3353,10 +3350,10 @@
     (clear! (field w empties))
     (clear! (field (key-checks) each))
     (free! (field (key-checks) told))
-    (set! (.told (key-checks)) (StrBuf::new (alloc/malloc-allocator)))
+    (set! (.told (key-checks)) (StringBuilder::new (alloc/malloc-allocator)))
     (clear! (field w repointed))
     (free! (field w stale))
-    (set! (.stale w) (StrBuf::new (alloc/malloc-allocator)))
+    (set! (.stale w) (StringBuilder::new (alloc/malloc-allocator)))
     (set! (.refused w) false)
     (set! (.answered w) false)
     (set! (.root w) "")
@@ -3596,23 +3593,23 @@
       0)
     (set! (.refusal w) "")
     (free! (field (stranding) text))
-    (set! (.text (stranding)) (StrBuf::new (alloc/malloc-allocator)))
+    (set! (.text (stranding)) (StringBuilder::new (alloc/malloc-allocator)))
     0))
 
 ;;; Why the last edit was refused as it would strand a thread (`strands?`), or
 ;;; empty.
-(defstruct Stranding [(ready bool) (text StrBuf)])
+(defstruct Stranding [(ready bool) (text StringBuilder)])
 
 (defn stranding [] (-> (ptr Stranding))
   (let [s (primitive/alloc-static Stranding)]
     (unless (.ready s)
-      (set! (.text s) (StrBuf::new (alloc/malloc-allocator)))
+      (set! (.text s) (StringBuilder::new (alloc/malloc-allocator)))
       (set! (.ready s) true)
       0)
     s))
 
 (defn stranded-why [] (-> String)
-  (str (load (field (stranding) text))))
+  (as-str (load (field (stranding) text))))
 
 ;;; Whether a thread waits on one of NAMES, live functions the edit that has
 ;;; the program gives another signature, one to a line: it was paused, and the
@@ -3873,13 +3870,13 @@
    (each (ArrayList KeyCheck))
    ; `(stale-keys GLOBAL N)` for each map whose keys the migrations left
    ; as they were, of the edit that landed last
-   (told StrBuf)])
+   (told StringBuilder)])
 
 (defn key-checks [] (-> (ptr KeyChecks))
   (let [k (primitive/alloc-static KeyChecks)]
     (unless (.ready k)
       (set! (.each k) (ArrayList::new [KeyCheck] (alloc/malloc-allocator)))
-      (set! (.told k) (StrBuf::new (alloc/malloc-allocator)))
+      (set! (.told k) (StringBuilder::new (alloc/malloc-allocator)))
       (set! (.ready k) true)
       0)
     k))
@@ -3910,18 +3907,29 @@
         set (if (= (primitive/cast i64 into) 0)
                 (alloc/box! (alloc/malloc-allocator)
                             (HashMap (slice u8) i64)
-                            (HashMap::new [(slice u8) i64] (alloc/malloc-allocator) (keyops)))
+                            (HashMap::new [(slice u8) i64] (alloc/malloc-allocator)))
                 (primitive/cast (ptr (HashMap (slice u8) i64)) into))]
     (for [i 0 (.cap m)]
       (let [e (primitive/index (.slots m) i)]
         (when (= (primitive/load (primitive/field e state)) 1)
-          (set! set (bytes-at (primitive/field e key)) 1)
+          (let [key (bytes-at (primitive/field e key))]
+            (match (get (load set) key)
+              (Some [_] 0)
+              (None []
+                (match (alloc/alloc [u8] (alloc/malloc-allocator) (len key))
+                  (Some [copy] (do (mem/copy (data copy) (data key) (len key)) (set! set copy 1)))
+                  (None [] (panic "live: out of memory saving map keys"))))))
           0)))
     (primitive/cast (ptr u8) set)))
 
 ;;; SET, a set `keys-snapshot` made, given back.
 (defn keys-drop [(set (ptr u8))] (-> i64)
   (let [s (primitive/cast (ptr (HashMap (slice u8) i64)) set)]
+    (for [i 0 (.cap s)]
+      (let [e (primitive/index (.slots s) i)]
+        (when (= (primitive/load (primitive/field e state)) 1)
+          (alloc/free (alloc/malloc-allocator) (primitive/load (primitive/field e key)))
+          0)))
     (free! s)
     (alloc/destroy (alloc/malloc-allocator) s)
     0))
@@ -3961,9 +3969,9 @@
 (defn keys-checked! [] (-> i64)
   (let [k (key-checks)
         w (walk)
-        (mut seen) (HashMap::new-scalar [i64 i64] (alloc/malloc-allocator))]
+        (mut seen) (HashMap::new [i64 i64] (alloc/malloc-allocator))]
     (free! (field k told))
-    (set! (.told k) (StrBuf::new (alloc/malloc-allocator)))
+    (set! (.told k) (StringBuilder::new (alloc/malloc-allocator)))
     (for [i 0 (len (.each k))]
       (let [c (get (.each k) i)
             km (get (.keyed-maps w) (.map c))
@@ -3994,10 +4002,10 @@
 ;;; REPORT with the `(stale-keys GLOBAL N)` records of the edit that landed
 ;;; last (`keys-checked!`).
 (defn with-stale-keys [(report String)] (-> String)
-  (let [told (str (load (field (key-checks) told)))]
+  (let [told (as-str (load (field (key-checks) told)))]
     (if (or (= (len told) 0) (< (len report) 2))
         report
-        (let [(mut out) (StrBuf::new (alloc/malloc-allocator))]
+        (let [(mut out) (StringBuilder::new (alloc/malloc-allocator))]
           (push-str! (mut out) (sub report 0 (- (len report) 1)))
           (push-str! (mut out) (if (= (len report) 2) (sub told 1 (len told)) told))
           (push-str! (mut out) ")")
@@ -4011,7 +4019,7 @@
     (if (or (= (len (.repointed w)) 0) (< (len report) 2))
         report
         (let [a (alloc/malloc-allocator)
-              (mut out) (StrBuf::new a)]
+              (mut out) (StringBuilder::new a)]
           (when (> (len (.told w)) 0) (String::free! a (.told w)) 0)
           ; the records go inside the report's list, after its own
           (push-str! (mut out) (sub report 0 (- (len report) 1)))
@@ -4030,7 +4038,7 @@
 ;;; `unreached!`). Otherwise the edit is refused, and says why.
 (defn judge! [(w (ptr Walk)) (f Found)] (-> i64)
   (let [place (placement-of w (.at f) (.tag f) true)
-        (mut b) (StrBuf::new (alloc/malloc-allocator))]
+        (mut b) (StringBuilder::new (alloc/malloc-allocator))]
     (match place
       (Placed [_]
               (when (.key f)
@@ -4042,14 +4050,14 @@
                  (push-str! (mut b) "a pointer to ")
                  (push-str! (mut b) (.name f))
                  (push-str! (mut b) " inside a value the edit builds again, at a part of it the edit takes away or gives another type, or one the trait it is made of builds again where only a pointer to the whole of it can be placed: it has nowhere to point afterwards. Point it elsewhere first (an expression can)")
-                 (stale-in! (.root f) (str (load b)))
+                 (stale-in! (.root f) (as-str (load b)))
                  0))
       (Misplaced []
                  (do
                    (push-str! (mut b) "a pointer to ")
                    (push-str! (mut b) (.name f))
                    (push-str! (mut b) " into a value the edit builds again, where no such value is, nor the end of one: live cannot say where it is to point afterwards. Point it elsewhere first (an expression can)")
-                   (stale-in! (.root f) (str (load b)))
+                   (stale-in! (.root f) (as-str (load b)))
                    0))
       (Outside []
                (do
@@ -4076,7 +4084,7 @@
                            0)
                          (do
                            (push-str! (mut b) "a pointer to a pointer, ")
-                           (push-i64! (mut b) (+ (.depth kd) 1))
+                           (format! (mut b) "{}" (+ (.depth kd) 1))
                            (push-str! (mut b) " deep, to a map whose keys are of ")
                            0))
                      (push-str! (mut b) (.key-name km))
@@ -4085,7 +4093,7 @@
                      (push-str! (mut b) "`, or say none is read again with (live/unreached ")
                      (push-str! (mut b) (.key-name km))
                      (push-str! (mut b) ")")
-                     (stale-in! (.root f) (str (load b)))
+                     (stale-in! (.root f) (as-str (load b)))
                      0)))
                (when (and (.changes f)
                           (not (.answered w))
@@ -4098,7 +4106,7 @@
                  (push-str! (mut b) ", in memory live does not build again (the program's own: from malloc, an arena, alloc/create), and the edit lays out anew that type, or what it holds by value or points at: read afterwards, it would be read with the layout it no longer has, or point where nothing is. Say how in a (live/migrate …) of the edit, which builds such values again, or say no such value is read again with (live/unreached ")
                  (push-str! (mut b) (.name f))
                  (push-str! (mut b) ")")
-                 (stale-in! (.root f) (str (load b)))
+                 (stale-in! (.root f) (as-str (load b)))
                  0))))
     (free! (mut b))
     0))
@@ -4208,11 +4216,11 @@
     (when (and (= (.mode w) 1)
                (!= (primitive/load (primitive/cast (ptr i64) at)) 0)
                (not (and (.answered w) (reached? w (.root w)))))
-      (let [(mut b) (StrBuf::new (alloc/malloc-allocator))]
+      (let [(mut b) (StringBuilder::new (alloc/malloc-allocator))]
         (push-str! (mut b) "a function value whose function takes or returns `")
         (push-str! (mut b) name)
         (push-str! (mut b) "` by value, and the edit lays that type out anew: the function it points at is compiled for the values as they were. Give it the function as it is in a (live/migrate …) of the edit, which runs once the edit's functions are in place, as in (live/migrate (primitive/store! (.cell HOLDER) (primitive/fnptr-of F))), or clear it first (an expression can)")
-        (stale! (str (load b)))
+        (stale! (as-str (load b)))
         (free! (mut b))
         0)
       0)
@@ -4315,7 +4323,7 @@
                  (for [k 0 (len (.unreached w))]
                    (when (= (get (.unreached w) k) (tag-of [T])) (set! said true) 0))
                  (not (load said))))
-      (let [(mut b) (StrBuf::new (alloc/malloc-allocator))]
+      (let [(mut b) (StringBuilder::new (alloc/malloc-allocator))]
         (push-str! (mut b) "a ")
         (push-str! (mut b) what)
         (push-str! (mut b) ", which keeps values of ")
@@ -4323,7 +4331,7 @@
         (push-str! (mut b) " behind a pointer of its own, in memory live does not build again, and the edit lays that type out anew: read afterwards, they would be read with the layout they no longer have. Say how in a (live/migrate …) of the edit, which builds them again, or say none is read again with (live/unreached ")
         (push-str! (mut b) (named (Of [T])))
         (push-str! (mut b) ")")
-        (stale! (str (load b)))
+        (stale! (as-str (load b)))
         (free! (mut b)))
       0)
     0))
@@ -4344,7 +4352,7 @@
                  (for [k 0 (len (.unreached w))]
                    (when (= (get (.unreached w) k) (tag-of [T])) (set! said true) 0))
                  (not (load said))))
-      (let [(mut b) (StrBuf::new (alloc/malloc-allocator))]
+      (let [(mut b) (StringBuilder::new (alloc/malloc-allocator))]
         (push-str! (mut b) "a ")
         (push-str! (mut b) what)
         (push-str! (mut b) " whose keys are of ")
@@ -4360,7 +4368,7 @@
         (push-str! (mut b) "`, or say none is read again with (live/unreached ")
         (push-str! (mut b) (named (Of [T])))
         (push-str! (mut b) ")")
-        (stale! (str (load b)))
+        (stale! (as-str (load b)))
         (free! (mut b)))
       0)
     0))
@@ -4396,13 +4404,10 @@
 
 ;;; The map at AT, an empty `(HashMap K0 V0)`, is to be a `(HashMap K V)`, of the
 ;;; same keys and values as they are now: the storage it keeps for its entries is
-;;; of theirs as they were, and is given back, and its key operations are told how
-;;; large a key is, which `coil.hashmap`'s own hash and compare. The operations
-;;; stay where they are: whatever else is made with them, and is empty, is of the
-;;; keys as they are with it.
+;;; of theirs as they were, and is given back. The new map uses the new
+;;; key type's Eq and Hash implementations.
 (defn empty-map-again! [K V K0 V0] [(at (ptr u8))] (-> i64)
   (let [m (primitive/cast (ptr (HashMap K0 V0)) at)
-        ops (primitive/load (primitive/field m ops))
         cap (primitive/load (primitive/field m cap))]
     (when (> cap 0)
       (alloc/free-bytes (primitive/load (primitive/field m alc))
@@ -4412,10 +4417,6 @@
       (primitive/store! (primitive/field m slots) (primitive/cast (ptr (Entry K0 V0)) 0))
       (primitive/store! (primitive/field m cap) 0)
       (primitive/store! (primitive/field m tombs) 0)
-      0)
-    (when (and (!= (primitive/cast i64 ops) 0)
-               (= (primitive/load (primitive/field ops size)) (primitive/cast i64 (primitive/sizeof K0))))
-      (primitive/store! (primitive/field ops size) (primitive/cast i64 (primitive/sizeof K)))
       0)
     0))
 

@@ -1,0 +1,9 @@
+#!/bin/sh
+# The standalone test drivers supply explicit namespace roots. Include the
+# same dependency as Coil.toml when the compiler is in that mode.
+set -eu
+if [ -n "${COIL_NAMESPACE_ROOTS:-}" ]; then
+  root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+  export COIL_NAMESPACE_ROOTS="$COIL_NAMESPACE_ROOTS:$root/../meta-meta-coil/src"
+fi
+exec "${LIVE_COIL_COMPILER:-coil}" "$@"
