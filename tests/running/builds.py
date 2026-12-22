@@ -37,6 +37,7 @@ APP = '(module app) (import "live")\n(defn answer [] (-> i64) 42)\n'
 # `mut` binding, as game-attempt-1's `tools/boundaries.coil` is; made live,
 # such a module does not compile.
 CHECKER = """(module tools.check)
+(import "coil.meta" :as meta)
 (import "coil.primitive" :as primitive)
 
 (defn forbidden? [(name (slice u8))] (-> bool)
@@ -51,18 +52,18 @@ CHECKER = """(module tools.check)
         (forbidden? (primitive/code-source (primitive/code-nth form 1))) 2
         :else 1))
 
-(defn check [(modules Code)] (-> Code)
+(defn check [(modules Code)] (-> void)
   (let [(mut found) 0]
-    (for [i 0 (primitive/code-count modules)]
+    (for [i (range 0 (primitive/code-count modules))]
       (let [m (primitive/code-nth modules i)]
-        (for [j 1 (primitive/code-count m)]
+        (for [j (range 1 (primitive/code-count m))]
           (when (= (kind (primitive/code-nth m j)) 2)
             (primitive/report (primitive/code-nth m j) "forbidden is forbidden")
             (set! found (+ (load found) 1))
             0))))
-    modules))
+    (do)))
 
-(checker check)
+(meta/register-checker check)
 """
 
 

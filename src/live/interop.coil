@@ -22,7 +22,7 @@
 ;;; structured so a project can reject or handle them without parsing text.
 (defn publish! [(edges Code) (helpers Code) (entries Code) (report Code)] (-> i64)
   (let [changes (p/code-list-new)]
-    (for row (iter report)
+    (for [row (iter report)]
       (if (and (p/code-list? row) (= (len row) 2) (p/code-eq (get row 0) `redefined))
           (p/code-list-push! changes `(replace-body ~(get row 1)))
           (p/code-list-push! changes `(other ~row))))
@@ -31,7 +31,7 @@
 
 (defn contains-name? [(values Code) (key Code)] (-> bool)
   (block :found
-    (for item (iter values) (when (p/code-eq item key) (return-from :found true)))
+    (for [item (iter values)] (when (p/code-eq item key) (return-from :found true)))
     false))
 
 ;;; If this form expanded without the source transform seeing it, the default
@@ -41,17 +41,17 @@
     (let [actual (state/current `live.selection `())]
       (unless (and (> (len actual) 0) (= (len actual) (len names)))
         (p/error "live/only must be written literally at the top level of the initial program"))
-      (for [i 0 (len names)]
+      (for [i (range 0 (len names))]
         (unless (p/code-eq (get names i) (get actual i))
           (p/error "live/only cannot change while expanding the program")))))
   0)
 
 (defn selectable! [(modules Code)
                    (name Code)
-                   (eligible (fnptr (cc/C) [Code] bool))] (-> i64)
+                   (eligible (fnptr (cc/NativeCc::C) [Code] bool))] (-> i64)
   (block :found
     (when (p/code-sym? name)
-      (for m (iter modules)
+      (for [m (iter modules)]
         (when (p/code-eq (get m 0) name)
           (unless (p/call-ptr eligible m)
             (p/error (p/code-str "live/only: module is not editable " (p/code-source name))))
@@ -61,11 +61,11 @@
 ;;; A trusted project can choose editable modules. This configures lowering
 ;;; only. The program that accepts submissions is responsible for authority.
 ;;; BeforeExpand can revisit its output. Validate and stage the choice once.
-(defn configure! [(modules Code) (eligible (fnptr (cc/C) [Code] bool))] (-> i64)
+(defn configure! [(modules Code) (eligible (fnptr (cc/NativeCc::C) [Code] bool))] (-> i64)
   (when (state/active?)
     (let [(mut selection) `()]
-      (for m (iter modules)
-        (for f (iter (p/code-rest m))
+      (for [m (iter modules)]
+        (for [f (iter (p/code-rest m))]
           (when (and (p/code-list? f) (> (len f) 0) (p/code-eq (get f 0) `live/only))
             (unless (= (state/submission) 1)
               (p/error "live/only is part of the initial program"))
@@ -75,10 +75,10 @@
       (when (> (len selection) 0)
         (if (= (len (state/current `live.selection `())) 0)
             (do
-              (for [i 0 (len selection)]
+              (for [i (range 0 (len selection))]
                 (let [name (get selection i)]
                   (selectable! modules name eligible)
-                  (for [j 0 i]
+                  (for [j (range 0 i)]
                     (when (p/code-eq name (get selection j))
                       (p/error (p/code-str "live/only: duplicate module " (p/code-source name)))))))
               (state/stage! `live.selection selection))

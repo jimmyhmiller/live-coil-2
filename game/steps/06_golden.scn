@@ -58,7 +58,7 @@
   (move)
   (fall)
   (bar 400 560 800 80 120)
-  (for [i 0 (len (primitive/load (.cell seeds)))]
+  (for [i (range 0 (len (primitive/load (.cell seeds))))]
     (let [s (get (primitive/load (.cell seeds)) i)]
       (circle (primitive/cast i64 (.x s)) (primitive/cast i64 (.y s)) 6 (hue (.kind s)))))
   (circle (primitive/cast i64 (.x (.cell player))) (primitive/cast i64 (.y (.cell player))) 16 40)

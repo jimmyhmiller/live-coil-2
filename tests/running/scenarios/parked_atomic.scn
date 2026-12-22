@@ -31,10 +31,10 @@
     (atomic/add (primitive/field p x) 1)
     (atomic/add (primitive/field (st) laps) 1)
     0))
-(defn* run-a :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+(defn* run-a :cc (cc/NativeCc::C) [(argument (ptr i8))] (-> (ptr i8))
   (loop (live/steady (step-a)) (nap 2))
   argument)
-(defn* run-b :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+(defn* run-b :cc (cc/NativeCc::C) [(argument (ptr i8))] (-> (ptr i8))
   (loop (live/steady (step-b)) (nap 3))
   argument)
 (defn start [] (-> i64)
@@ -46,7 +46,7 @@
 (defn off [] (-> i64)
   ; a thread may be between its two additions: none for good, when both are read again
   (let [(mut d) 1]
-    (for _ (range 0 2000)
+    (for [_ (range 0 2000)]
       (when (!= d 0) (set! d (- (.x (.cell kept)) (+ 3 (.laps (st)))))))
     d))
 ;;@ expect (start) = 0

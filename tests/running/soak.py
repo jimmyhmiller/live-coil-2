@@ -83,13 +83,13 @@ APP = """(module app)
 
 (defn fill [] (-> i64)
   (primitive/store! (.cell points) (ArrayList::new [Point] (malloc-allocator)))
-  (for [i 0 10000] (push! (.cell points) (Point :x i :y 1)))
+  (for [i (range 0 10000)] (push! (.cell points) (Point :x i :y 1)))
   (primitive/store! (.cell pet) (primitive/make-dyn Speak (alloc/box! (malloc-allocator) Dog (Dog :age 3))))
   0)
 
 (defn total [] (-> i64)
   (let [(mut t) 0]
-    (for [i 0 (len (primitive/load (.cell points)))]
+    (for [i (range 0 (len (primitive/load (.cell points))))]
       (set! t (+ (load t) (.x (get (primitive/load (.cell points)) i)))))
     (+ (load t) (.x (.cell kept)))))
 

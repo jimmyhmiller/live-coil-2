@@ -7,7 +7,7 @@
 (def tally (Var :cell (primitive/alloc-static (HashMap i64 i64))))
 
 (live/migrate
-  (primitive/store! (.cell tally) (HashMap::new-scalar [i64 i64] (malloc-allocator))))
+  (primitive/store! (.cell tally) (HashMap::new [i64 i64] (malloc-allocator))))
 
 ;;; Add BY to the i64 the cell CELL holds.
 (defn bump! [(cell Code) (by Code)] (-> Code)

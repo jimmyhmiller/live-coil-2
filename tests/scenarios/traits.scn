@@ -159,3 +159,26 @@
 ;;@ reports (changed Cat)
 ;;@ expect (heard) = 1291
 
+;;@ scenario trait.delete-unused: a trait nothing names and nothing has an impl of is deleted, and its name can be declared again
+;;@ edit
+(module app) (import "live")
+(import "coil.primitive" :as primitive)
+(deftrait Lone [Self] (lone [(s (ptr Self))] (-> i64)))
+(defn five [] (-> i64) 5)
+;;@ expect (five) = 5
+;;@ edit
+(module app)
+(live/delete Lone)
+;;@ reports (deleted Lone)
+;;@ expect (five) = 5
+;;@ edit
+(module app)
+(defstruct Rock [(mass i64)])
+(deftrait Lone [Self] (alone [(s (ptr Self)) (by i64)] (-> i64)))
+(impl Lone Rock (alone [(s (ptr Rock)) (by i64)] (-> i64) (* by (.mass s))))
+(defn weigh [] (-> i64) (let [(mut r) (Rock :mass 4)] (alone (mut r) 3)))
+;;@ expect (weigh) = 12
+;;@ reject live does not support deleting a trait yet
+(module app)
+(live/delete Lone)
+;;@ expect (weigh) = 12

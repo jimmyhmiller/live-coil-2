@@ -101,7 +101,7 @@ def main() -> int:
                 program.wait()
 
     run("an expression's instance of a generic", """(defn keep [T] [(v (ptr T)) (n i64)] (-> i64) n)
-(def held (var-static (fnptr (cc/C) [(ptr P) i64] i64) (primitive/fnptr-of first-of)))
+(def held (var-static (fnptr (cc/NativeCc::C) [(ptr P) i64] i64) (primitive/fnptr-of first-of)))
 (defn first-of [(v (ptr P)) (n i64)] (-> i64) -1)
 (defn use [] (-> i64) (primitive/call-ptr (get held) (.cell p) 5))""", [
         ("(use)", "-1"), ("(do (primitive/store! (.cell held) (primitive/fnptr-of keep [P])) 0)", "0"), ("(use)", "5"),
@@ -110,7 +110,7 @@ def main() -> int:
 
     run("an instance whose code depends on the layout", """(defn step [T] [(v (ptr T)) (n i64)] (-> i64) (- (primitive/cast i64 (primitive/index v 1)) (primitive/cast i64 v)))
 (defn first-of [(v (ptr P)) (n i64)] (-> i64) -1)
-(def held (var-static (fnptr (cc/C) [(ptr P) i64] i64) (primitive/fnptr-of first-of)))
+(def held (var-static (fnptr (cc/NativeCc::C) [(ptr P) i64] i64) (primitive/fnptr-of first-of)))
 (defn use [] (-> i64) (primitive/call-ptr (get held) (.cell p) 5))""", [
         ("(do (primitive/store! (.cell held) (primitive/fnptr-of step [P])) 0)", "0"), ("(use)", "16"),
         (LAID_OUT, "(changed P)"), ("(use)", "24")])

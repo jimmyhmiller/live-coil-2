@@ -42,17 +42,19 @@ RULES = """(defn word? [(f Code) (w (slice u8))] (-> bool)
   (cond (not (primitive/code-sym? f)) false (= (primitive/code-source f) w) true :else false))
 (defn times [(f Code) (w (slice u8))] (-> i64)
   (if (primitive/code-list? f)
-      (let [(mut n) 0] (for [i 0 (primitive/code-count f)] (set! n (+ n (times (primitive/code-nth f i) w)))) n)
+      (let [(mut n) 0] (for [i (range 0 (primitive/code-count f))] (set! n (+ n (times (primitive/code-nth f i) w)))) n)
       (if (word? f w) 1 0)))
 (defn limit [] (-> i64) (cond (> 2 1) 0 :else 1))
 (defn rules [(modules Code)] (-> Code)
   (let [forms (meta/user-forms modules)]
-    (for [i 0 (primitive/code-count forms)]
+    (for [i (range 0 (primitive/code-count forms))]
       (when (> (times (primitive/code-nth forms i) "forbidden") (limit))
         (primitive/report (primitive/code-nth forms i) "house: forbidden") 0))
     modules))
 """
-SAME = "(defn same [(m Code)] (-> Code) m)\n(transform same)\n"
+# a checker answers nothing, and a transform the program
+CHECKER = RULES + "(defn checked [(modules Code)] (-> void) (do (rules modules) (do)))\n(meta/register-checker checked)\n"
+SAME = "(import \"coil.meta\" :as meta)\n(defn same [(m Code)] (-> Code) m)\n(meta/register-transform same)\n"
 IMPORTS = '(import "coil.primitive" :as primitive)\n(import "coil.meta" :as meta)\n'
 OWN = """(defstruct P [(x i64)])
 (def g (var-static P (P :x 3)))
@@ -62,11 +64,11 @@ OWN = """(defstruct P [(x i64)])
 
 # what it is; the manifest's `use`; what is in app.coil, app/parts.coil and house/rules.coil
 CASES = [
-    ("a checker the manifest names", '[metaprograms]\nuse = ["house.rules"]\n', OWN, "", IMPORTS + RULES + "(checker rules)\n", True),
-    ("a transform the manifest names", '[metaprograms]\nuse = ["house.rules"]\n', OWN, "", IMPORTS + RULES + "(transform rules)\n", True),
+    ("a checker the manifest names", '[metaprograms]\nuse = ["house.rules"]\n', OWN, "", IMPORTS + CHECKER, True),
+    ("a transform the manifest names", '[metaprograms]\nuse = ["house.rules"]\n', OWN, "", IMPORTS + RULES + "(meta/register-transform rules)\n", True),
     ("a transform in the entry module", "", SAME + OWN, "", "", False),
     ("a transform in another module", "", "", SAME + OWN, "", False),
-    ("a checker in another module", "", "", IMPORTS + RULES + "(checker rules)\n" + OWN, "", True),
+    ("a checker in another module", "", "", IMPORTS + CHECKER + OWN, "", True),
 ]
 
 

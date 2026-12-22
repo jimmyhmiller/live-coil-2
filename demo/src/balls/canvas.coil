@@ -64,7 +64,7 @@
       (Ok [_] 0)
       (Err [_] (panic "balls: the canvas lock could not be taken")))
     (clear! (field c shown))
-    (for [i 0 (len (.drawing c))]
+    (for [i (range 0 (len (.drawing c)))]
       (push! (field c shown) (get (.drawing c) i)))
     (match (unlock! (field c lock))
       (Ok [_] 0)
@@ -98,7 +98,7 @@
     (match (lock! (field c lock))
       (Ok [_] 0)
       (Err [_] (panic "balls: the canvas lock could not be taken")))
-    (for [i 0 (len (.shown c))]
+    (for [i (range 0 (len (.shown c)))]
       (let [s (get (.shown c) i)
             turn (- (.hue s) (* 360 (/ (.hue s) 360)))
             hue (primitive/cast f64 (if (< turn 0) (+ turn 360) turn))

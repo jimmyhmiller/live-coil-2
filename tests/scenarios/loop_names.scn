@@ -27,7 +27,7 @@
 ;;@ scenario loop-names.comptime: a constant computed at compile time by a function with a loop: the loop's interrupt point reaches no global, so the comptime runs
 ;;@ edit
 (module app) (import "live")
-(defn fsum [(n i64)] (-> i64) (let [(mut t) 0] (for [i 0 n] (set! t (+ (load t) i))) (load t)))
+(defn fsum [(n i64)] (-> i64) (let [(mut t) 0] (for [i (range 0 n)] (set! t (+ (load t) i))) (load t)))
 (const S (comptime (fsum 6)))
 (defn probe [] (-> i64) (- S 2))
 ;;@ expect (probe) = 13

@@ -44,7 +44,7 @@ APP = """(module app)
 (defn nap [(ms i64)] (-> i64) (match (time/Duration::millis ms) (Ok [d] (do (time/sleep d) 0)) (Err [_] 0)))
 (defn turn [] (-> i64) (nap (primitive/load (.cell slow))))
 (defn spin [] (-> i64) (loop 0) 0)
-(defn fsum [(n i64)] (-> i64) (let [(mut t) 0] (for [i 0 n] (set! t (+ (load t) i))) (load t)))
+(defn fsum [(n i64)] (-> i64) (let [(mut t) 0] (for [i (range 0 n)] (set! t (+ (load t) i))) (load t)))
 (const S (comptime (fsum 6)))
 (const S2 (comptime (fsum 5)))
 (defn probe [] (-> i64) (+ (* 1000 S) S2))
@@ -56,7 +56,7 @@ APP = """(module app)
   0)
 """
 
-SUM = "(let [(mut t) 0] (for [i 0 n] (set! t (+ (load t) i))) (load t))"
+SUM = "(let [(mut t) 0] (for [i (range 0 n)] (set! t (+ (load t) i))) (load t))"
 
 
 def main() -> int:

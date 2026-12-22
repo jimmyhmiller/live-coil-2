@@ -98,9 +98,9 @@
 (def fs (Var :cell (primitive/alloc-static (ArrayList (ptr shift)))))
 (defn link [] (-> i64)
   (primitive/store! (.cell fs) (ArrayList::new [(ptr shift)] (malloc-allocator)))
-  (for [i 0 5] (push! (.cell fs) (shift-new (Point :x i :y (* 2 i)))))
+  (for [i (range 0 5)] (push! (.cell fs) (shift-new (Point :x i :y (* 2 i)))))
   0)
-(defn run [] (-> i64) (let [(mut t) 0] (for [i 0 5] (set! t (+ (load t) (shift-call (get (primitive/load (.cell fs)) i) 0)))) (load t)))
+(defn run [] (-> i64) (let [(mut t) 0] (for [i (range 0 5)] (set! t (+ (load t) (shift-call (get (primitive/load (.cell fs)) i) 0)))) (load t)))
 ;;@ expect (link) = 0
 ;;@ expect (run) = 210
 ;;@ edit
@@ -223,10 +223,10 @@
 (defclosure shift [(p Point)] [(d i64)] i64 (+ (.x p) (* 10 (.y p)) d))
 (def m (Var :cell (primitive/alloc-static (HashMap i64 (ptr shift)))))
 (defn link [] (-> i64)
-  (primitive/store! (.cell m) (HashMap::new-scalar [i64 (ptr shift)] (malloc-allocator)))
-  (for [i 0 5] (set! (.cell m) i (shift-new (Point :x i :y (* 2 i)))))
+  (primitive/store! (.cell m) (HashMap::new [i64 (ptr shift)] (malloc-allocator)))
+  (for [i (range 0 5)] (set! (.cell m) i (shift-new (Point :x i :y (* 2 i)))))
   0)
-(defn run [] (-> i64) (let [(mut t) 0] (for [i 0 5] (match (get (primitive/load (.cell m)) i) (Some [f] (set! t (+ (load t) (shift-call f 0)))) (None [] 0))) (load t)))
+(defn run [] (-> i64) (let [(mut t) 0] (for [i (range 0 5)] (match (get (primitive/load (.cell m)) i) (Some [f] (set! t (+ (load t) (shift-call f 0)))) (None [] 0))) (load t)))
 ;;@ expect (link) = 0
 ;;@ expect (run) = 210
 ;;@ edit
@@ -273,13 +273,13 @@
 (def twos (Var :cell (primitive/alloc-static (ArrayList (ptr Two)))))
 (defn make-shift [] (-> (ptr shift)) (shift-new (Point :x 3 :y 4)))
 (defn churn [] (-> i64)
-  (for [i 0 300] (alloc/destroy (malloc-allocator) (make-shift)))
+  (for [i (range 0 300)] (alloc/destroy (malloc-allocator) (make-shift)))
   (primitive/store! (.cell twos) (ArrayList::new [(ptr Two)] (malloc-allocator)))
-  (for [i 0 600] (push! (.cell twos) (alloc/box! (malloc-allocator) Two (Two :a 12345 :b 12345))))
+  (for [i (range 0 600)] (push! (.cell twos) (alloc/box! (malloc-allocator) Two (Two :a 12345 :b 12345))))
   (primitive/store! (.cell kept) (make-shift))
   0)
 (defn run [] (-> i64) (shift-call (primitive/load (.cell kept)) 100))
-(defn twos-ok [] (-> i64) (let [(mut t) 0] (for [i 0 600] (when (= (.a (get (primitive/load (.cell twos)) i)) 12345) (set! t (+ (load t) 1)) 0)) (load t)))
+(defn twos-ok [] (-> i64) (let [(mut t) 0] (for [i (range 0 600)] (when (= (.a (get (primitive/load (.cell twos)) i)) 12345) (set! t (+ (load t) 1)) 0)) (load t)))
 ;;@ expect (churn) = 0
 ;;@ expect (run) = 143
 ;;@ edit

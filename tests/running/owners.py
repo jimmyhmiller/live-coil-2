@@ -43,6 +43,7 @@ APP = """(module app)
 (def drops (var-static i64 0))
 (def last-dropped (var-static i64 0))
 (defstruct D [(id i64)])
+(derive Eq Hash D)
 (impl Drop D (drop [(self (mut D))] (-> void) (do (set drops (+ (get drops) 1)) (set last-dropped (.id self)) (set! (.id self) -1))))
 (defstruct W [(n i64) (d D)])
 (defstruct Other [(x i64)])
@@ -56,12 +57,12 @@ PLAIN
 (def other (var-static Other (Other :x 5)))
 (def keyed (Var :cell (primitive/alloc-static (HashMap D i64))))
 (defn key! [] (-> i64)
-  (primitive/store! (.cell keyed) (HashMap::new-scalar [D i64] (malloc-allocator)))
+  (primitive/store! (.cell keyed) (HashMap::new [D i64] (malloc-allocator)))
   (set! (.cell keyed) (D :id 70) 7)
   0)
 (defn keyed-sum [] (-> i64)
   (let [(mut t) 0 m (.cell keyed)]
-    (for [i 0 (primitive/load (primitive/field m cap))]
+    (for [i (range 0 (primitive/load (primitive/field m cap)))]
       (let [e (primitive/index (primitive/load (primitive/field m slots)) i)]
         (when (= (primitive/load (primitive/field e state)) 1)
           (set! t (+ (load t) (+ (.id (primitive/field e key)) (primitive/load (primitive/field e val)))))
@@ -72,17 +73,17 @@ PLAIN
 (defn make! [] (-> i64)
   (primitive/store! (.cell cell) (D :id 1))
   (primitive/store! (.cell many) (ArrayList::new [D] (malloc-allocator)))
-  (for [i 0 5] (push! (.cell many) (D :id (+ 10 i))))
-  (primitive/store! (.cell named) (HashMap::new-scalar [i64 D] (malloc-allocator)))
-  (for [i 0 5] (set! (.cell named) i (D :id (+ 20 i))))
-  (for [i 0 4] (primitive/store! (primitive/index (.cell four) i) (D :id (+ 30 i))))
+  (for [i (range 0 5)] (push! (.cell many) (D :id (+ 10 i))))
+  (primitive/store! (.cell named) (HashMap::new [i64 D] (malloc-allocator)))
+  (for [i (range 0 5)] (set! (.cell named) i (D :id (+ 20 i))))
+  (for [i (range 0 4)] (primitive/store! (primitive/index (.cell four) i) (D :id (+ 30 i))))
   (primitive/store! (.cell maybe) (Some (D :id 40)))
   (primitive/store! (.cell wrap) (W :n 3 :d (D :id 50)))
   0)
-(defn list-sum [] (-> i64) (let [(mut t) 0] (for [i 0 (len (.cell many))] (set! t (+ (load t) (.id (elem (.cell many) i))))) (load t)))
+(defn list-sum [] (-> i64) (let [(mut t) 0] (for [i (range 0 (len (.cell many)))] (set! t (+ (load t) (.id (elem (.cell many) i))))) (load t)))
 (defn map-sum [] (-> i64)
-  (let [(mut t) 0] (for [i 0 5] (match (get-ptr (.cell named) i) (Some [p] (do (set! t (+ (load t) (.id p))) 0)) (None [] 0))) (load t)))
-(defn array-sum [] (-> i64) (let [(mut t) 0] (for [i 0 4] (set! t (+ (load t) (.id (primitive/index (.cell four) i))))) (load t)))
+  (let [(mut t) 0] (for [i (range 0 5)] (match (get-ptr (.cell named) i) (Some [p] (do (set! t (+ (load t) (.id p))) 0)) (None [] 0))) (load t)))
+(defn array-sum [] (-> i64) (let [(mut t) 0] (for [i (range 0 4)] (set! t (+ (load t) (.id (primitive/index (.cell four) i))))) (load t)))
 (defn id-in [(o (ref (Option D)))] (-> i64) (match o (Some [d] (.id d)) (None [] -5)))
 (defn maybe-id [] (-> i64) (id-in (.cell maybe)))
 USES
@@ -152,7 +153,7 @@ def main() -> int:
         run("as it is", start + asks + none)
         run("functions edited", start + [
             ("(defn id-of [(d (ref D))] (-> i64) (+ 0 (.id d)))", ["(redefined id-of)"]),
-            ("(defn list-sum [] (-> i64) (let [(mut t) 0] (for [i 0 5] (set! t (+ (load t) (.id (elem (.cell many) i))))) (load t)))", ["(redefined list-sum)"]), *asks, *none])
+            ("(defn list-sum [] (-> i64) (let [(mut t) 0] (for [i (range 0 5)] (set! t (+ (load t) (.id (elem (.cell many) i))))) (load t)))", ["(redefined list-sum)"]), *asks, *none])
         d_more = "(defstruct D [(z i64 :default 7) (id i64)])"
         run("the owner laid out anew", start + [(d_more, ["(changed D)"]), *none, *asks, *none, ("(.z (.cell cell))", "7"), ("(.z (elem (.cell many) 3))", "7"),
                                                 ("(defstruct D [(id i64)])", ["(changed D)"]), *none, *asks, *none])

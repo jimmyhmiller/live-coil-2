@@ -103,10 +103,10 @@
 ;;; Argument I of the record R: a string's contents, or how anything else is
 ;;; written.
 (defn arg [(text String) (r (ptr reader/Sexp)) (i i64)] (-> String)
-  (if (>= i (reader/sexp-count r))
+  (if (>= i (reader/Sexp::count r))
       ""
-      (let [x (reader/sexp-nth r i)]
-        (if (reader/sexp-str? x) (reader/sexp-str x) (text-of text x)))))
+      (let [x (reader/Sexp::nth r i)]
+        (if (reader/Sexp::str? x) (reader/Sexp::str x) (text-of text x)))))
 
 (defn problem! [(v (ptr Verdict)) (line String)] (-> i64)
   (push-str! (field v problems) "- ")
@@ -185,11 +185,11 @@
                 (mut rejected) false]
             ; held, wherever it says so: a land that did not land says it last;
             ; and the forms that went with a rejection, said with it
-            (for [i 0 (reader/sexp-count top)]
-              (let [r (reader/sexp-nth top i)
-                    head (if (and (reader/sexp-list? r) (> (reader/sexp-count r) 0)
-                                  (reader/sexp-sym? (reader/sexp-nth r 0)))
-                             (reader/sexp-sym (reader/sexp-nth r 0))
+            (for [i (range 0 (reader/Sexp::count top))]
+              (let [r (reader/Sexp::nth top i)
+                    head (if (and (reader/Sexp::list? r) (> (reader/Sexp::count r) 0)
+                                  (reader/Sexp::sym? (reader/Sexp::nth r 0)))
+                             (reader/Sexp::sym (reader/Sexp::nth r 0))
                              "")]
                 (cond (= head "holding") (do (set! (.holding v) true) 0)
                       (= head "asked") (do (set! (.asked v) (shown-path a (arg value r 1))) 0)
@@ -209,11 +209,11 @@
                           (push-str! (mut (.rest v)) ")")
                           0)
                       :else 0)))
-            (for [i 0 (reader/sexp-count top)]
-              (let [r (reader/sexp-nth top i)
-                    head (if (and (reader/sexp-list? r) (> (reader/sexp-count r) 0)
-                                  (reader/sexp-sym? (reader/sexp-nth r 0)))
-                             (reader/sexp-sym (reader/sexp-nth r 0))
+            (for [i (range 0 (reader/Sexp::count top))]
+              (let [r (reader/Sexp::nth top i)
+                    head (if (and (reader/Sexp::list? r) (> (reader/Sexp::count r) 0)
+                                  (reader/Sexp::sym? (reader/Sexp::nth r 0)))
+                             (reader/Sexp::sym (reader/Sexp::nth r 0))
                              "")]
                 (cond (with-others-left-out? value r head) 0
                       (= head "pending")
@@ -521,8 +521,8 @@
     (push! (mut kv) "id") (push! (mut kv) "1")
     (push! (mut kv) "op") (push! (mut kv) "sync")
     (match (client/ask a port (slice kv) "1")
-      (client/Unreachable [why] (do (eprintln "live: {}" why) 2))
-      (client/Answered [reply]
+      (client/Asked::Unreachable [why] (do (eprintln "live: {}" why) 2))
+      (client/Asked::Answered [reply]
         (if (> (len (.ex reply)) 0)
             (do (eprintln "live: {}: {}" (.ex reply) (.err reply)) 1)
             (let [(mut v) (verdict-of a (.value reply))]
@@ -547,10 +547,10 @@
     (push! (mut kv) "id") (push! (mut kv) "1")
     (push! (mut kv) "op") (push! (mut kv) "interrupt")
     (match (client/ask a port (slice kv) "1")
-      (client/Unreachable [why] (do (eprintln "live: {}" why) 2))
-      (client/Answered [reply]
+      (client/Asked::Unreachable [why] (do (eprintln "live: {}" why) 2))
+      (client/Asked::Answered [reply]
         (let [(mut idle) false]
-          (for [i 0 (len (.status reply))]
+          (for [i (range 0 (len (.status reply)))]
             (when (= (get (.status reply) i) "session-idle") (set! idle true) 0))
           (if (load idle)
               (do (println "live: the program compiles nothing that can be stopped now: nothing was interrupted") 1)
@@ -596,8 +596,8 @@
     (push! (mut kv) "op") (push! (mut kv) "eval")
     (when (> (len print-length) 0) (push! (mut ints) "print-length") (push! (mut ints) print-length) 0)
     (match (client/ask-with-integers a port (slice kv) (slice ints) "1")
-      (client/Unreachable [why] (do (eprintln "live: {}" why) 2))
-      (client/Answered [reply]
+      (client/Asked::Unreachable [why] (do (eprintln "live: {}" why) 2))
+      (client/Asked::Answered [reply]
         (do
           (when (> (len (.notes reply)) 0) (eprint "{}" (.notes reply)) 0)
           (if (> (len (.ex reply)) 0)
@@ -607,7 +607,7 @@
 ;;; TEXT as a JSON string.
 (defn push-json! [(out (ptr StringBuilder)) (text String)] (-> i64)
   (push-str! out "\"")
-  (for [i 0 (len text)]
+  (for [i (range 0 (len text))]
     (let [c (cast i64 (get text i))]
       (cond (= c 34) (push-str! out "\\\"")
             (= c 92) (push-str! out "\\\\")
@@ -617,7 +617,7 @@
             (< c 32) (do (push-str! out "\\u00")
                          (push-str! out (sub "0123456789abcdef" (/ c 16) (+ (/ c 16) 1)))
                          (push-str! out (sub "0123456789abcdef" (% c 16) (+ (% c 16) 1))))
-            :else (push-str! out (sub text i (+ i 1))))))
+            :else (push! out (get text i)))))
   (push-str! out "\"")
   0)
 
@@ -652,10 +652,10 @@
       (Ok [d]
         (let [tool-input (if (json/is-object? (json/root d)) (json/object-get d 0 "tool_input") -1)
               file (json-string a d tool-input "file_path")]
-          (if (not (and (> (len file) 5) (= (sub file (- (len file) 5) (len file)) ".coil")))
+          (if (not (and (> (len file) 5) (ends-with? file ".coil")))
               0
               (let [(mut slash) 0]
-                (for [i 0 (len file)] (when (= (cast i64 (get file i)) 47) (set! slash i) 0))
+                (for [i (range 0 (len file))] (when (= (cast i64 (get file i)) 47) (set! slash i) 0))
                 (let [port (client/port-near a (sub file 0 (load slash)))]
                   (if (< port 0)
                       0
@@ -669,7 +669,7 @@
                         (push! (mut kv) "op") (push! (mut kv) "sync")
                         (let [(mut out) (StringBuilder::new a)]
                           (match (client/ask a port (slice kv) "1")
-                            (client/Unreachable [why]
+                            (client/Asked::Unreachable [why]
                               (do
                                 (push-str! (mut out) "{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":")
                                 (let [(mut b) (StringBuilder::new a)]
@@ -679,7 +679,7 @@
                                   (push-json! (mut out) (as-str (load b))))
                                 (push-str! (mut out) "}}")
                                 0))
-                            (client/Answered [reply]
+                            (client/Asked::Answered [reply]
                               (let [(mut v) (if (> (len (.ex reply)) 0)
                                                 (let [(mut w) (verdict-of a "()")]
                                                   (problem! (mut w) (.ex reply))
@@ -723,8 +723,8 @@
           (push! (mut kv) "op") (push! (mut kv) op)
           (when retry (push! (mut kv) "retry") (push! (mut kv) "1") 0)
           (match (client/ask a port (slice kv) "1")
-            (client/Unreachable [_] (None))
-            (client/Answered [reply]
+            (client/Asked::Unreachable [_] (None))
+            (client/Asked::Answered [reply]
               (if (> (len (.ex reply)) 0)
                   (let [(mut w) (verdict-of a "()")]
                     (problem! (mut w) (.ex reply))

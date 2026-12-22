@@ -248,7 +248,7 @@ def main() -> int:
 
         # a constant that takes a second or so to compute keeps a sync compiling
         slow = ("\n(defn sum [(n i64)] (-> i64)\n  (let [(mut t) 0]\n"
-                "    (for [i 0 n] (set! t (primitive/iadd (load t) (primitive/irem i 7))))\n    (load t)))\n")
+                "    (for [i (range 0 n)] (set! t (primitive/iadd (load t) (primitive/irem i 7))))\n    (load t)))\n")
 
         def slowly(step: int, n: int) -> str:
             return (APP.replace('(import "help" :use [base])',

@@ -2,7 +2,7 @@
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.primitive" :as primitive)
 (import "coil.slice" :use *)
-(import "coil.str" :use *)
+(import "coil.string" :use *)
 (import "coil.jit" :as jit)
 
 ; Coexist 5 and 19.1, invariant I6: an edit whose submitted code does not

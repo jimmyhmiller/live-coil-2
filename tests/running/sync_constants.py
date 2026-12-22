@@ -44,7 +44,7 @@ APP = """(module app)
 (import "live.nrepl")
 (import "coil.time" :as time)
 
-(defn fsum [(n i64)] (-> i64) (let [(mut t) 0] (for [i 0 n] (set! t (+ (load t) i))) (load t)))
+(defn fsum [(n i64)] (-> i64) (let [(mut t) 0] (for [i (range 0 n)] (set! t (+ (load t) i))) (load t)))
 (defn g [(n i64)] (-> i64) (fsum n))
 (defn seed [] (-> i64) 1)
 (const S (comptime (fsum 6)))
@@ -135,7 +135,7 @@ def main() -> int:
             # the function made to run on: what is computed again with it is
             # cancelled, and each such constant is named
             looping = "(let [(mut t) 0] (loop (set! t (+ (load t) 1))) (load t))"
-            doubled = "(let [(mut t) 0] (for [i 0 n] (set! t (+ (load t) i i))) (load t))"
+            doubled = "(let [(mut t) 0] (for [i (range 0 n)] (set! t (+ (load t) i i))) (load t))"
             text = app.read_text()
             app.write_text(text.replace(doubled, looping))
             sent = c.send(op="sync")
@@ -154,7 +154,7 @@ def main() -> int:
                   and " S" in said.split("(not-computed-again", 1)[-1]
                   and " U" in said.split("(not-computed-again", 1)[-1], said)
             check("they keep their values", value("S") == "30" and value("U") == "30", (value("S"), value("U")))
-            app.write_text(text.replace(doubled, "(let [(mut t) 0] (for [i 0 n] (set! t (+ (load t) i i i))) (load t))"))
+            app.write_text(text.replace(doubled, "(let [(mut t) 0] (for [i (range 0 n)] (set! t (+ (load t) i i i))) (load t))"))
             said = sync()
             check("the function fixed computes them again",
                   "(redefined S)" in said and "(redefined U)" in said, said)

@@ -28,7 +28,7 @@
 ;;@ edit
 (module app)
 (def g (var-static (array i64 4) [1 2 3 4]))
-(defn g-sum [] (-> i64) (let [(mut t) 0] (for [i 0 4] (set! t (+ (load t) (primitive/load (primitive/index (.cell g) i))))) (load t)))
+(defn g-sum [] (-> i64) (let [(mut t) 0] (for [i (range 0 4)] (set! t (+ (load t) (primitive/load (primitive/index (.cell g) i))))) (load t)))
 ;;@ reports (reset g "its type changed")
 ;;@ expect (g-sum) = 10
 

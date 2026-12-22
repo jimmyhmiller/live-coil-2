@@ -68,9 +68,9 @@ APP = """(module app)
 (defn setup! [] (-> i64)
   (let [w (the-world)]
     (set! (.todos w) (ArrayList::new [Todo] (malloc-allocator)))
-    (push! (mut (.todos w)) (Todo :title "buy milk" :done false :shape (sh/Box 2 3)))
+    (push! (mut (.todos w)) (Todo :title "buy milk" :done false :shape (sh/Shape::Box 2 3)))
     (push! (mut (.todos w))
-           (Todo :title "call" :done true :shape (sh/Tagged (sh/Label :text "hi" :size 4) (Some 9))))
+           (Todo :title "call" :done true :shape (sh/Shape::Tagged (sh/Label :text "hi" :size 4) (Some 9))))
     0))
 
 (defn look! [] (-> Todo)
@@ -79,12 +79,12 @@ APP = """(module app)
 
 (defn many [] (-> (ArrayList i64))
   (let [(mut l) (ArrayList::new [i64] (malloc-allocator))]
-    (for [i 0 250] (push! (mut l) i))
+    (for [i (range 0 250)] (push! (mut l) i))
     (load l)))
 
 (defn nested [] (-> (ArrayList (ArrayList i64)))
   (let [(mut l) (ArrayList::new [(ArrayList i64)] (malloc-allocator))]
-    (for [i 0 3]
+    (for [i (range 0 3)]
       (let [(mut m) (ArrayList::new [i64] (malloc-allocator))]
         (push! (mut m) i)
         (push! (mut m) (* i 10))

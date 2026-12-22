@@ -28,7 +28,7 @@
 (import "coil.alloc" :use *)
 (import "coil.primitive" :as primitive)
 (import "coil.slice" :use *)
-(import "coil.str" :use *)
+(import "coil.string" :use *)
 (import "coil.arraylist" :use *)
 (import "coil.fs" :as fs)
 (import "coil.time" :as time)
@@ -46,10 +46,10 @@
   (primitive/alloc-static Watch))
 
 (defn now-ms [] (-> i64)
-  (match (time/monotonic-now-ms) (Ok [ms] ms) (Err [_] 0)))
+  (let [t (time/Instant::now)] (+ (* (.sec t) 1000) (/ (.nsec t) 1000000))))
 
 ;;; Once a second, end the run when a step has gone on longer than its limit.
-(defn* watchdog :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+(defn* watchdog :cc (cc/NativeCc::C) [(argument (ptr i8))] (-> (ptr i8))
   (loop
     (match (time/Duration::millis 1000)
       (Ok [d] (match (time/sleep d) (Ok [_] 0) (Err [_] 0)))
@@ -61,21 +61,19 @@
                  (.scenario w)
                  (.line w)
                  (/ (.limit w) 1000))
-        (os/exit (: 1 i32))
+        (os/exit 1)
         0)))
   argument)
 
 ;;; The limit a step has, in ms: LIVE_STEP_TIMEOUT seconds, or 300.
 (defn step-limit [] (-> i64)
-  (let [v (os/getenv (primitive/cast (ptr i8) (data "LIVE_STEP_TIMEOUT\0")))]
-    (if (= (primitive/cast i64 v) 0)
-        300000
-        (let [text (from-cstr v)
-              (mut n) 0]
-          (for [i 0 (len text)]
-            (let [c (primitive/cast i64 (get text i))]
-              (when (and (>= c 48) (<= c 57)) (set! n (+ (* (load n) 10) (- c 48))) 0)))
-          (if (> (load n) 0) (* (load n) 1000) 300000)))))
+  (match (os/get-env (malloc-allocator) "LIVE_STEP_TIMEOUT")
+    (Ok [set]
+        (match set
+          (None [] 300000)
+          (Some [text]
+                (match (parse-int text) (Some [n] (if (> n 0) (* n 1000) 300000)) (None [] 300000)))))
+    (Err [_] 300000)))
 
 (defstruct Run
   [(a (dyn Allocator))
@@ -125,7 +123,7 @@
 (defn step! [(r (ptr Run)) (line i64) (directive String) (source String)]
   (-> i64)
   (let [a (.a r)]
-    (cond (starts-with directive "scenario")
+    (cond (starts-with? directive "scenario")
             (do
               (close! r)
               (set! (.scenario r) (trim (sub directive 8 (len directive))))
@@ -134,7 +132,7 @@
               (set! (.open r) true)
               (set! (.scenarios r) (+ (.scenarios r) 1))
               0)
-          (or (= directive "edit") (starts-with directive "module "))
+          (or (= directive "edit") (starts-with? directive "module "))
             (let [rc
                     (edit/submit! (field r session) a source)]
               (if (= rc 0)
@@ -143,7 +141,7 @@
                          line
                          "the edit was rejected"
                          (edit/why (field r session)))))
-          (starts-with directive "reject ")
+          (starts-with? directive "reject ")
             (let [want (trim (sub directive 7 (len directive)))
                   rc
                     (edit/submit! (field r session) a source)]
@@ -154,7 +152,7 @@
                              "the rejection does not say what was expected"
                              (edit/why (field r session)))
                     :else 0))
-          (starts-with directive "unsupported ")
+          (starts-with? directive "unsupported ")
             (let [want (trim (sub directive 12 (len directive)))
                   rc
                     (edit/submit! (field r session) a source)]
@@ -170,15 +168,15 @@
                              "the refusal does not say what was expected"
                              (jit/jit-diagnostic (field r session)))
                     :else 0))
-          (starts-with directive "report ")
+          (starts-with? directive "report ")
             (let [want (trim (sub directive 7 (len directive)))
                   got (report r)]
               (if (= got want) 0 (fail! r line "the report differs" got)))
-          (starts-with directive "reports ")
+          (starts-with? directive "reports ")
             (let [want (trim (sub directive 8 (len directive)))
                   got (report r)]
               (if (has? got want) 0 (fail! r line "the report lacks it" got)))
-          (starts-with directive "expect ")
+          (starts-with? directive "expect ")
             (let [body (sub directive 7 (len directive))]
               (match (find-last body " = ")
                 (None [] (fail! r line "expect needs `EXPR = N`" ""))
@@ -189,7 +187,7 @@
                               (let [got (value r (sub body 0 at))]
                                 (if (and (= got want) (not (uncompiled? r got)))
                                     0
-                                    (let [(mut sb) (StrBuf::new a)]
+                                    (let [(mut sb) (StringBuilder::new a)]
                                       (format! (mut sb) "got {}" got)
                                       (when (uncompiled? r got)
                                         (push-str! (mut sb) "\n     ")
@@ -199,8 +197,8 @@
                                       (fail! r
                                              line
                                              (sub body 0 at)
-                                             (str (load sb)))))))))))
-          (starts-with directive "fails ")
+                                             (as-str (load sb)))))))))))
+          (starts-with? directive "fails ")
             (let [body (sub directive 6 (len directive))]
               (match (find-last body " ~ ")
                 (None [] (fail! r line "fails needs `EXPR ~ TEXT`" ""))
@@ -223,7 +221,7 @@
 (defn find-last [(text String) (part String)] (-> (Option i64))
   (let [(mut found) (None [i64])
         n (len part)]
-    (for [i 0 (+ (- (len text) n) 1)]
+    (for [i (range 0 (+ (- (len text) n) 1))]
       (when (= (sub text i (+ i n)) part) (set! found (Some i)) 0))
     (load found)))
 
@@ -247,27 +245,28 @@
     (match (fs/read-file a path)
       (Err [_] (fail! r 0 "cannot read the file" ""))
       (Ok [text]
-          (let [lines (split a (cast String text) "\n")
+          (let [(mut lines) (ArrayList::new [String] a)
                 (mut directive) ""
                 (mut at) 0
-                (mut source) (StrBuf::new a)]
-            (for [i 0 (len lines)]
+                (mut source) (StringBuilder::new a)]
+            (for [line (split (cast String text) "\n")] (push! (mut lines) line) 0)
+            (for [i (range 0 (len lines))]
               (let [line (get lines i)]
-                (if (starts-with line ";;@ ")
+                (if (starts-with? line ";;@ ")
                     (do
                       (when (> (len (load directive)) 0)
-                        (watched-step! r (load at) (load directive) (str (load source)))
+                        (watched-step! r (load at) (load directive) (as-str (load source)))
                         0)
                       (set! directive (trim (sub line 4 (len line))))
                       (set! at (+ i 1))
-                      (set! source (StrBuf::new a))
+                      (set! source (StringBuilder::new a))
                       0)
                     (do
                       (push-str! (mut source) line)
                       (push-str! (mut source) "\n")
                       0))))
             (when (> (len (load directive)) 0)
-              (watched-step! r (load at) (load directive) (str (load source)))
+              (watched-step! r (load at) (load directive) (as-str (load source)))
               0)
             (close! r)
             0)))))
@@ -287,7 +286,7 @@
     (let [(mut t) (primitive/zeroed thread/Thread)]
       (thread/Thread::spawn (mut t) (primitive/fnptr-of watchdog) (primitive/cast (ptr i8) 0))
       0)
-    (for [i 1 (primitive/cast i64 argc)]
+    (for [i (range 1 (primitive/cast i64 argc))]
       (run-file! (mut r) (from-cstr (primitive/load (primitive/index argv i)))))
     (println "{} scenarios, {} failed steps" (.scenarios r) (.failed r))
     (if (= (.failed r) 0) 0 1)))

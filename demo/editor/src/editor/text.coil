@@ -4,7 +4,7 @@
 (import "coil.primitive" :as primitive)
 (import "coil.alloc" :as alloc)
 (import "coil.slice" :use *)
-(import "coil.str" :use *)
+(import "coil.string" :use *)
 (import "coil.arraylist" :use *)
 (import "coil.control" :use *)
 
@@ -79,7 +79,7 @@
 ;;; Which of FORMS holds the byte AT, or -1.
 (defn form-at [(forms (ptr (ArrayList Span))) (at i64)] (-> i64)
   (let [(mut found) -1]
-    (for [i 0 (len (load forms))]
+    (for [i (range 0 (len (load forms)))]
       (let [s (get (load forms) i)]
         (when (and (>= at (.from s)) (< at (.to s))) (set! found i))))
     found))
@@ -144,7 +144,7 @@
                     (break)))
           (let [digits (if (= (byte text from) 45) (+ from 1) from)
                 (mut all) (< digits to)]
-            (for [i digits to]
+            (for [i (range digits to)]
               (when (or (< (byte text i) 48) (> (byte text i) 57)) (set! all false)))
             (if all (Span :from from :to to) none))))))
 
@@ -152,14 +152,14 @@
 (defn parse-number [(text (slice u8))] (-> i64)
   (let [negative (and (> (len text) 0) (= (byte text 0) 45))
         (mut n) 0]
-    (for [i (if negative 1 0) (len text)]
+    (for [i (range (if negative 1 0) (len text))]
       (set! n (+ (* n 10) (- (byte text i) 48))))
     (if negative (- 0 n) n)))
 
 ;;; The comment lines that open TEXT, without their `;` and the space after:
 ;;; what a step file says about itself.
 (defn comment-before [(a (dyn alloc/Allocator)) (text (slice u8))] (-> (slice u8))
-  (let [(mut out) (StrBuf::new a)
+  (let [(mut out) (StringBuilder::new a)
         (mut i) 0]
     (loop
       (when (>= i (len text)) (break))

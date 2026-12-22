@@ -43,7 +43,7 @@ APP = """(module app)
 (import "live.nrepl")
 (import "coil.time" :as time)
 
-(defn fsum [(n i64)] (-> i64) (let [(mut t) 0] (for [i 0 n] (set! t (+ (load t) i))) (load t)))
+(defn fsum [(n i64)] (-> i64) (let [(mut t) 0] (for [i (range 0 n)] (set! t (+ (load t) i))) (load t)))
 (const S (comptime (fsum 6)))
 (defn f [] (-> i64) 1)
 (defn g [] (-> i64) (+ (f) 1))
@@ -58,7 +58,7 @@ APP = """(module app)
   0)
 """
 
-FSUM = "(let [(mut t) 0] (for [i 0 n] (set! t (+ (load t) i))) (load t))"
+FSUM = "(let [(mut t) 0] (for [i (range 0 n)] (set! t (+ (load t) i))) (load t))"
 PANICS = '(if (> n 0) (panic "no") 0)'
 OUTSIDE = "ran outside a region"
 
@@ -149,8 +149,8 @@ def main() -> int:
             said = value("(const T (comptime (fsum 4)))")
             check("a constant computed with a live function lands", "(defined T)" in said, said)
             check("with its value", value("T") == "6", value("T"))
-            app.write_text(APP.replace("(for [i 0 n] (set! t (+ (load t) i)))",
-                                       "(for [i 0 n] (set! t (+ (load t) i i)))"))
+            app.write_text(APP.replace("(for [i (range 0 n)] (set! t (+ (load t) i)))",
+                                       "(for [i (range 0 n)] (set! t (+ (load t) i i)))"))
             def sync() -> str:
                 r = until_reply(c, send(c, op="sync"), 120)
                 return "NO REPLY" if r is None else r.get("value", "")

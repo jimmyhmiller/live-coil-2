@@ -35,7 +35,7 @@ APP = """(module app)
 (import "coil.io" :use *)
 (import "coil.time" :as time)
 (import "coil.cc" :as cc)
-(extern labs :cc (cc/C) [i64] (-> i64))
+(extern labs :cc (cc/NativeCc::C) [i64] (-> i64))
 (defn mag [(x i64)] (-> i64) (labs x))
 
 (defn* main [] (-> i64)
@@ -90,17 +90,17 @@ def main() -> int:
                 assert old in text, old
                 app.write_text(text.replace(old, new))
 
-            LABS = "(extern labs :cc (cc/C) [i64] (-> i64))"
+            LABS = "(extern labs :cc (cc/NativeCc::C) [i64] (-> i64))"
             MAG = "(defn mag [(x i64)] (-> i64) (labs x))"
             check("the program calls its extern", value("(mag -3)") == "3", value("(mag -3)"))
 
-            edit(MAG, MAG + "\n(extern toupper :cc (cc/C) [i32] (-> i32))\n(defn up [] (-> i64) (cast i64 (toupper 97)))")
+            edit(MAG, MAG + "\n(extern toupper :cc (cc/NativeCc::C) [i32] (-> i32))\n(defn up [] (-> i64) (cast i64 (toupper 97)))")
             said = sync()
             check("a new extern and its caller land, each said once",
                   said.count("(defined toupper)") == 1 and "(defined up)" in said, said)
             check("and run", value("(up)") == "65", value("(up)"))
 
-            edit(LABS, "(extern labs :cc (cc/C) [i64 i64] (-> i64))")
+            edit(LABS, "(extern labs :cc (cc/NativeCc::C) [i64 i64] (-> i64))")
             said = sync()
             check("an extern changed is not sent: it waits on a restart", said.startswith("((restart ") and '"labs"' in said,
                   said)
@@ -110,7 +110,7 @@ def main() -> int:
                   and "rejected" not in said, said)
             check("holding what the file says", value("(mag 3)") == "1003", value("(mag 3)"))
 
-            edit("(extern labs :cc (cc/C) [i64 i64] (-> i64))\n", "")
+            edit("(extern labs :cc (cc/NativeCc::C) [i64 i64] (-> i64))\n", "")
             said = sync()
             check("an extern the file no longer has stays, and sync says so",
                   said.startswith("((kept ") and "(extern labs" in said and "pending-delete" not in said, said)

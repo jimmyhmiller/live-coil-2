@@ -54,31 +54,31 @@ HEAD = """(module app)
 
 PROGRAMS = {
     "a loop with no region": ("""
-(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+(defn* work :cc (cc/NativeCc::C) [(argument (ptr i8))] (-> (ptr i8))
   (loop (step) (nap 1))
   argument)
 """, True),
     "a call between regions, through a defn*": ("""
 (defn* rest [] (-> i64) (step) (nap 1))
-(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+(defn* work :cc (cc/NativeCc::C) [(argument (ptr i8))] (-> (ptr i8))
   (loop (live/steady (step)) (rest))
   argument)
 """, True),
     "a call inside live/blocking": ("""
-(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+(defn* work :cc (cc/NativeCc::C) [(argument (ptr i8))] (-> (ptr i8))
   (loop (live/steady (live/blocking (do (nap 1) (step)))) (nap 1))
   argument)
 """, True),
     "a live method called with no region": ("""
 (impl Point (bump [(p (ptr Point))] (-> i64) (step)))
-(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+(defn* work :cc (cc/NativeCc::C) [(argument (ptr i8))] (-> (ptr i8))
   (loop (Point::bump (.cell kept)) (nap 1))
   argument)
 """, "live: `app.Point::bump` is live"),
     "a live trait method called through a trait object with no region": ("""
 (deftrait Steps [Self] (go [(s (ptr Self))] (-> i64)))
 (impl Steps Point (go [(s (ptr Point))] (-> i64) (step)))
-(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+(defn* work :cc (cc/NativeCc::C) [(argument (ptr i8))] (-> (ptr i8))
   (let [d (primitive/make-dyn Steps (.cell kept))]
     (loop (go d) (nap 1)))
   argument)
@@ -86,7 +86,7 @@ PROGRAMS = {
     "a live closure called with no region": ("""
 (import "coil.closure" :use [defclosure])
 (defclosure stepper [(by i64)] [(z i64)] i64 (step))
-(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+(defn* work :cc (cc/NativeCc::C) [(argument (ptr i8))] (-> (ptr i8))
   (let [c (stepper-new 1)] (loop (stepper-call c 0) (nap 1)))
   argument)
 """, "live: `app.stepper--live-body` is live"),
@@ -95,12 +95,12 @@ PROGRAMS = {
     "a live closure made outside a region and called inside one": ("""
 (import "coil.closure" :use [defclosure])
 (defclosure stepper [(by i64)] [(z i64)] i64 (step))
-(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+(defn* work :cc (cc/NativeCc::C) [(argument (ptr i8))] (-> (ptr i8))
   (let [c (stepper-new 1)] (loop (live/steady (stepper-call c 0)) (nap 1)))
   argument)
 """, "live: `app.stepper-new` is live"),
     "a call inside live/steady": ("""
-(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+(defn* work :cc (cc/NativeCc::C) [(argument (ptr i8))] (-> (ptr i8))
   (loop (live/steady (step)) (nap 1))
   argument)
 """, False),

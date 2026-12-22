@@ -15,7 +15,7 @@
 
 ;;; The scene's thread: the world is made once, and then it runs. A thread's
 ;;; entry is a `defn*`; what it runs of the program, it runs inside a region.
-(defn* animate :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+(defn* animate :cc (cc/NativeCc::C) [(argument (ptr i8))] (-> (ptr i8))
   (live/steady (scene/seed))
   (scene/run)
   argument)

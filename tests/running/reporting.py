@@ -97,12 +97,12 @@ STATE_CHANGED = """(module state)
 (import "live")
 (import "coil.var" :use [Var var-static])
 
-(defsum Filter (All) (Only [(status Status)]))
-
-(defsum Status (Open) (Done) (Snoozed))
+(defsum Filter (All) (Only [(status i64)]))
+(const ONLY (comptime (match (Filter::Only 2) (Only [s] s) (_ 0))))
+(defsum Status (Open [(marks (array u8 ONLY))]) (Done) (Snoozed))
 (derive Eq Status)
 
-(defstruct Todo [(title i64) (status Status :default (Open))])
+(defstruct Todo [(title i64) (status Status :default (Status::Done))])
 
 (def the-filter (var-static Filter (All)))
 
@@ -111,8 +111,11 @@ STATE_CHANGED = """(module state)
 (defn showing [] (-> i64)
   (match (load (.cell the-filter))
     (All [] 0)
-    (Only [s] (if (= s (Open)) 1 2))))
+    (Only [s] (if (= s ONLY) 1 2))))
 """
+
+# what the forms that need the new `Filter` fail of, once it is left out
+REST = "struct 'state.Todo' field 'status': unknown type 'Status'"
 
 
 def main() -> int:
@@ -172,14 +175,14 @@ def main() -> int:
             state.write_text(STATE_CHANGED)
             said = run("sync").stdout
             blame = said.find("(live/becomes Filter Finished")
-            rest = said.find("declared in two sum types")
+            rest = said.find(REST)
             check("the form to blame is said first, with live's diagnostic",
                   0 <= blame and "`Filter` (state.coil:" in said[:blame], said)
             check("and the rest's diagnostic after it, saying those are left out",
                   blame < rest and "with those left out, the rest of the edit does not compile either" in said
-                  and said.count("declared in two sum types") == 1, said)
+                  and said.count(REST) == 1, said)
             check("the forms that did not land with the rest are named once, with where they are",
-                  "not landed with it: `Status` (state.coil:7), `derive Eq Status` (state.coil:8), "
+                  "not landed with it: `ONLY` (state.coil:6), `Status` (state.coil:7), `derive Eq Status` (state.coil:8), "
                   "`Todo` (state.coil:10), `showing` (state.coil:16)" in said, said)
             check("a form that names nothing is named by what it is", "``" not in said, said)
             check("and nothing of it landed", client.eval("(showing)", ns="state").get("value") == "0",
@@ -196,7 +199,7 @@ def main() -> int:
                   client.eval("(apart)", ns="state").get("value") == "41", said)
             check("and each that did not is said with its own diagnostic",
                   "with those left out" not in said and "(live/becomes Filter Finished" in said
-                  and "`Status` (state.coil:7)" in said and "declared in two sum types" in said
+                  and "`Status` (state.coil:7)" in said and REST in said
                   and "`showing` (state.coil:16)" in said, said)
             state.write_text(STATE)
             done = run("sync")
@@ -208,7 +211,7 @@ def main() -> int:
             check("a mistake found only in a later round is said, though nothing lands",
                   "nowhere-defined" in said and "(live/becomes Filter Finished" in said, said)
             check("and what the rest fails of is still said once",
-                  said.count("declared in two sum types") == 1, said)
+                  said.count(REST) == 1, said)
             state.write_text(STATE)
             done = run("sync")
             check("put back once more, the program has the files", done.returncode == 0, done.stdout)
@@ -248,28 +251,28 @@ def main() -> int:
                   in said[:blame], said)
             check("and that with it left out the rest does not compile either, and what waits with it",
                   blame < said.find("with those left out, the rest of the held change does not compile either")
-                  and said.count("declared in two sum types") == 1
-                  and "waiting with it: `Status` (state.coil:7), `derive Eq Status` (state.coil:8)" in said, said)
+                  and said.count(REST) == 1
+                  and "waiting with it: `ONLY` (state.coil:6), `Status` (state.coil:7), `derive Eq Status` (state.coil:8)" in said, said)
             state.write_text(STATE)
             done = run("land")
             check("a held change taken back lands nothing", done.returncode == 0 and "HELD" not in done.stdout
                   and client.eval("(showing)", ns="state").get("value") == "0", done.stdout)
 
             # ---- an eval's own imports
-            reply = client.eval('(zz/starts-with "abc" "ab")', ns="app")
+            reply = client.eval('(zz/blank? 32)', ns="app")
             check("a module the expression's does not import is not in scope",
                   "eval-error" in reply.get("status", []), reply)
-            reply = client.eval('(import "coil.str" :as zz)\n(zz/starts-with "abc" "ab")', ns="app")
+            reply = client.eval('(import "coil.string" :as zz)\n(zz/blank? 32)', ns="app")
             check("an eval's imports are the expression's to use", reply.get("value") == "true", reply)
             check("and the client is told the module keeps them",
                   "the module app now has the imports this eval gave it" in reply.get("notes", ""), reply)
-            done = run("eval", '(import "coil.str" :as zy) (zy/starts-with "abc" "x")', "app")
+            done = run("eval", '(import "coil.string" :as zy) (zy/blank? 65)', "app")
             check("live eval takes them as well", done.returncode == 0 and done.stdout.strip() == "false"
                   and "now has the imports" in done.stderr, done)
             check("an eval that is only an import is an edit, as before",
-                  client.eval('(import "coil.str" :as zx)', ns="app").get("value") == "()",
-                  client.eval('(import "coil.str" :as zx)', ns="app"))
-            reply = client.eval('(import "coil.str" :as zw)\n(zw/no-such 1)', ns="app",
+                  client.eval('(import "coil.string" :as zx)', ns="app").get("value") == "()",
+                  client.eval('(import "coil.string" :as zx)', ns="app"))
+            reply = client.eval('(import "coil.string" :as zw)\n(zw/no-such 1)', ns="app",
                                 file="notes.coil", line=20, column=1)
             check("a mistake in the expression after them is at its line",
                   "eval-error" in reply.get("status", []) and "notes.coil:21:" in reply.get("err", ""), reply)

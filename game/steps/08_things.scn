@@ -44,7 +44,7 @@
     0))
 
 (defn paint-all [(T Thing)] [(list (ptr (ArrayList T)))] (-> i64)
-  (for [i 0 (len (primitive/load list))]
+  (for [i (range 0 (len (primitive/load list)))]
     (paint (elem list i)))
   0)
 

@@ -57,7 +57,7 @@ APP = """(module app)
 (defn made-in [] (-> i64) (primitive/load (.cell n-in)))
 (defn made-out [] (-> i64) (primitive/load (.cell n-out)))
 
-(defn* outside :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+(defn* outside :cc (cc/NativeCc::C) [(argument (ptr i8))] (-> (ptr i8))
   (loop (churn-out))
   argument)
 

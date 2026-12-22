@@ -3,7 +3,7 @@
 ; shape, a number.
 ;;@ edit
 (module game.canvas)
-(import "coil.str" :use [StrBuf format!])
+(import "coil.string" :use [StringBuilder format!])
 (export number)
 
 (defstruct Shape
@@ -20,7 +20,7 @@
     (match (lock! (field c lock))
       (Ok [_] 0)
       (Err [_] (panic "game: the canvas lock could not be taken")))
-    (for [i 0 (len (.shown c))]
+    (for [i (range 0 (len (.shown c)))]
       (let [s (get (.shown c) i)
             turn (- (.hue s) (* 360 (/ (.hue s) 360)))
             hue (primitive/cast f64 (if (< turn 0) (+ turn 360) turn))
@@ -45,7 +45,7 @@
                   (set-fill-rgba! r g b (.alpha s))
                   (fill-rect! (- sx (/ sa 2.0)) (- sy (/ sb 2.0)) sa sb))
               :else
-                (let [(mut text) (StrBuf::new (malloc-allocator))]
+                (let [(mut text) (StringBuilder::new (malloc-allocator))]
                   (format! (mut text) "{}" (.a s))
                   (set-fill-rgba! r g b 1.0)
                   (draw-text! (str text) sx sy sb)
@@ -67,7 +67,7 @@
   (paint-all (.cell crows))
   (circle (primitive/cast i64 (.x (.cell player))) (primitive/cast i64 (.y (.cell player))) 16 40)
   (number 16 12 (primitive/load (.cell score)) 28 50)
-  (for [i 0 (.lives (.cell player))]
+  (for [i (range 0 (.lives (.cell player)))]
     (circle (- 780 (* i 22)) 26 8 0))
   0)
 ;;@ do (primitive/store! (.cell score) 42)

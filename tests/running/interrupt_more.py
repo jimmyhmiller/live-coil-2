@@ -196,10 +196,10 @@ def main() -> int:
             check("and expressions run again", value(a, "(+ 1 2)") == "3", value(a, "(+ 1 2)"))
 
             # for's forms, which a turn's interrupt point leaves as they are
-            for code, want in [("(let [(mut t) 0] (for [i 0 10] (set! t (+ (load t) i))) (load t))", "45"),
-                               ("(let [(mut t) 0] (for x (range 0 10) (set! t (+ (load t) x))) (load t))", "45"),
+            for code, want in [("(let [(mut t) 0] (for [i (range 0 10)] (set! t (+ (load t) i))) (load t))", "45"),
+                               ("(let [(mut t) 0] (for [x (range 0 10)] (set! t (+ (load t) x))) (load t))", "45"),
                                ("(let [(mut t) 0] (while-let [(Some [n]) (if (< (load t) 5) (Some 1) (None))] (set! t (+ (load t) n))) (load t))", "5"),
-                               ("(let [(mut t) 0] (when true (for [i 0 4] (set! t (+ (load t) i)))) (load t))", "6")]:
+                               ("(let [(mut t) 0] (when true (for [i (range 0 4)] (set! t (+ (load t) i)))) (load t))", "6")]:
                 check(f"{code} = {want}", value(a, code) == want, value(a, code))
 
             # a while-let in the expression, and a loop in a function of the

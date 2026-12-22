@@ -491,7 +491,7 @@ a pointer it finds cannot be placed (ruling 2):
   it was.
 
 - a function value whose function returns a type the edit lays out anew, or
-  takes one by value as C does (`(fnptr (cc/C) [P] …)`): the code it points at
+  takes one by value as C does (`(fnptr (cc/NativeCc::C) [P] …)`): the code it points at
   is compiled for the values as they were (research round 58). A struct a
   function's parameter is declared as is passed by reference, so its function
   value's type says `(ref P)`, and goes on working, as one that takes or
@@ -704,7 +704,7 @@ program's own functions every such edit waits.
 
 A `defn*`, or a function with a calling convention of its own, is compiled
 once and for all (Jimmy, 2026-11-29). It is where the program meets what is
-not live: `main`, a thread's entry (`Thread::spawn` takes a `:cc (cc/C)`
+not live: `main`, a thread's entry (`Thread::spawn` takes a `:cc (cc/NativeCc::C)`
 function), a callback. live never defines one again, so its code is never
 retired and nothing is left running code that is gone:
 

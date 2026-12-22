@@ -147,7 +147,7 @@
 (def m (Var :cell (primitive/alloc-static (HashMap i64 Point))))
 (def p7 (var-static (Option (ptr Point)) (None)))
 (defn link [] (-> i64)
-  (primitive/store! (.cell m) (HashMap::new-scalar [i64 Point] (malloc-allocator)))
+  (primitive/store! (.cell m) (HashMap::new [i64 Point] (malloc-allocator)))
   (set! (.cell m) 7 (Point :x 70 :y 71))
   (set! (.cell m) 8 (Point :x 80 :y 81))
   (primitive/store! (.cell p7) (get-ptr (.cell m) 7))
@@ -272,7 +272,7 @@
 (defstruct Point [(x i64) (y i64)])
 (def m (Var :cell (primitive/alloc-static (HashMap i64 (rc/Rc Point)))))
 (defn link [] (-> i64)
-  (primitive/store! (.cell m) (HashMap::new-scalar [i64 (rc/Rc Point)] (malloc-allocator)))
+  (primitive/store! (.cell m) (HashMap::new [i64 (rc/Rc Point)] (malloc-allocator)))
   (set! (.cell m) 7 (rc/Rc::new! (Point :x 70 :y 71)))
   0)
 (defn y7 [] (-> i64) (match (get-ptr (.cell m) 7) (Some [r] (.y (rc/Rc::borrow r))) (None [] -1)))
@@ -325,7 +325,7 @@
 (def m1 (Var :cell (primitive/alloc-static (PMap i64 Point))))
 (def m2 (Var :cell (primitive/alloc-static (PMap i64 Point))))
 (defn link [] (-> i64)
-  (let [(mut m) (PMap::new-scalar [i64 Point] (malloc-allocator-lease))]
+  (let [(mut m) (PMap::new [i64 Point] (malloc-allocator-lease))]
     (set! (mut m) 1 (Point :x 10 :y 11))
     (set! (mut m) 2 (Point :x 20 :y 21))
     (let [n (assoc m 3 (Point :x 30 :y 31))]

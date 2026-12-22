@@ -9,18 +9,20 @@
 (import "interop.plan" :as plan)
 (import "interop.define" :use [define])
 (import "live.interop" :as changes)
+(import "coil.meta" :as meta)
 
 (define allow-once
   (check allow-once (reads (Changes many Name Code)) (owns rules.changed) (at checked))
-  (for row (iter Changes)
+  (for [row (iter Changes)]
     (when (and (p/code-eq (get row 0) `replace-body) (p/code-eq (get row 1) `bonus))
       (when (p/code-eq (session/accepted `rules.changed `no) `yes)
         (p/error "bonus already changed"))
       (session/stage! `rules.changed `yes))))
 
-(defn check [(ms Code)] (-> Code)
-  (plan/run ms `() `((Changes live.publication)) [(allow-once) (changes/pass)]))
-(checker check)
+(defn check [(ms Code)] (-> void)
+  (do (plan/run ms `() `((Changes live.publication)) [(allow-once) (changes/pass)])
+      (do)))
+(meta/register-checker check)
 
 ;;@ edit
 (module app)

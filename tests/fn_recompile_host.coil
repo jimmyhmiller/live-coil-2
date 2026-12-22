@@ -1,7 +1,7 @@
 (module live.tests.fn-recompile-host)
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.slice" :use *)
-(import "coil.str" :use *)
+(import "coil.string" :use *)
 (import "coil.time" :as time)
 (import "coil.jit" :as jit)
 

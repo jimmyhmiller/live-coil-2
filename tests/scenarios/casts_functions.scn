@@ -22,7 +22,7 @@
 (import "coil.var" :use [Var])
 (defstruct P [(x i64) (y i64)])
 (def g (Var :cell (primitive/alloc-static (ptr i8))))
-(defn use [(p P)] (-> i64) (primitive/call-ptr (primitive/cast (fnptr (cc/C) [P] i64) (primitive/load (.cell g))) p))
+(defn use [(p P)] (-> i64) (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [P] i64) (primitive/load (.cell g))) p))
 ;;@ edit
 (module app)
 (defstruct P [(z i64 :default 100) (x i64) (y i64)])

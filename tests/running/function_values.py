@@ -64,25 +64,25 @@ APP = """(module app)
   0)
 """
 
-REFERENCE = """(def held (var-static (fnptr (cc/C) [(ref P)] i64) (primitive/fnptr-of y-of)))
+REFERENCE = """(def held (var-static (fnptr (cc/NativeCc::C) [(ref P)] i64) (primitive/fnptr-of y-of)))
 (defn use [] (-> i64) (primitive/call-ptr (get held) (load (.cell p))))"""
-BY_VALUE = """(def held (var-static (fnptr (cc/C) [P] i64) (primitive/fnptr-of y-of)))
+BY_VALUE = """(def held (var-static (fnptr (cc/NativeCc::C) [P] i64) (primitive/fnptr-of y-of)))
 (defn use [] (-> i64) (primitive/call-ptr (get held) (load (.cell p))))"""
-RETURNED = """(def held (var-static (fnptr (cc/C) [i64] P) (primitive/fnptr-of make)))
+RETURNED = """(def held (var-static (fnptr (cc/NativeCc::C) [i64] P) (primitive/fnptr-of make)))
 (defn use [] (-> i64) (.y (primitive/call-ptr (get held) 1)))"""
-POINTER = """(def held (var-static (fnptr (cc/C) [(ptr P)] (ptr P)) (primitive/fnptr-of there)))
+POINTER = """(def held (var-static (fnptr (cc/NativeCc::C) [(ptr P)] (ptr P)) (primitive/fnptr-of there)))
 (defn use [] (-> i64) (.y (primitive/call-ptr (get held) (.cell p))))"""
-IN_STRUCT = """(defstruct Holder [(n i64) (f (fnptr (cc/C) [i64] P))])
+IN_STRUCT = """(defstruct Holder [(n i64) (f (fnptr (cc/NativeCc::C) [i64] P))])
 (def held (var-static Holder (Holder :n 3 :f (primitive/fnptr-of make))))
 (defn use [] (-> i64) (.y (primitive/call-ptr (.f (.cell held)) 1)))"""
-IN_LIST = """(def held (Var :cell (primitive/alloc-static (ArrayList (fnptr (cc/C) [i64] P)))))
+IN_LIST = """(def held (Var :cell (primitive/alloc-static (ArrayList (fnptr (cc/NativeCc::C) [i64] P)))))
 (defn use [] (-> i64)
   (do (when (= (primitive/cast i64 (.data (.cell held))) 0)
-        (primitive/store! (.cell held) (ArrayList::new [(fnptr (cc/C) [i64] P)] (malloc-allocator)))
+        (primitive/store! (.cell held) (ArrayList::new [(fnptr (cc/NativeCc::C) [i64] P)] (malloc-allocator)))
         (push! (.cell held) (primitive/fnptr-of make))
         0)
       (.y (primitive/call-ptr (primitive/load (primitive/index (.data (.cell held)) 0)) 1))))"""
-IN_OPTION = """(def held (var-static (Option (fnptr (cc/C) [i64] P)) (Some (primitive/fnptr-of make))))
+IN_OPTION = """(def held (var-static (Option (fnptr (cc/NativeCc::C) [i64] P)) (Some (primitive/fnptr-of make))))
 (defn use [] (-> i64) (match (load (.cell held)) (Some [f] (.y (primitive/call-ptr f 1))) (None [] -1)))"""
 
 
@@ -137,7 +137,7 @@ def main() -> int:
     run("a struct returned, in a list", IN_LIST, [("(use)", "2"), refused, ("(use)", "2")])
     run("a struct returned, in an option", IN_OPTION, [
         ("(use)", "2"), refused, ("(use)", "2"),
-        ("(do (primitive/store! (.cell held) (None [(fnptr (cc/C) [i64] P)])) 0)", "0"), (LAID_OUT, "(changed P)"),
+        ("(do (primitive/store! (.cell held) (None [(fnptr (cc/NativeCc::C) [i64] P)])) 0)", "0"), (LAID_OUT, "(changed P)"),
         ("(use)", "-1")])
     run("a struct returned", RETURNED, [
         ("(use)", "2"), refused, ("(use)", "2"),

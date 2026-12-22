@@ -179,7 +179,7 @@
 (module app)
 (defsum Shape (Circle [(r i64)]) (Rect [(h i64) (w i64)]))
 (def s (var-static Shape (Rect 30 2)))
-;;@ reports (paused wh "it uses `app.Rect`, whose fields this edit puts in another order
+;;@ reports (paused wh "it uses `app.Shape::Rect`, whose fields this edit puts in another order
 ;;@ expect (other) = 7
 ;;@ edit
 (module app)
@@ -202,7 +202,7 @@
 (defsum Shape (Circle [(r i64)]) (Rect [(h i64) (w i64)]))
 (def s (var-static Shape (Rect 30 2)))
 (defn ww [] (-> i64) (match (primitive/load (.cell s)) (Rect [h w] w) (_ -1)))
-;;@ reports (paused mk "it uses `app.Rect`
+;;@ reports (paused mk "it uses `app.Shape::Rect`
 ;;@ expect (ww) = 2
 ;;@ edit
 (module app)

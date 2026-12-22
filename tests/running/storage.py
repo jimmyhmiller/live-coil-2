@@ -337,11 +337,11 @@ def main() -> int:
 
     # in a function in it, and in a loop
     run("in a closure, and in a loop", """
-(defn each [(f (fnptr (cc/C) [i64] i64)) (n i64)] (-> i64) (let [(mut t) 0] (for [i 0 n] (set! t (primitive/call-ptr f i))) (load t)))
-(defn looped [] (-> i64) (let [(mut t) 0] (for [i 0 3] (let [c (primitive/alloc-static i64 10)] (set! t (add! c 1)))) (load t)))
+(defn each [(f (fnptr (cc/NativeCc::C) [i64] i64)) (n i64)] (-> i64) (let [(mut t) 0] (for [i (range 0 n)] (set! t (primitive/call-ptr f i))) (load t)))
+(defn looped [] (-> i64) (let [(mut t) 0] (for [i (range 0 3)] (let [c (primitive/alloc-static i64 10)] (set! t (add! c 1)))) (load t)))
 (defn arm [(x bool)] (-> i64) (if x (let [c (primitive/alloc-static i64 10)] (add! c 1)) (let [c (primitive/alloc-static i64 20)] (add! c 1))))
 """, [
-        ("(looped)", "13"), ("(defn looped [] (-> i64) (let [(mut t) 0] (for [i 0 2] (let [c (primitive/alloc-static i64 10)] (set! t (add! c 1)))) (load t)))", ["-reset"]),
+        ("(looped)", "13"), ("(defn looped [] (-> i64) (let [(mut t) 0] (for [i (range 0 2)] (let [c (primitive/alloc-static i64 10)] (set! t (add! c 1)))) (load t)))", ["-reset"]),
         ("(looped)", "15"), ("(arm true)", "11"), ("(arm false)", "21"),
         ("(defn arm [(x bool)] (-> i64) (if x (let [c (primitive/alloc-static i64 10)] (add! c 2)) (let [c (primitive/alloc-static i64 20)] (add! c 2))))", ["-reset"]),
         ("(arm true)", "13"), ("(arm false)", "23")])

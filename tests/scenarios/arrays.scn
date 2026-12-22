@@ -149,12 +149,12 @@
 (defn at [(r i64) (c i64)] (-> (ptr P))
   (primitive/index (primitive/cast (ptr P) (field (.cell held) rows)) (+ (* r 2) c)))
 (defn fill [] (-> i64)
-  (for [r 0 2] (for [c 0 2] (set! (at r c) (P :x (+ (* r 2) c) :y 10))))
+  (for [r (range 0 2)] (for [c (range 0 2)] (set! (at r c) (P :x (+ (* r 2) c) :y 10))))
   (set! (.n (.cell held)) 1)
   0)
 (defn total [] (-> i64)
   (let [(mut t) (.n (.cell held))]
-    (for [r 0 2] (for [c 0 2] (set! t (+ (load t) (+ (.x (at r c)) (.y (at r c)))))))
+    (for [r (range 0 2)] (for [c (range 0 2)] (set! t (+ (load t) (+ (.x (at r c)) (.y (at r c)))))))
     (load t)))
 ;;@ expect (fill) = 0
 ;;@ expect (total) = 47

@@ -19,7 +19,7 @@
 (defn one [] (-> i64)
   (let [q (primitive/load (.cell at))]
     (do (primitive/store! (.cell go) 1) (live/blocking (nap 3000)) (primitive/store! q 50) (primitive/store! (.cell go) 2) 0)))
-(defn* run :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8)) (do (live/steady (one)) argument))
+(defn* run :cc (cc/NativeCc::C) [(argument (ptr i8))] (-> (ptr i8)) (do (live/steady (one)) argument))
 (defn begun [] (-> i64) (do (nap 200) (state)))
 (defn start [] (-> i64)
   (let [(mut t) (primitive/zeroed thread/Thread)]

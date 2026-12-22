@@ -26,16 +26,16 @@ import nrepl  # noqa: E402
 COIL = os.environ.get("COIL") or shutil.which("coil")
 
 P1, P2 = "(defstruct P [(x i64) (y i64)])", "(defstruct P [(z i64 :default 77) (x i64) (y i64)])"
-F = "(fnptr (cc/C) [i64] P)"
+F = "(fnptr (cc/NativeCc::C) [i64] P)"
 OPS1, OPS2 = ("(defstruct Ops [(f (ptr i8)) (n i64) (p (ptr P))])",
               "(defstruct Ops [(m i64 :default 9) (f (ptr i8)) (n i64) (p (ptr P))])")
-PLAIN1, PLAIN2 = ("(defstruct Plain [(f (fnptr (cc/C) [i64] i64)) (n i64)])",
-                  "(defstruct Plain [(m i64 :default 9) (f (fnptr (cc/C) [i64] i64)) (n i64)])")
+PLAIN1, PLAIN2 = ("(defstruct Plain [(f (fnptr (cc/NativeCc::C) [i64] i64)) (n i64)])",
+                  "(defstruct Plain [(m i64 :default 9) (f (fnptr (cc/NativeCc::C) [i64] i64)) (n i64)])")
 ONE = "(defn one [(k i64)] (-> i64) (+ k 1))\n"
 CASTED = "(primitive/cast (ptr i8) (primitive/fnptr-of one))"
 OPS = (OPS1 + "\n(def there (var-static P (P :x 3 :y 4)))\n" + ONE
        + f"(defn ops [] (-> (ptr Ops)) (primitive/alloc-static Ops (Ops :f {CASTED} :n 5 :p (primitive/cast (ptr P) 0))))\n"
-       + "(defn use [] (-> i64) (+ (.n (ops)) (primitive/call-ptr (primitive/cast (fnptr (cc/C) [i64] i64) (.f (ops))) 10)))\n"
+       + "(defn use [] (-> i64) (+ (.n (ops)) (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [i64] i64) (.f (ops))) 10)))\n"
        + "(defn point! [] (-> i64) (do (set! (.p (ops)) (.cell there)) (set! (.n (ops)) 6) 0))\n"
        + "(defn pointed [] (-> i64) (.y (.p (ops))))\n")
 
@@ -78,20 +78,20 @@ CASES = [
      "(defstruct Raw [(f (ptr i8)) (n i64)])\n"
      + "(defn make [(k i64)] (-> (Option P)) (Some (P :x k :y (+ k 1))))\n"
      + "(defn raw [] (-> (ptr Raw)) (primitive/alloc-static Raw (Raw :f (primitive/cast (ptr i8) (primitive/fnptr-of make)) :n 5)))\n"
-     + "(defn use [] (-> i64) (match (primitive/call-ptr (primitive/cast (fnptr (cc/C) [i64] (Option P)) (.f (raw))) (.n (raw))) (Some [v] (.y v)) (None [] -1)))\n",
+     + "(defn use [] (-> i64) (match (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [i64] (Option P)) (.f (raw))) (.n (raw))) (Some [v] (.y v)) (None [] -1)))\n",
      [("0", "0", "(use)", "6"), (P2, "needs-migration", "(use)", "6")]),
     ("the cast address of a function that returns a generic of the struct",
      "(defstruct Raw [(f (ptr i8)) (n i64)])\n(defstruct Two [T] [(a T) (b T)])\n"
      + "(defn make [(k i64)] (-> (Two P)) (Two [P] :a (P :x k :y 1) :b (P :x 2 :y (+ k 1))))\n"
      + "(defn raw [] (-> (ptr Raw)) (primitive/alloc-static Raw (Raw :f (primitive/cast (ptr i8) (primitive/fnptr-of make)) :n 5)))\n"
-     + "(defn use [] (-> i64) (let [t (primitive/call-ptr (primitive/cast (fnptr (cc/C) [i64] (Two P)) (.f (raw))) (.n (raw)))] (.y (.b t))))\n",
+     + "(defn use [] (-> i64) (let [t (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [i64] (Two P)) (.f (raw))) (.n (raw)))] (.y (.b t))))\n",
      [("0", "0", "(use)", "6"), (P2, "needs-migration", "(use)", "6")]),
     # it is given where one is, and reads it itself, as it is: nothing is refused
     ("the cast address of a function that is given a pointer to the struct",
      "(defstruct Raw [(f (ptr i8)) (n i64)])\n(def p (Var :cell (primitive/alloc-static P (P :x 3 :y 4))))\n"
      + "(defn read [(v (ptr P))] (-> i64) (.y v))\n"
      + "(defn raw [] (-> (ptr Raw)) (primitive/alloc-static Raw (Raw :f (primitive/cast (ptr i8) (primitive/fnptr-of read)) :n 5)))\n"
-     + "(defn use [] (-> i64) (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr P)] i64) (.f (raw))) (.cell p)))\n",
+     + "(defn use [] (-> i64) (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [(ptr P)] i64) (.f (raw))) (.cell p)))\n",
      [("0", "0", "(use)", "4"), (P2, "(changed P)", "(use)", "4"), (P1, "(changed P)", "(use)", "4")]),
     # nothing casts the address back, so nothing calls it: it is said, and no more
     ("the cast address of a function nothing calls through it",

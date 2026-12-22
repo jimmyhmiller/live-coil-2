@@ -53,10 +53,10 @@ KINDS = {
     "dyn": ("(def HOLD (Var :cell (primitive/alloc-static (dyn Speak))))",
             "(primitive/store! (.cell HOLD) (primitive/make-dyn Speak (.cell the-dog)))",
             "(speak (primitive/load (.cell HOLD)))", "603"),
-    "anonymous": ("(def HOLD (var-static (fnptr (cc/C) [i64] i64) (primitive/fnptr-of plus1)))",
+    "anonymous": ("(def HOLD (var-static (fnptr (cc/NativeCc::C) [i64] i64) (primitive/fnptr-of plus1)))",
                   "(primitive/store! (.cell HOLD) (fn [x] (+ x 100)))",
                   "(primitive/call-ptr (get HOLD) 7)", "107"),
-    "instance": ("(def HOLD (var-static (fnptr (cc/C) [i64] i64) (primitive/fnptr-of plus1)))",
+    "instance": ("(def HOLD (var-static (fnptr (cc/NativeCc::C) [i64] i64) (primitive/fnptr-of plus1)))",
                  "(primitive/store! (.cell HOLD) (primitive/fnptr-of same [i64]))",
                  "(primitive/call-ptr (get HOLD) 7)", "7"),
     "static": ("(def HOLD (Var :cell (primitive/alloc-static (ptr i64))))",
@@ -88,7 +88,7 @@ APP = """(module app)
 """ + "".join(f"{made[0].replace('HOLD', f'{kind}-{way}')}\n(defn read-{kind}-{way} [] (-> i64) {made[2].replace('HOLD', f'{kind}-{way}')})\n(defn make-{kind} [] (-> i64) 5)\n"
               if way == "function" else
               f"{made[0].replace('HOLD', f'{kind}-{way}')}\n(defn read-{kind}-{way} [] (-> i64) {made[2].replace('HOLD', f'{kind}-{way}')})\n"
-              for kind, made in KINDS.items() for way in WAYS) + """(def hook (Var :cell (primitive/alloc-static (fnptr (cc/C) [i64] i64))))
+              for kind, made in KINDS.items() for way in WAYS) + """(def hook (Var :cell (primitive/alloc-static (fnptr (cc/NativeCc::C) [i64] i64))))
 (defn plus [(x i64)] (-> i64) (+ x 41))
 (defn save-hook [] (-> i64) (primitive/store! (.cell hook) (primitive/fnptr-of plus)) 0)
 (defn call-hook [(x i64)] (-> i64) (primitive/call-ptr (primitive/load (.cell hook)) x))

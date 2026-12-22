@@ -93,11 +93,11 @@ def main() -> int:
 
             said = value("(defn* four [] (-> i64) 4)")
             check("a new defn* is said to be defined", said == "((defined four))", said)
-            said = value("(defn* entry :cc (cc/C) [(a (ptr i8))] (-> (ptr i8)) (loop (bump)) a)")
+            said = value("(defn* entry :cc (cc/NativeCc::C) [(a (ptr i8))] (-> (ptr i8)) (loop (bump)) a)")
             check("a thread's entry that calls a live function outside every region is warned of",
                   "(defined entry)" in said and "(warning " in said and "`app.bump` is live" in said
                   and "outside every region" in said, said)
-            said = value("(defn* steady-entry :cc (cc/C) [(a (ptr i8))] (-> (ptr i8)) (loop (live/steady (bump))) a)")
+            said = value("(defn* steady-entry :cc (cc/NativeCc::C) [(a (ptr i8))] (-> (ptr i8)) (loop (live/steady (bump))) a)")
             check("one that calls it inside a region is not", said == "((defined steady-entry))", said)
             said = value("(defn other [] (-> i64) 1)")
             check("nor is a later edit", said == "((defined other))", said)

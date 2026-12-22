@@ -46,7 +46,7 @@
     (Over [final]
       (do
         (paint-world)
-        (for [i 0 final]
+        (for [i (range 0 final)]
           (bar (+ 20 (* i 12)) 20 8 20 50))
         0)))
   0)

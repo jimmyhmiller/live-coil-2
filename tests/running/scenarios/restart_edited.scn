@@ -18,7 +18,7 @@
 (defn look [] (-> i64) (primitive/store! (.cell out) (.x (.cell kept))) 0)
 ;;@ edit
 (module app)
-(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+(defn* work :cc (cc/NativeCc::C) [(argument (ptr i8))] (-> (ptr i8))
   (loop
     (live/steady (look))
     (nap 2))

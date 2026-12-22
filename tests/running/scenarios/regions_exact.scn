@@ -15,11 +15,11 @@
 (defn frame [] (-> i64) (primitive/store! (.cell frames) (+ (primitive/load (.cell frames)) 1)) (nap 20) 0)
 (defn stray-step [] (-> i64) (primitive/store! (.cell laps) (+ (primitive/load (.cell laps)) 1)) 0)
 ;;; One region after another, with nothing between them.
-(defn* steady-work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+(defn* steady-work :cc (cc/NativeCc::C) [(argument (ptr i8))] (-> (ptr i8))
   (loop (live/steady (frame)))
   argument)
 ;;; A live function called with no region of its own.
-(defn* stray-work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+(defn* stray-work :cc (cc/NativeCc::C) [(argument (ptr i8))] (-> (ptr i8))
   (loop (stray-step) (nap 1))
   argument)
 (defn start [] (-> i64)
@@ -46,7 +46,7 @@
     (Ok [d] (match (time/sleep d) (Ok [_] 0) (Err [_] 0)))
     (Err [_] 0)))
 (defn quiet-step [] (-> i64) (primitive/store! (.cell laps) (+ (primitive/load (.cell laps)) 1)) 0)
-(defn* work :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+(defn* work :cc (cc/NativeCc::C) [(argument (ptr i8))] (-> (ptr i8))
   (loop (live/steady (quiet-step)) (nap 1))
   argument)
 (defn start [] (-> i64)

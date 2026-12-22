@@ -30,7 +30,7 @@
 ; when the program starts, so dragging these changes nothing: your world
 ; survives every edit to the code around it.
 (defn seed [] (-> i64)
-  (for [i 0 18]
+  (for [i (range 0 18)]
     (let [sx (* i 37)
           sy (* i 53)]
       (push! (world)
@@ -57,7 +57,7 @@
 
 (defn on-frame [] (-> i64)
   (clear)
-  (for [i 0 (len (load (world)))]
+  (for [i (range 0 (len (load (world))))]
     (let [p (advance (load (elem (world) i)))]
       (store! (elem (world) i) p)
       (draw p)))

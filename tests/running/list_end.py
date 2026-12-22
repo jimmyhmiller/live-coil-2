@@ -39,6 +39,7 @@ APP = """(module app)
 (import "coil.hashmap" :use *)
 (import "coil.var" :use [Var var-static])
 (defstruct P [(a i64) (b i64)])
+(derive Eq Hash P)
 (def many (Var :cell (primitive/alloc-static (ArrayList T))))
 (def beside (Var :cell (primitive/alloc-static (ptr T))))
 (defn ends [] (-> i64)
@@ -68,7 +69,7 @@ P_MORE = "(defstruct P [(z i64 :default 5) (a i64) (b i64)])"
 KINDS = {
     "a struct": ("P", "(P :a 7 :b 8)", "(defn fill! [] (-> i64) 0)\n(defn got [] (-> i64) (.b (primitive/load (.cell beside))))", "8"),
     "a map keyed by one": (
-        "(HashMap P i64)", "(HashMap::new-scalar [P i64] (malloc-allocator))",
+        "(HashMap P i64)", "(HashMap::new [P i64] (malloc-allocator))",
         "(defn fill! [] (-> i64) (set! (primitive/load (.cell beside)) (P :a 1 :b 2) 3) 0)\n"
         "(defn got [] (-> i64) (match (get (primitive/load (.cell beside)) (P :a 1 :b 2)) (Some [v] v) (None [] -1)))", "3"),
 }

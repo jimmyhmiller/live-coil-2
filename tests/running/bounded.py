@@ -60,7 +60,7 @@ APP = """(module app)
 (def dog (var-static Dog (Dog :age 3)))
 (def box (var-static (Box Dog) (Box :v (Dog :age 4))))
 (defn none [(x (ptr Dog)) (n i64)] (-> i64) -1)
-(def held (var-static (fnptr (cc/C) [(ptr Dog) i64] i64) (primitive/fnptr-of none)))
+(def held (var-static (fnptr (cc/NativeCc::C) [(ptr Dog) i64] i64) (primitive/fnptr-of none)))
 (defn hold! [] (-> i64) (primitive/store! (.cell held) (primitive/fnptr-of talk [Dog])) 0)
 (defn call-held [] (-> i64) (primitive/call-ptr (get held) (.cell dog) 2))
 

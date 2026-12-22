@@ -248,7 +248,7 @@
 (defn reply-ops! [(reply (ptr Reply)) (names (slice String))] (-> i64)
   (string! (field reply out) "ops")
   (push-str! (field reply out) "d")
-  (for [i 0 (len names)]
+  (for [i (range 0 (len names))]
     (string! (field reply out) (get names i))
     (push-str! (field reply out) "de"))
   (push-str! (field reply out) "e")

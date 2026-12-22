@@ -55,7 +55,7 @@ CASES = [
     ("many values at once", """(def cells (Var :cell (primitive/alloc-static (array i64 32))))
 (defn at [] (-> (ptr i64)) (primitive/cast (ptr i64) (.cell cells)))
 (defn all [(q (ptr i64))] (-> i64) (let [MANY] (| (| (| (| (| (| (| (| (| (| (| (| (| v0 v1) v2) v3) v4) v5) v6) v7) v8) v9) v10) v11) v12) v13)))
-(defn ones [] (-> i64) (for [i 0 32] (primitive/store! (primitive/index (at) i) 1)) (all (at)))""".replace("MANY", MANY), "(ones)",
+(defn ones [] (-> i64) (for [i (range 0 32)] (primitive/store! (primitive/index (at) i) 1)) (all (at)))""".replace("MANY", MANY), "(ones)",
      [("(defn all [(q (ptr i64))] (-> i64) (let [" + MANY + "] (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ v0 v1) v2) v3) v4) v5) v6) v7) v8) v9) v10) v11) v12) v13)))", "(redefined all)", "(ones)", "32766"),
       ("(defn all [(q (ptr i64))] (-> i64) (let [" + MANY + "] (+ 1 (| (| (| (| (| (| (| (| (| (| (| (| (| v0 v1) v2) v3) v4) v5) v6) v7) v8) v9) v10) v11) v12) v13))))", "(redefined all)", "(ones)", "32767")]),
     ("a regex", """(import "coil.regex" :as regex)
@@ -68,8 +68,8 @@ CASES = [
 (defn show [] (-> i64) (let [(mut l) (Leaf :value 1) a (consume l)] (fill (mut l) 4) (+ a (.value l))))""", "(show)",
      [("(defn consume [(l Leaf)] (-> i64) (* 10 (.value l)))", "(redefined consume)", "(show)", "14"),
       ("(defn fill [(slot (out Leaf)) (v i64)] (-> void) (set! slot (Leaf :value (+ v 1))))", "ERR not-implemented", "(show)", "14")]),
-    ("a pack of parameters", """(defn add2 :cc (cc/C) [(a i64) (b i64)] (-> i64) (+ a b))
-(defn relay [Args... R] [(f (fnptr (cc/C) [Args...] R)) (args Args...) ...] (-> R) (call-ptr f args...))
+    ("a pack of parameters", """(defn add2 :cc (cc/NativeCc::C) [(a i64) (b i64)] (-> i64) (+ a b))
+(defn relay [Args... R] [(f (fnptr (cc/NativeCc::C) [Args...] R)) (args Args...) ...] (-> R) (call-ptr f args...))
 (defn both [] (-> i64) (relay (fnptr-of add2) 3 4))""", "(both)",
      [("(defn both [] (-> i64) (relay (fnptr-of add2) 30 4))", "(redefined both)", "(both)", "34")]),
     ("a nonnull field", """(defstruct Cell [(v i64)])
@@ -82,11 +82,11 @@ CASES = [
      [("(defstruct Cell [(a i64 :default 9) (b i64 :default 8) (v i64)])", "(changed Cell)", "(held)", "5"),
       ("(do (primitive/store! (primitive/field (.cell there) v) 6) 0)", "0", "(held)", "6"),
       ("(defstruct Own [(m i64 :default 2) (p (nonnull Cell)) (n i64)])", "(changed Own)", "(+ (held) (.m (.cell own)))", "8")]),
-    ("a method with a calling convention", """(deftrait Widen [Self] (widen :cc (cc/C) [(x Self)] (-> i64)) (twice [(x Self)] (-> i64)))
-(impl Widen i32 (widen :cc (cc/C) [(x i32)] (-> i64) (cast i64 x)) (twice [(x i32)] (-> i64) (* 2 (cast i64 x))))
+    ("a method with a calling convention", """(deftrait Widen [Self] (widen :cc (cc/NativeCc::C) [(x Self)] (-> i64)) (twice [(x Self)] (-> i64)))
+(impl Widen i32 (widen :cc (cc/NativeCc::C) [(x i32)] (-> i64) (cast i64 x)) (twice [(x i32)] (-> i64) (* 2 (cast i64 x))))
 (defn show [] (-> i64) (+ (widen (: 7 i32)) (twice (: 7 i32))))""", "(show)",
-     [("(impl Widen i32 (widen :cc (cc/C) [(x i32)] (-> i64) (cast i64 x)) (twice [(x i32)] (-> i64) (* 3 (cast i64 x))))", "(redefined twice)", "(show)", "28"),
-      ("(impl Widen i32 (widen :cc (cc/C) [(x i32)] (-> i64) (+ 1 (cast i64 x))) (twice [(x i32)] (-> i64) (* 3 (cast i64 x))))", "ERR not-implemented", "(show)", "28")]),
+     [("(impl Widen i32 (widen :cc (cc/NativeCc::C) [(x i32)] (-> i64) (cast i64 x)) (twice [(x i32)] (-> i64) (* 3 (cast i64 x))))", "(redefined twice)", "(show)", "28"),
+      ("(impl Widen i32 (widen :cc (cc/NativeCc::C) [(x i32)] (-> i64) (+ 1 (cast i64 x))) (twice [(x i32)] (-> i64) (* 3 (cast i64 x))))", "ERR not-implemented", "(show)", "28")]),
     ("an inline method", """(defstruct P [(x i64)])
 (impl P (dbl :inline (Always) [(self (ptr P))] (-> i64) (* 2 (.x self))))
 (defn show [] (-> i64) (let [(mut p) (P :x 4)] (dbl (mut p))))""", "(show)",
@@ -104,8 +104,8 @@ CASES = [
 (defn tagged [(k i64) (t Tagged)] (-> i64) (+ k (cast i64 (.tag t)) (.p t)))
 (defn plain [(k i64) (n i64)] (-> i64) (+ k n))
 (export-c [tagged :as "test_tagged"] [plain :as "test_plain"])
-(defn call-plain [(f (ptr i8))] (-> i64) (primitive/call-ptr (primitive/cast (fnptr (cc/C) [i64 i64] i64) f) 100 9))
-(defn call-tagged [(f (ptr i8))] (-> i64) (primitive/call-ptr (primitive/cast (fnptr (cc/C) [i64 Tagged] i64) f) 100 (Tagged :tag 7 :p 9)))
+(defn call-plain [(f (ptr i8))] (-> i64) (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [i64 i64] i64) f) 100 9))
+(defn call-tagged [(f (ptr i8))] (-> i64) (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [i64 Tagged] i64) f) 100 (Tagged :tag 7 :p 9)))
 (defn show [] (-> i64) (+ (call-plain (primitive/cast (ptr i8) (fnptr-of plain))) (+ (* 1000 (call-tagged (primitive/cast (ptr i8) (fnptr-of tagged))))
                           (tagged 1 (Tagged :tag 1 :p 1)))))""", "(show)",
      [("(defn plain [(k i64) (n i64)] (-> i64) (- k n))", "(redefined plain)", "(show)", "116094"),

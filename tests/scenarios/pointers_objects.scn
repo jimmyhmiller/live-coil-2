@@ -66,7 +66,7 @@
 (def kept (var-static Point (Point :x 3 :y 4)))
 (def named (Var :cell (primitive/alloc-static (HashMap i64 (ptr Point)))))
 (defn fill [] (-> i64)
-  (primitive/store! (.cell named) (HashMap::new-scalar [i64 (ptr Point)] (malloc-allocator)))
+  (primitive/store! (.cell named) (HashMap::new [i64 (ptr Point)] (malloc-allocator)))
   (set! (.cell named) 1 (.cell kept))
   0)
 (defn via-set [(v i64)] (-> i64)

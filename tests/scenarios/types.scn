@@ -272,7 +272,7 @@
 (import "coil.var" :use [Var var-static])
 (defstruct DivT [(quot i32) (rem i32)])
 (extern div [i32 i32] (-> DivT))
-(defstruct Wire :layout (layout/Packed) [(tag u8) (length u32)])
+(defstruct Wire :layout (layout/Layout::Packed) [(tag u8) (length u32)])
 (def frame (var-static Wire (Wire :tag 7 :length 300)))
 (defn divide [] (-> i64) (let [d (div 17 5)] (+ (* 10 (cast i64 (.quot d))) (cast i64 (.rem d)))))
 (defn tagged [] (-> i64) (+ (cast i64 (.tag (.cell frame))) (cast i64 (.length (.cell frame)))))
@@ -282,7 +282,7 @@
 ;;@ expect (tagged) = 307
 ;;@ edit
 (module app)
-(defstruct Wire :layout (layout/Packed) [(tag u8) (crc u32) (length u32)])
+(defstruct Wire :layout (layout/Layout::Packed) [(tag u8) (crc u32) (length u32)])
 (live/init Wire crc 5)
 (def frame (var-static Wire (Wire :tag 0 :crc 0 :length 0)))
 (defn tagged [] (-> i64) (+ (cast i64 (.tag (.cell frame))) (+ (cast i64 (.crc (.cell frame))) (cast i64 (.length (.cell frame))))))
@@ -416,11 +416,11 @@
 (def named (Var :cell (primitive/alloc-static (HashMap i64 Point))))
 (defn fill [] (-> i64)
   (primitive/store! (.cell many) (ArrayList::new [(Option (Pair i64 Point))] (malloc-allocator)))
-  (primitive/store! (.cell named) (HashMap::new-scalar [i64 Point] (malloc-allocator)))
+  (primitive/store! (.cell named) (HashMap::new [i64 Point] (malloc-allocator)))
   (push! (.cell many) (Some (Pair :a 1 :b (Point :x 100 :y 200))))
   (push! (.cell many) (None))
   (push! (.cell many) (Some (Pair :a 2 :b (Point :x 1000 :y 2000))))
-  (for [i 0 20] (set! (.cell named) i (Point :x i :y (* i 2))))
+  (for [i (range 0 20)] (set! (.cell named) i (Point :x i :y (* i 2))))
   0)
 (defn world [] (-> (ptr World)) (.cell state))
 (defn far [] (-> i64) (let [f (Far :at (primitive/cast (ptr Point) 0) :n 2)] (.n f)))
@@ -429,14 +429,14 @@
 (defn shaped [] (-> i64) (match (primitive/load (.cell shape)) (Dot [p] (.x p)) (Line [a b] (+ (.y a) (.y b))) (Nothing [] 0)))
 (defn listed [] (-> i64)
   (let [(mut t) 0]
-    (for [i 0 (len (primitive/load (.cell many)))]
+    (for [i (range 0 (len (primitive/load (.cell many))))]
       (match (get (primitive/load (.cell many)) i)
         (Some [p] (set! t (+ (load t) (+ (.a p) (+ (.x (.b p)) (.y (.b p)))))))
         (None [] (set! t (+ (load t) 1)))))
     (load t)))
 (defn mapped [] (-> i64)
   (let [(mut t) 0]
-    (for [i 0 20]
+    (for [i (range 0 20)]
       (match (get (primitive/load (.cell named)) i) (Some [p] (set! t (+ (load t) (+ (.x p) (.y p))))) (None [] 0)))
     (load t)))
 ;;@ expect (fill) = 0
@@ -649,7 +649,7 @@
   0)
 (defn weigh-all [(T Weigh)] [(list (ptr (ArrayList T)))] (-> i64)
   (let [(mut n) 0]
-    (for [i 0 (len (primitive/load list))]
+    (for [i (range 0 (len (primitive/load list)))]
       (set! n (+ n (weigh (elem list i)))))
     n))
 (defn total [] (-> i64) (weigh-all (.cell seeds)))

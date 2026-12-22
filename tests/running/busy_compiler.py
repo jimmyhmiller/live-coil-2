@@ -40,7 +40,7 @@ APP = """(module app)
 (import "coil.jit" :as jit)
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.atomic" :as atomic)
-(import "coil.str" :use *)
+(import "coil.string" :use *)
 (import "coil.fmt" :use *)
 (import "coil.thread" :use *)
 (import "coil.time" :as time)
@@ -63,7 +63,7 @@ APP = """(module app)
 
 ; what the program's own compile calls as it runs: it takes its time, and then waits for
 ; the worker to have gone round as often as it is told
-(defn* slow :cc (cc/C) [] (-> i64)
+(defn* slow :cc (cc/NativeCc::C) [] (-> i64)
   (let [h (host) ms (atomic/read (primitive/field h want))]
     (atomic/store (primitive/field h inside) 1)
     (when (> ms 0) (rest! ms) 0)
@@ -100,11 +100,11 @@ APP = """(module app)
       (let [want (atomic/read (primitive/field h want))]
         (if (= want 0)
             (rest! 1)
-            (let [(mut b) (StrBuf::new (malloc-allocator))]
-              (format! (mut b) "(module own{}) (import \\"coil.primitive\\" :as p) (import \\"coil.cc\\" :as cc) (defn through [(at i64)] (-> i64) (p/call-ptr (p/cast (fnptr (cc/C) [] i64) (p/cast (ptr i8) at)))) (defn f [] (-> i64) (comptime (through {})))"
+            (let [(mut b) (StringBuilder::new (malloc-allocator))]
+              (format! (mut b) "(module own{}) (import \\"coil.primitive\\" :as p) (import \\"coil.cc\\" :as cc) (defn through [(at i64)] (-> i64) (p/call-ptr (p/cast (fnptr (cc/NativeCc::C) [] i64) (p/cast (ptr i8) at)))) (defn f [] (-> i64) (comptime (through {})))"
                        (+ (atomic/read (primitive/field h compiled)) (atomic/read (primitive/field h failed)))
                        (primitive/cast i64 (primitive/cast (ptr i8) (primitive/fnptr-of slow))))
-              (let [status (jit/jit-compile! (mut s) (str (load b)))]
+              (let [status (jit/jit-compile! (mut s) (as-str (load b)))]
                 ; live may be compiling: then the program tries again, as it has to
                 (cond (= status 0)
                         (do (atomic/add (primitive/field h compiled) 1)
@@ -118,7 +118,7 @@ APP = """(module app)
               0))))
     arg))
 
-(defn* on-a-thread! [(f (fnptr (cc/C) [(ptr i8)] (ptr i8)))] (-> i64)
+(defn* on-a-thread! [(f (fnptr (cc/NativeCc::C) [(ptr i8)] (ptr i8)))] (-> i64)
   (let [t (primitive/cast (ptr Thread) (primitive/alloc-stack Thread))]
     (Thread::spawn t f (primitive/cast (ptr i8) 0))
     0))

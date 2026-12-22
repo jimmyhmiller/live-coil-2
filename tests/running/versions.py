@@ -68,7 +68,7 @@ APP = f"""(module app)
 
 (defn one [(a i64)] (-> i64) (+ a 1))
 (defn held [(a i64)] (-> i64) (+ a 100))
-(def fn-held (var-static (fnptr (cc/C) [i64] i64) (primitive/fnptr-of one)))
+(def fn-held (var-static (fnptr (cc/NativeCc::C) [i64] i64) (primitive/fnptr-of one)))
 (impl Q
   (sum [(v (ptr Q))] (-> i64) (+ (.x v) (.y v)))
   (dif [(v (ptr Q))] (-> i64) (- (.x v) (.y v))))

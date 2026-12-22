@@ -14,7 +14,7 @@
 ;;; The entry of the thread that plays. A thread's entry is a `defn*`: a live
 ;;; function that C calls is a region for as long as it runs, and this one
 ;;; never returns.
-(defn* play-thread :cc (cc/C) [(argument (ptr i8))] (-> (ptr i8))
+(defn* play-thread :cc (cc/NativeCc::C) [(argument (ptr i8))] (-> (ptr i8))
   (play/run)
   argument)
 

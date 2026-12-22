@@ -1,7 +1,7 @@
 (module live.tests.fn-host)
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.slice" :use *)
-(import "coil.str" :use *)
+(import "coil.string" :use *)
 (import "coil.jit" :as jit)
 
 (defn edit [(s (ptr jit/JitSession)) (what String) (source String)] (-> i64)

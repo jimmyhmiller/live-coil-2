@@ -48,7 +48,7 @@ HEAD = """(module app)
 CARRIED = HEAD + """
 (defn* main [] (-> i64)
   (let [p (primitive/load (.cell kept))]
-    (for [i 0 3]
+    (for [i (range 0 3)]
       (live/steady (add (.x p)))))
   (println "{}" (primitive/load (.cell total)))
   0)
@@ -56,7 +56,7 @@ CARRIED = HEAD + """
 
 INSIDE = HEAD + """
 (defn* main [] (-> i64)
-  (for [i 0 3]
+  (for [i (range 0 3)]
     (live/steady
       (let [p (primitive/load (.cell kept))]
         (add (.x p)))))

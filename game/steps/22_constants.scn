@@ -8,11 +8,11 @@
   (bar 400 560 800 80 floor-hue)
   (paint-all (.cell seeds))
   (paint-all (.cell crows))
-  (for [i 0 (len (primitive/load (.cell effects)))]
+  (for [i (range 0 (len (primitive/load (.cell effects))))]
     (paint (get (primitive/load (.cell effects)) i)))
   (circle (primitive/cast i64 (.x (.cell player))) (primitive/cast i64 (.y (.cell player))) 16 40)
   (number 16 12 (primitive/load (.cell score)) 28 50)
-  (for [i 0 (.lives (.cell player))]
+  (for [i (range 0 (.lives (.cell player)))]
     (circle (- 780 (* i 22)) 26 8 0))
   0)
 

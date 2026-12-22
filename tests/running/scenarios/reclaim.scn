@@ -4,7 +4,7 @@
 (import "coil.primitive" :as primitive)
 (import "coil.cc" :as cc)
 (defn score [(x i64)] (-> i64) (+ x 1))
-(defn* saved [] (-> (ptr (fnptr (cc/C) [i64] i64))) (primitive/alloc-static (fnptr (cc/C) [i64] i64)))
+(defn* saved [] (-> (ptr (fnptr (cc/NativeCc::C) [i64] i64))) (primitive/alloc-static (fnptr (cc/NativeCc::C) [i64] i64)))
 (defn* save [] (-> i64) (primitive/store! (saved) (primitive/fnptr-of score)) 0)
 (defn* call-saved [(x i64)] (-> i64) (primitive/call-ptr (primitive/load (saved)) x))
 ;;@ expect (save) = 0
@@ -36,7 +36,7 @@
 (import "coil.primitive" :as primitive)
 (import "coil.cc" :as cc)
 (defn bonus [(x i64)] (-> i64) (+ x 100))
-(defn* kept [] (-> (ptr (fnptr (cc/C) [i64] i64))) (primitive/alloc-static (fnptr (cc/C) [i64] i64)))
+(defn* kept [] (-> (ptr (fnptr (cc/NativeCc::C) [i64] i64))) (primitive/alloc-static (fnptr (cc/NativeCc::C) [i64] i64)))
 (defn* keep [] (-> i64) (primitive/store! (kept) (primitive/fnptr-of bonus)) 0)
 (defn* call-kept [(x i64)] (-> i64) (primitive/call-ptr (primitive/load (kept)) x))
 ;;@ expect (keep) = 0

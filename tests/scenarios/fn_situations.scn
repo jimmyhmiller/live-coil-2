@@ -229,8 +229,8 @@
 (import "coil.primitive" :as primitive)
 (import "coil.cc" :as cc)
 (defn step [(x i64)] (-> i64) (+ x 1))
-(defn make [] (-> (fnptr (cc/C) [i64] i64)) (fn [x] (* 10 (step x))))
-(defn* kept [] (-> (ptr (fnptr (cc/C) [i64] i64))) (primitive/alloc-static (fnptr (cc/C) [i64] i64)))
+(defn make [] (-> (fnptr (cc/NativeCc::C) [i64] i64)) (fn [x] (* 10 (step x))))
+(defn* kept [] (-> (ptr (fnptr (cc/NativeCc::C) [i64] i64))) (primitive/alloc-static (fnptr (cc/NativeCc::C) [i64] i64)))
 (defn* keep [] (-> i64) (primitive/store! (kept) (make)) 0)
 (defn* call-kept [(x i64)] (-> i64) (primitive/call-ptr (primitive/load (kept)) x))
 ;;@ expect (keep) = 0
@@ -241,7 +241,7 @@
 ;;@ expect (call-kept 1) = 30
 ;;@ edit
 (module app)
-(defn make [] (-> (fnptr (cc/C) [i64] i64)) (fn [x] (* 100 (step x))))
+(defn make [] (-> (fnptr (cc/NativeCc::C) [i64] i64)) (fn [x] (* 100 (step x))))
 ;;@ expect (call-kept 1) = 30
 ;;@ expect (primitive/call-ptr (make) 1) = 300
 

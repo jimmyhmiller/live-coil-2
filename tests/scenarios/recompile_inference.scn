@@ -11,7 +11,7 @@
 (defn cell-at [(i i64)] (-> Cell) (Cell :occ i :stamp 0))
 (defn find [(x i64)] (-> (Option i64))
   (let [(mut found) (None)]
-    (for [k 0 4]
+    (for [k (range 0 4)]
       (when (= (.occ (cell-at (+ x k))) 2)
         (set! found (Some k))))
     found))
@@ -26,7 +26,7 @@
 (module app)
 (defn find [(x i64)] (-> (Option i64))
   (let [(mut found) (None)]
-    (for [k 0 4]
+    (for [k (range 0 4)]
       (when (= (.occ (cell-at (+ x k))) 3)
         (set! found (Some k))))
     found))

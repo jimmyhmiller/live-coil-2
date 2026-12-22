@@ -40,13 +40,13 @@ use = ["live", "live.nrepl"]
 SHAPES = """(module app.shapes)
 (import "live.api" :as live)
 (import "coil.cc" :as cc)
-(extern labs :cc (cc/C) [i64] (-> i64))
+(extern labs :cc (cc/NativeCc::C) [i64] (-> i64))
 (export Shape area Sq twice)
 (deftrait Shape [Self] (area [(self (ptr Self))] (-> i64)))
 (defstruct Sq [(side i64)])
 (impl Shape Sq (area [(self (ptr Sq))] (-> i64) (* (.side self) (.side self))))
 (defn twice [(n i64)] (-> i64) (labs (* -2 n)))
-(extern labs :cc (cc/C) [i64] (-> i64))
+(extern labs :cc (cc/NativeCc::C) [i64] (-> i64))
 """
 
 APP = """(module app)
@@ -139,7 +139,7 @@ def main() -> int:
 
             # the extern is declared twice: once, twice again, and changed
             text = SHAPES.replace("(area [(self (ptr Sq))] (-> i64) (* (.side self) (.side self)))", "(area [(self (ptr Sq))] (-> i64) (.side self))")
-            EXTERN = "(extern labs :cc (cc/C) [i64] (-> i64))\n"
+            EXTERN = "(extern labs :cc (cc/NativeCc::C) [i64] (-> i64))\n"
             shapes.write_text(text.replace("(* -2 n)", "(* -3 n)"))
             app.write_text(APP.replace("(const K 5)", "(const K 7)"))
             said = sync()
@@ -149,7 +149,7 @@ def main() -> int:
                 shapes.write_text(now.replace("(* -2 n)", "(* -3 n)"))
                 said = sync()
                 check(f"the extern declared {what}: nothing is to be done", "labs" not in said, said)
-            abs2 = "(extern abs :cc (cc/C) [i32] (-> i32))\n"
+            abs2 = "(extern abs :cc (cc/NativeCc::C) [i32] (-> i32))\n"
             shapes.write_text(text.replace("(* -2 n)", "(* -3 n)") + abs2 + abs2 + "(defn pos [(n i32)] (-> i32) (abs n))\n")
             said = sync()
             check("a new extern declared twice lands once", said.count("(defined abs)") == 1 and "(defined pos)" in said

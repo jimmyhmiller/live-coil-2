@@ -52,10 +52,10 @@
   (fall)
   (chase)
   (bar 400 560 800 80 120)
-  (for [i 0 (len (primitive/load (.cell seeds)))]
+  (for [i (range 0 (len (primitive/load (.cell seeds))))]
     (let [s (get (primitive/load (.cell seeds)) i)]
       (circle (primitive/cast i64 (.x s)) (primitive/cast i64 (.y s)) 6 (hue (.kind s)))))
-  (for [i 0 (len (primitive/load (.cell crows)))]
+  (for [i (range 0 (len (primitive/load (.cell crows))))]
     (let [c (get (primitive/load (.cell crows)) i)]
       (ring (primitive/cast i64 (.x c)) (primitive/cast i64 (.y c)) 12 0)))
   (circle (primitive/cast i64 (.x (.cell player))) (primitive/cast i64 (.y (.cell player))) 16 40)

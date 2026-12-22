@@ -271,7 +271,7 @@
               (when (= (load rest) 0) (break))))
           (push-str! out "0x")
           (let [ds (as-str (load digits))]
-            (for [i 0 (len ds)]
+            (for [i (range 0 (len ds))]
               (push-str! out (sub ds (- (- (len ds) i) 1) (- (len ds) i)))))
           (free! (mut digits))
           0))
@@ -451,21 +451,21 @@
              :as
              "pthread_key_create"
              :cc
-             (cc/C)
+             (cc/NativeCc::C)
              [(ptr ~key) (ptr i8)]
              (-> i32))
      (extern pthread_getspecific
              :as
              "pthread_getspecific"
              :cc
-             (cc/C)
+             (cc/NativeCc::C)
              [~key]
              (-> (ptr i8)))
      (extern pthread_setspecific
              :as
              "pthread_setspecific"
              :cc
-             (cc/C)
+             (cc/NativeCc::C)
              [~key (ptr i8)]
              (-> i32))
      (defn ~(primitive/syntax->datum `key-make!) [] (-> i64)
@@ -540,7 +540,7 @@
 ;;; come and go (each expression a client sends runs on a thread of its own)
 ;;; keeps only the places of the threads it has. What the place still held is
 ;;; let go of first: a thread that ends as it should has let go of it already.
-(defn member-gone :cc (cc/C) [(value (ptr i8))] (-> i64)
+(defn member-gone :cc (cc/NativeCc::C) [(value (ptr i8))] (-> i64)
   (let [g (gate)
         m (primitive/cast (ptr Member) value)
         (mut kept) 0]
@@ -554,7 +554,7 @@
       (waits-no-more! g m)
       0)
     (when (!= (.start m) 0) (begins! g m) (wake! g) 0)
-    (for [i 0 (len (.members g))]
+    (for [i (range 0 (len (.members g)))]
       (let [other (get (.members g) i)]
         (unless (= (primitive/cast i64 other) (primitive/cast i64 m))
           (set! (mut (.members g)) (load kept) other)
@@ -682,8 +682,8 @@
   (-> i64)
   (let [(mut text) (slice::new (primitive/cast (ptr u8) (compile-time-why-text)) 1024)
         (mut n) 0]
-    (for part [a b c d e]
-      (for [i 0 (len part)]
+    (for [part [a b c d e]]
+      (for [i (range 0 (len part))]
         (when (< (load n) 1024)
           (set! (mut text) (load n) (get part i))
           (set! n (+ (load n) 1))
@@ -733,7 +733,7 @@
 (defn compiling-here? [(g (ptr Gate))] (-> bool)
   (and (= (primitive/cast i64 (key-get (.key g))) 0)
        (!= (primitive/cast i64 (.compile-time g)) 0)
-       (!= (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] i64) (.compile-time g))) 0)))
+       (!= (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [] i64) (.compile-time g))) 0)))
 
 ;;; A cancel of the compile stops it here (`compile-poll!`), said to have been
 ;;; running at HEAD NAME TAIL, cut to 256 bytes. The text is made on this
@@ -741,8 +741,8 @@
 (defn poll-at! [(head String) (name String) (tail String)] (-> i64)
   (let [(mut text) (slice::new (primitive/cast (ptr u8) (primitive/alloc-stack (array u8 256))) 256)
         (mut n) 0]
-    (for part [head name tail]
-      (for [i 0 (len part)]
+    (for [part [head name tail]]
+      (for [i (range 0 (len part))]
         (when (< (load n) 256)
           (set! (mut text) (load n) (get part i))
           (set! n (+ (load n) 1))
@@ -751,7 +751,7 @@
 
 ;;; F tells a client that its edit waits: it is given the text and its length,
 ;;; and answers 1 when it told one.
-(defn set-notice! [(f (fnptr (cc/C) [(ptr u8) i64] i64))] (-> i64)
+(defn set-notice! [(f (fnptr (cc/NativeCc::C) [(ptr u8) i64] i64))] (-> i64)
   (set! (.notice (ready-gate)) (primitive/cast (ptr i8) f))
   0)
 
@@ -759,7 +759,7 @@
 ;;; paused function: it is given what the thread runs (`running!`) and why,
 ;;; the text and its length. The thread then waits on the function as any
 ;;; does, and what the expression answers when it goes on is dropped.
-(defn set-stop! [(f (fnptr (cc/C) [(ptr i8) (ptr u8) i64] i64))] (-> i64)
+(defn set-stop! [(f (fnptr (cc/NativeCc::C) [(ptr i8) (ptr u8) i64] i64))] (-> i64)
   (set! (.stop (ready-gate)) (primitive/cast (ptr i8) f))
   0)
 
@@ -784,7 +784,7 @@
 ;;; F answers the client of an expression it asked to be stopped and ends the
 ;;; expression's thread: it is given what the thread runs (`running!`), and
 ;;; does not return.
-(defn set-end! [(f (fnptr (cc/C) [(ptr i8)] i64))] (-> i64)
+(defn set-end! [(f (fnptr (cc/NativeCc::C) [(ptr i8)] i64))] (-> i64)
   (set! (.end (ready-gate)) (primitive/cast (ptr i8) f))
   0)
 
@@ -797,7 +797,7 @@
   (let [g (ready-gate)
         (mut found) false]
     (lock-gate! g)
-    (for [i 0 (len (.members g))]
+    (for [i (range 0 (len (.members g)))]
       (let [m (get (.members g) i)]
         (when (and (!= (primitive/cast i64 running) 0)
                    (= (.expression m) running)
@@ -838,7 +838,7 @@
     (wake! g)
     (unlock-gate! g)
     (when (!= (primitive/cast i64 (.end g)) 0)
-      (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr i8)] i64) (.end g)) running)
+      (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [(ptr i8)] i64) (.end g)) running)
       0)
     (panic "live: an expression its client asked to be stopped went on")))
 
@@ -886,9 +886,9 @@
 (defstruct DlInfo
   [(file (ptr i8)) (base (ptr i8)) (name (ptr i8)) (start (ptr i8))])
 
-(extern dladdr :as "dladdr" :cc (cc/C) [(ptr i8) (ptr DlInfo)] (-> i32))
+(extern dladdr :as "dladdr" :cc (cc/NativeCc::C) [(ptr i8) (ptr DlInfo)] (-> i32))
 
-(extern backtrace :as "backtrace" :cc (cc/C) [(ptr (ptr i8)) i32] (-> i32))
+(extern backtrace :as "backtrace" :cc (cc/NativeCc::C) [(ptr (ptr i8)) i32] (-> i32))
 
 ;;; How many functions deep a thread's stack is read.
 (const FRAMES-READ 64)
@@ -946,7 +946,7 @@
     (finish! (mut out))))
 
 (defn drop-texts! [(texts (ptr (ArrayList String)))] (-> i64)
-  (for [i 0 (len (load texts))]
+  (for [i (range 0 (len (load texts)))]
     (when (> (len (get (load texts) i)) 0)
       (String::free! (alloc/malloc-allocator) (get (load texts) i))
       0))
@@ -962,7 +962,7 @@
     (set! (.surveying e) false)
     (clear! (field e replaced))
     (clear! (field e cells))
-    (for [i 0 (len (.fixes e))]
+    (for [i (range 0 (len (.fixes e)))]
       (let [f (get (.fixes e) i)]
         (String::free! (alloc/malloc-allocator) (.name f))
         (String::free! (alloc/malloc-allocator) (.module f))
@@ -970,7 +970,7 @@
     (clear! (field e fixes))
     (drop-texts! (field e named))
     (drop-texts! (field e types))
-    (for [i 0 (len (.copies e))]
+    (for [i (range 0 (len (.copies e)))]
       (let [c (get (.copies e) i)]
         (String::free! (alloc/malloc-allocator) (.root c))
         (String::free! (alloc/malloc-allocator) (.name c))))
@@ -992,7 +992,7 @@
         e (edit)
         (mut found) false]
     (lock-gate! g)
-    (for [i 0 (len (.types e))]
+    (for [i (range 0 (len (.types e)))]
       (when (= (get (.types e) i) name) (set! found true) 0))
     (unlock-gate! g)
     (load found)))
@@ -1040,7 +1040,7 @@
         (do (primitive/store! cell value) 0))))
 
 (defn drop-frames! [(m (ptr Member))] (-> i64)
-  (for [i 0 (len (.frames m))]
+  (for [i (range 0 (len (.frames m)))]
     (let [name (.name (get (.frames m) i))]
       (when (> (len name) 0) (String::free! (alloc/malloc-allocator) name) 0)))
   (clear! (field m frames))
@@ -1061,28 +1061,28 @@
         ; an implementation's symbol, as its function is written
         written (written-name a (.name frame))
         name (.name frame)]
-    (for [i 0 (len (.replaced e))]
+    (for [i (range 0 (len (.replaced e)))]
       (when (= (get (.replaced e) i) (.start frame)) (set! replaced true) 0))
     ; one that cannot be told by name may hold anything
     (when (and (load replaced) (= (len name) 0)) (set! found true) 0)
-    (for [i 0 (len (.named e))]
+    (for [i (range 0 (len (.named e)))]
       (let [fixed (get (.named e) i)]
         (when (or (= written fixed)
                   (and (> (len written) (+ (len fixed) 2))
-                       (= (sub written 0 (len fixed)) fixed)
-                       (= (sub written (len fixed) (+ (len fixed) 2)) "__")))
+                       (starts-with? written fixed)
+                       (String::starts-with-at? written (len fixed) "__")))
           (set! found true)
           0)))
     (when (> (len written) 0) (String::free! a written) 0)
-    (for [i 0 (len (.named e))]
+    (for [i (range 0 (len (.named e)))]
       (let [fixed (get (.named e) i)]
         (when (or (= name fixed)
                   (and (> (len name) (+ (len fixed) 2))
-                       (= (sub name 0 (len fixed)) fixed)
-                       (= (sub name (len fixed) (+ (len fixed) 2)) "__")))
+                       (starts-with? name fixed)
+                       (String::starts-with-at? name (len fixed) "__")))
           (set! found true)
           0)))
-    (for [i 0 (len (.types e))]
+    (for [i (range 0 (len (.types e)))]
       (match (find name (get (.types e) i))
         (Some [_] (do (set! found true) 0))
         (None [] 0)))
@@ -1111,7 +1111,7 @@
 (defn holding [(m (ptr Member))] (-> String)
   (let [e (edit)
         (mut found) ""]
-    (for [i 0 (len (.frames m))]
+    (for [i (range 0 (len (.frames m)))]
       (let [frame (elem (field m frames) i)]
         (when (= (len found) 0)
           (match (.site frame)
@@ -1127,7 +1127,7 @@
 (defn split-for [(g (ptr Gate))] (-> String)
   (let [e (edit)
         (mut found) ""]
-    (for [i 0 (len (.members g))]
+    (for [i (range 0 (len (.members g)))]
       (let [m (get (.members g) i)]
         ; one whose function is defined again already goes on: it is waited
         ; for, as a thread back from a blocking call is. One whose function
@@ -1144,7 +1144,7 @@
                    (= (primitive/cast i64 (primitive/load (primitive/cast (ptr (ptr i8)) (.awaits m))))
                       (.pause m))
                    (> (len (holding m)) 0))
-          (for [k 0 (len (.cells e))]
+          (for [k (range 0 (len (.cells e)))]
             (when (= (get (.cells e) k) (.awaits m)) (set! found (.awaited m)) 0))
           0)))
     found))
@@ -1161,8 +1161,8 @@
   (let [e (edit)
         (mut found) (None [Fix])
         (mut left) n]
-    (for [pass 0 2]
-      (for [i 0 (len (.fixes e))]
+    (for [pass (range 0 2)]
+      (for [i (range 0 (len (.fixes e)))]
         (let [f (get (.fixes e) i)]
           (when (and (= (.name f) name) (= (.ordinary f) (= pass 1)))
             (when (= (load left) 0) (set! found (Some f)) 0)
@@ -1182,7 +1182,7 @@
   (let [g (ready-gate)
         (mut found) ""]
     (lock-gate! g)
-    (for [i 0 (len (.members g))]
+    (for [i (range 0 (len (.members g)))]
       (let [m (get (.members g) i)]
         (when (and (= (len found) 0) (.parked m) (= (.awaited m) name))
           (let [h (holding m)]
@@ -1206,7 +1206,7 @@
         (mut found) 0]
     (lock-gate! g)
     (when (and (!= (.waiting a) 0) (.waits-reshapes a))
-      (for [i 0 (len (.members g))]
+      (for [i (range 0 (len (.members g)))]
         (let [m (get (.members g) i)]
           (when (and (.parked m) (> (len (holding m)) 0)) (set! found (.waits a)) 0)))
       0)
@@ -1220,7 +1220,7 @@
 ;;; Whether a thread in a blocking call holds what the edit changes.
 (defn any-holding? [(g (ptr Gate))] (-> bool)
   (let [(mut found) false]
-    (for [i 0 (len (.members g))]
+    (for [i (range 0 (len (.members g)))]
       (let [m (get (.members g) i)]
         (when (and (.blocked m) (> (len (holding m)) 0)) (set! found true) 0)))
     found))
@@ -1245,15 +1245,15 @@
         (mut todo) (ArrayList::new [i64] a)
         image (program-image g)]
     (lock-gate! g)
-    (for [i 0 (len (.members g))]
+    (for [i (range 0 (len (.members g)))]
       (let [m (get (.members g) i)]
         (when (.blocked m)
-          (for [k 0 (len (.frames m))]
+          (for [k (range 0 (len (.frames m)))]
             (match (.site (get (.frames m) k))
               (Unresolved [] (do (push! (mut todo) (.address (get (.frames m) k))) 0))
               (_ 0))))))
     (unlock-gate! g)
-    (for [t 0 (len todo)]
+    (for [t (range 0 (len todo))]
       (let [address (get todo t)
             ; a return address is the instruction after the call
             inside (primitive/cast (ptr i8) (- address 1))
@@ -1281,7 +1281,7 @@
               (let [(mut at) 0
                     (mut text) (primitive/cast (ptr u8) 0)
                     (mut length) 0]
-                (when (!= (primitive/call-ptr (primitive/cast (fnptr (cc/C)
+                (when (!= (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C)
                                                                      [(ptr i8)
                                                                       (ptr i64)
                                                                       (ptr (ptr u8))
@@ -1300,9 +1300,9 @@
                   0))
               0))
         (lock-gate! g)
-        (for [i 0 (len (.members g))]
+        (for [i (range 0 (len (.members g)))]
           (let [m (get (.members g) i)]
-            (for [k 0 (len (.frames m))]
+            (for [k (range 0 (len (.frames m)))]
               (let [frame (elem (field m frames) k)]
                 (when (and (= (.address frame) address)
                            (match (.site frame) (Unresolved [] true) (_ false)))
@@ -1319,7 +1319,7 @@
 ;;; Whether a thread in a blocking call has a frame not read yet.
 (defn unread? [(g (ptr Gate))] (-> bool)
   (let [(mut found) false]
-    (for [i 0 (len (.members g))]
+    (for [i (range 0 (len (.members g)))]
       (let [m (get (.members g) i)]
         (when (and (.blocked m) (unread-in? m)) (set! found true) 0)))
     found))
@@ -1327,7 +1327,7 @@
 ;;; Whether M, a thread in a blocking call, has a frame not read yet.
 (defn unread-in? [(m (ptr Member))] (-> bool)
   (let [(mut found) false]
-    (for [k 0 (len (.frames m))]
+    (for [k (range 0 (len (.frames m)))]
       (match (.site (get (.frames m) k))
         (Unresolved [] (do (set! found true) 0))
         (_ 0)))
@@ -1363,7 +1363,7 @@
                          "\n  another edit, or an expression, has the program to itself")
               0)))
       0)
-    (for [i 0 (len (.members g))]
+    (for [i (range 0 (len (.members g)))]
       (let [m (get (.members g) i)]
         (when (.inside m)
           (if (!= (primitive/cast i64 (.expression m)) 0)
@@ -1427,7 +1427,7 @@
     (let [text (finish! (mut out))
           told
             (if (and (not expression) (!= (primitive/cast i64 (.notice g)) 0))
-                (primitive/call-ptr (primitive/cast (fnptr (cc/C)
+                (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C)
                                                            [(ptr u8) i64]
                                                            i64)
                                                     (.notice g))
@@ -1788,7 +1788,7 @@
 ;;; accepted it (`land!`): how many, and each.
 (defstruct Migrations
   [(count i64)
-   (each (array (fnptr (cc/C) [] i64) 64))
+   (each (array (fnptr (cc/NativeCc::C) [] i64) 64))
    ; how many edits' are running, or waiting on a paused function, atomically
    (running i64)])
 
@@ -1796,7 +1796,7 @@
   (primitive/alloc-static Migrations))
 
 ;;; F is a migration of the edit being published.
-(defn migration! [(f (fnptr (cc/C) [] i64))] (-> i64)
+(defn migration! [(f (fnptr (cc/NativeCc::C) [] i64))] (-> i64)
   (let [m (migrations)]
     (when (>= (.count m) (migrations-capacity))
       (panic "live: an edit has more migrations than live.rt holds"))
@@ -1875,7 +1875,7 @@
   (let [a (agains-of-program)
         module (.sending-module a)
         looking (.looking a)]
-    (for [i 0 (len (.sending a))] (again-now! module (get (.sending a) i) looking))
+    (for [i (range 0 (len (.sending a)))] (again-now! module (get (.sending a) i) looking))
     (clear! (field a sending))
     (set! (.carried a) "")
     (primitive/store! (report-cell) (kept-text said))
@@ -1885,7 +1885,7 @@
   (let [a (agains-of-program)
         (mut there) false]
     (const-settled! module name)
-    (for [i 0 (len (.names a))]
+    (for [i (range 0 (len (.names a)))]
       (when (and (= (get (.modules a) i) module) (= (get (.names a) i) name))
         (set! there true)
         ; it is computed again whatever a look would say
@@ -1905,7 +1905,7 @@
         m (alloc/malloc-allocator)
         (mut kept) 0]
     (unless (.surveying (edit))
-      (for [i 0 (len (.owed a))]
+      (for [i (range 0 (len (.owed a)))]
         (let [o (get (.owed a) i)]
           (if (and (= (.module o) module) (= (.name o) name))
               (do (String::free! m (.module o)) (String::free! m (.name o)) (String::free! m (.why o)) 0)
@@ -1920,7 +1920,7 @@
   (let [a (agains-of-program)
         (mut i) 0]
     ; the sync that asks has said nothing of any yet
-    (for [k 0 (len (.owed a))]
+    (for [k (range 0 (len (.owed a)))]
       (let [(mut o) (get (.owed a) k)]
         (set! (.said o) false)
         (set! (mut (.owed a)) k (load o))))
@@ -1941,7 +1941,7 @@
   (let [a (agains-of-program)
         (mut out) (StringBuilder::new (alloc/malloc-allocator))]
     (push-str! (mut out) "(")
-    (for [i 0 (len (.owed a))]
+    (for [i (range 0 (len (.owed a)))]
       (let [(mut o) (get (.owed a) i)]
         (unless (.said o)
           (when (> (len (as-str (load out))) 1) (push-str! (mut out) " ") 0)
@@ -1958,13 +1958,13 @@
 ;;; `(not-computed-again "WHY"`, with WHY's first line, its names to follow.
 (defn push-not-computed! [(out (ptr StringBuilder)) (why String)] (-> i64)
   (let [(mut first) (len why)]
-    (for [i 0 (len why)]
+    (for [i (range 0 (len why))]
       (when (and (= (load first) (len why)) (= (get why i) 10)) (set! first i) 0))
     (push-str! out "(not-computed-again \"")
-    (for [i 0 (load first)]
+    (for [i (range 0 (load first))]
       (let [c (get why i)]
         (when (or (= c 34) (= c 92)) (push-str! out "\\") 0)
-        (push-str! out (sub why i (+ i 1)))))
+        (push! out (get why i))))
     (push-str! out "\"")))
 
 ;;; The submission that follows the last edit and computes again what it left
@@ -1979,13 +1979,13 @@
         (mut kept-names) (ArrayList::new [String] (alloc/malloc-allocator))
         (mut kept-looks) (ArrayList::new [bool] (alloc/malloc-allocator))
         (mut looking) false]
-    (for [i 0 (len (.looks a))]
+    (for [i (range 0 (len (.looks a)))]
       (when (get (.looks a) i) (set! looking true) 0))
     (set! (.looking a) (load looking))
     (free! (field a source))
     (set! (.source a) (StringBuilder::new (alloc/malloc-allocator)))
     (clear! (field a sending))
-    (for [i 0 (len (.modules a))]
+    (for [i (range 0 (len (.modules a)))]
       (let [m (get (.modules a) i)
             n (get (.names a) i)
             look (get (.looks a) i)
@@ -2008,7 +2008,7 @@
     ; those of other modules, which one of this module's may be computed from
     (when (and (not (load looking)) (> (len kept-names) 0))
       (push-str! (field a source) "(live/consts-waiting")
-      (for [i 0 (len kept-names)]
+      (for [i (range 0 (len kept-names))]
         (push-str! (field a source) " (")
         (push-str! (field a source) (get kept-modules i))
         (push-str! (field a source) " ")
@@ -2027,10 +2027,10 @@
       0)
     (as-str (load (field a source)))))
 
-(defn again-address-of-program :cc (cc/C) [] (-> (ptr u8))
+(defn again-address-of-program :cc (cc/NativeCc::C) [] (-> (ptr u8))
   (data (again-source)))
 
-(defn again-length-of-program :cc (cc/C) [] (-> i64)
+(defn again-length-of-program :cc (cc/NativeCc::C) [] (-> i64)
   (len (as-str (load (field (agains-of-program) source)))))
 
 ;;; The submission that followed the last edit was refused, for WHY: the last
@@ -2043,8 +2043,8 @@
   (let [a (agains-of-program)
         report (last-report)
         (mut out) (StringBuilder::new (alloc/malloc-allocator))]
-    (for [i 0 (len (.sending a))] (owe! a (.sending-module a) (get (.sending a) i) why late))
-    (for [i 0 (len (.names a))] (owe! a (get (.modules a) i) (get (.names a) i) why late))
+    (for [i (range 0 (len (.sending a)))] (owe! a (.sending-module a) (get (.sending a) i) why late))
+    (for [i (range 0 (len (.names a)))] (owe! a (get (.modules a) i) (get (.names a) i) why late))
     (set! (.carried a) "")
     (if (< (len report) 2)
         (push-str! (mut out) "(")
@@ -2053,10 +2053,10 @@
           (when (> (len report) 2) (push-str! (mut out) " ") 0)
           0))
     (push-not-computed! (mut out) why)
-    (for [i 0 (len (.sending a))]
+    (for [i (range 0 (len (.sending a)))]
       (push-str! (mut out) " ")
       (push-str! (mut out) (get (.sending a) i)))
-    (for [i 0 (len (.names a))]
+    (for [i (range 0 (len (.names a)))]
       (push-str! (mut out) " ")
       (push-str! (mut out) (get (.names a) i)))
     (push-str! (mut out) "))")
@@ -2067,7 +2067,7 @@
     (primitive/store! (report-cell) (finish! (mut out)))
     0))
 
-(defn again-failed-of-program :cc (cc/C) [(why (ptr u8)) (length i64)] (-> i64)
+(defn again-failed-of-program :cc (cc/NativeCc::C) [(why (ptr u8)) (length i64)] (-> i64)
   (again-failed! (cast String (slice::new why length)) false))
 
 (defn owe! [(a (ptr Agains)) (module String) (name String) (why String) (late bool)] (-> i64)
@@ -2106,7 +2106,7 @@
 ;;; with the program let go, so the edit that redefines the function can land.
 ;;; `land!` as the host of a session calls it, by its address in the program
 ;;; the session compiles: a host's own `live.rt` is another program's.
-(defn land-of-program! :cc (cc/C) [(accepted i64)] (-> i64)
+(defn land-of-program! :cc (cc/NativeCc::C) [(accepted i64)] (-> i64)
   (land! (!= accepted 0)))
 
 (defn land! [(accepted bool)] (-> i64)
@@ -2121,7 +2121,7 @@
           (atomic/add (field m running) 1)
           (set! (.count m) 0)
           (when accepted
-            (for [i 0 count]
+            (for [i (range 0 count)]
               (primitive/call-ptr (get each i)))
             (keys-checked!))
           (atomic/sub (field m running) 1)
@@ -2168,10 +2168,10 @@
 ;;; A region for a callback, as a framework that brackets its callbacks calls
 ;;; it (`live/around-callbacks`): `callback-begin` as the callback begins,
 ;;; `callback-end`, with what that answered, as it ends.
-(defn callback-begin :cc (cc/C) [] (-> i64)
+(defn callback-begin :cc (cc/NativeCc::C) [] (-> i64)
   (if (steady-begin! "a callback the program's framework made") 1 0))
 
-(defn callback-end :cc (cc/C) [(took i64)] (-> i64)
+(defn callback-end :cc (cc/NativeCc::C) [(took i64)] (-> i64)
   (steady-end! (= took 1)))
 
 ;;; An expression has been compiled, for the program as it is: it is to begin before
@@ -2211,7 +2211,7 @@
 (defn begins! [(g (ptr Gate)) (m (ptr Member))] (-> i64)
   (when (!= (.start m) 0)
     (let [(mut kept) 0]
-      (for [i 0 (len (.starting g))]
+      (for [i (range 0 (len (.starting g)))]
         (let [turn (get (.starting g) i)]
           (when (!= turn (.start m))
             (set! (mut (.starting g)) (load kept) turn)
@@ -2329,13 +2329,13 @@
 ;;; F fails the compile the calling thread runs code at compile time for, when
 ;;; it is cancelled, saying it was running at the place it is given (the text
 ;;; and its length); otherwise it returns (`jit-cancel-poll!`).
-(defn set-cancel-poll! [(f (fnptr (cc/C) [(ptr u8) i64] i64))] (-> i64)
+(defn set-cancel-poll! [(f (fnptr (cc/NativeCc::C) [(ptr u8) i64] i64))] (-> i64)
   (set! (.cancel-poll (ready-gate)) (primitive/cast (ptr i8) f))
   0)
 
 ;;; F answers 1 when the calling thread runs a compilation's code at compile
 ;;; time, and 0 otherwise (`jit-compile-time-thread?`).
-(defn set-compile-time! [(f (fnptr (cc/C) [] i64))] (-> i64)
+(defn set-compile-time! [(f (fnptr (cc/NativeCc::C) [] i64))] (-> i64)
   (set! (.compile-time (ready-gate)) (primitive/cast (ptr i8) f))
   0)
 
@@ -2345,7 +2345,7 @@
 (defn compile-poll! [(where String)] (-> i64)
   (let [g (gate)]
     (when (and (.cancelling g) (!= (primitive/cast i64 (.cancel-poll g)) 0))
-      (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr u8) i64] i64) (.cancel-poll g))
+      (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [(ptr u8) i64] i64) (.cancel-poll g))
                           (data where) (len where))
       0)
     0))
@@ -2435,7 +2435,7 @@
         (step-out! g m h)
         (drop-frames! m)
         ; this function's own frame is the first, and holds nothing
-        (for [i 1 depth]
+        (for [i (range 1 depth)]
           (push! (field m frames)
                  (Frame
                    :address (primitive/cast i64 (get returns i))
@@ -2557,7 +2557,7 @@
                   (unless out
                     (step-out! g m h)
                     (drop-frames! m)
-                    (for [i 1 depth]
+                    (for [i (range 1 depth)]
                       (push! (field m frames)
                              (Frame
                                :address (primitive/cast i64 (get returns i))
@@ -2648,7 +2648,7 @@
     (push-str! (mut why) "` again: an edit that only does that lands while threads are inside their regions.")
     (set! (.running m) (primitive/cast (ptr i8) 0))
     (let [text (finish! (mut why))]
-      (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr i8) (ptr u8) i64] i64)
+      (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [(ptr i8) (ptr u8) i64] i64)
                                           (.stop g))
                           running
                           (data text)
@@ -2741,7 +2741,7 @@
   (reshape! [(self (ptr (array T N))) (was (ptr u8))] (-> i64)
     (let [step (was-size (primitive/alloc-stack T))
           to (primitive/cast (ptr u8) self)]
-      (for [i 0 N]
+      (for [i (range 0 N)]
         (reshape! (at-bytes [T] (primitive/index to (* i (primitive/cast i64 (primitive/sizeof T)))))
                   (primitive/index was (* i step))))
       0))
@@ -2769,7 +2769,7 @@
           step (was-size slot)
           (mut out) (ArrayList::new [T] (.alc held))]
       (reserve! (mut out) (.cap held))
-      (for [i 0 (.len held)]
+      (for [i (range 0 (.len held))]
         (reshape! slot (primitive/index (.data held) (* i step)))
         (push! (mut out) (primitive/load slot)))
       (built-at! (.data held) (primitive/cast (ptr u8) (.data out)))
@@ -2817,7 +2817,7 @@
     (if (= (primitive/cast i64 table) 0)
         (do (mem/copy self was 16) 0)
         (let [again
-                (primitive/load (primitive/cast (ptr (fnptr (cc/C)
+                (primitive/load (primitive/cast (ptr (fnptr (cc/NativeCc::C)
                                                             [(ptr u8) (ptr u8)]
                                                             i64))
                                                 table))]
@@ -2925,7 +2925,7 @@
 ;;; the closures' lock held.
 (defn closure-kind [(c (ptr Closures)) (name String)] (-> i64)
   (let [(mut at) -1]
-    (for [i 0 (len (.names c))]
+    (for [i (range 0 (len (.names c)))]
       (when (= (get (.names c) i) name) (set! at i) 0))
     (when (< (load at) 0)
       (push! (field c names) name)
@@ -2983,7 +2983,7 @@
     (must "live: the closures' lock could not be taken" (lock! (field c lock)))
     (let [kind (closure-kind c name)
           o (.objects c)]
-      (for [i 0 (.cap o)]
+      (for [i (range 0 (.cap o))]
         (let [e (primitive/index (.slots o) i)]
           (when (= (primitive/load (primitive/field e state)) 1)
             (let [object (primitive/load (primitive/field e key))
@@ -2995,7 +2995,7 @@
                       (push! (mut gone) object)))
                 0))
             0))))
-    (for [i 0 (len gone)] (remove! (field c objects) (get gone i)))
+    (for [i (range 0 (len gone))] (remove! (field c objects) (get gone i)))
     (free! (mut gone))
     (load out)))
 
@@ -3007,7 +3007,7 @@
 ;;; it surveys each environment now, builds it again once the survey lets the
 ;;; edit land (`walk-refuses?`), and makes what it holds point where what it
 ;;; pointed at is in the rewrite (`walk-rewrite!`). Said in the survey.
-(defn closures-again! [(f (fnptr (cc/C) [] i64))] (-> i64)
+(defn closures-again! [(f (fnptr (cc/NativeCc::C) [] i64))] (-> i64)
   (push! (field (walk) agains) f)
   (primitive/call-ptr f)
   0)
@@ -3111,7 +3111,7 @@
         (None [] (panic "live: no memory to build a map's entries again"))
         (Some [slots]
               (do
-                (for [i 0 cap]
+                (for [i (range 0 cap)]
                   (let [e (primitive/index (.slots held) i)
                         n (primitive/index (data slots) i)]
                     (primitive/store! (primitive/field n state)
@@ -3232,7 +3232,7 @@
 ;;; offset of the value as it was is in the value as it is (`moved-offset`),
 ;;; and TAG is the type's (`tag-of`).
 (defstruct Span
-  [(from i64) (size i64) (to i64) (shift (fnptr (cc/C) [i64 i64] i64)) (tag i64)
+  [(from i64) (size i64) (to i64) (shift (fnptr (cc/NativeCc::C) [i64 i64] i64)) (tag i64)
    ; how many bytes it takes now, or 0 when a pointer past its end has nowhere
    ; to point; and the tag of what such a pointer points past (`ends`)
    (now-size i64)
@@ -3260,11 +3260,11 @@
   [(key i64)
    (key-name String)
    ; makes one that is empty one of its keys as they are now
-   (again (fnptr (cc/C) [(ptr u8)] i64))
-   (count (fnptr (cc/C) [(ptr u8)] i64))
-   (snapshot (fnptr (cc/C) [(ptr u8) (ptr u8)] (ptr u8)))
-   (stale (fnptr (cc/C) [(ptr u8) (ptr u8)] i64))
-   (drop (fnptr (cc/C) [(ptr u8)] i64))
+   (again (fnptr (cc/NativeCc::C) [(ptr u8)] i64))
+   (count (fnptr (cc/NativeCc::C) [(ptr u8)] i64))
+   (snapshot (fnptr (cc/NativeCc::C) [(ptr u8) (ptr u8)] (ptr u8)))
+   (stale (fnptr (cc/NativeCc::C) [(ptr u8) (ptr u8)] i64))
+   (drop (fnptr (cc/NativeCc::C) [(ptr u8)] i64))
    (union (ptr u8))])
 
 ;;; A map the survey found empty, of the edit's map type numbered MAP, whose keys
@@ -3298,7 +3298,7 @@
    (envs (HashMap i64 i64))
    ; what goes through each object of a closure the edit lays out anew, as
    ; the walk is at (`closures-again!`)
-   (agains (ArrayList (fnptr (cc/C) [] i64)))
+   (agains (ArrayList (fnptr (cc/NativeCc::C) [] i64)))
    ; the maps whose keys the edit lays out anew (`keyed-behind!`)
    (keyed (ArrayList Keyed))
    (keyed-maps (ArrayList KeyedMap))
@@ -3323,7 +3323,7 @@
       (set! (.unreached w) (ArrayList::new [i64] (alloc/malloc-allocator)))
       (set! (.reached w) (ArrayList::new [String] (alloc/malloc-allocator)))
       (set! (.envs w) (HashMap::new [i64 i64] (alloc/malloc-allocator)))
-      (set! (.agains w) (ArrayList::new [(fnptr (cc/C) [] i64)] (alloc/malloc-allocator)))
+      (set! (.agains w) (ArrayList::new [(fnptr (cc/NativeCc::C) [] i64)] (alloc/malloc-allocator)))
       (set! (.keyed w) (ArrayList::new [Keyed] (alloc/malloc-allocator)))
       (set! (.keyed-maps w) (ArrayList::new [KeyedMap] (alloc/malloc-allocator)))
       (set! (.empties w) (ArrayList::new [EmptyMap] (alloc/malloc-allocator)))
@@ -3373,7 +3373,7 @@
 (defn migration-reaches! [(names String)] (-> i64)
   (let [w (walk)
         (mut from) 0]
-    (for [i 0 (+ (len names) 1)]
+    (for [i (range 0 (+ (len names) 1))]
       (when (or (= i (len names)) (= (get names i) 10))
         (when (> i (load from))
           (push! (field w reached) (sub names (load from) i))
@@ -3385,7 +3385,7 @@
 ;;; Whether a migration of the landing edit uses ROOT, a global.
 (defn reached? [(w (ptr Walk)) (root String)] (-> bool)
   (let [(mut found) false]
-    (for [i 0 (len (.reached w))]
+    (for [i (range 0 (len (.reached w)))]
       (when (= (get (.reached w) i) root) (set! found true) 0))
     (load found)))
 
@@ -3397,11 +3397,11 @@
 ;;; holds, add its keys' bytes to a set, count its
 ;;; entries keyed by bytes in a set the edit lays out as others, and give a set
 ;;; back.
-(defn keyed-behind! [(K Repoint) M] [(again (fnptr (cc/C) [(ptr u8)] i64))
-                                     (count (fnptr (cc/C) [(ptr u8)] i64))
-                                     (snapshot (fnptr (cc/C) [(ptr u8) (ptr u8)] (ptr u8)))
-                                     (stale (fnptr (cc/C) [(ptr u8) (ptr u8)] i64))
-                                     (drop (fnptr (cc/C) [(ptr u8)] i64))] (-> i64)
+(defn keyed-behind! [(K Repoint) M] [(again (fnptr (cc/NativeCc::C) [(ptr u8)] i64))
+                                     (count (fnptr (cc/NativeCc::C) [(ptr u8)] i64))
+                                     (snapshot (fnptr (cc/NativeCc::C) [(ptr u8) (ptr u8)] (ptr u8)))
+                                     (stale (fnptr (cc/NativeCc::C) [(ptr u8) (ptr u8)] i64))
+                                     (drop (fnptr (cc/NativeCc::C) [(ptr u8)] i64))] (-> i64)
   (let [w (walk)
         at (len (.keyed-maps w))]
     (push! (field w keyed-maps)
@@ -3421,7 +3421,7 @@
 ;;; P, an address, through DEPTH pointers: null when one of them is.
 (defn through [(p (ptr u8)) (depth i64)] (-> (ptr u8))
   (let [(mut at) p]
-    (for [i 0 depth]
+    (for [i (range 0 depth)]
       (unless (= (primitive/cast i64 (load at)) 0)
         (set! at (primitive/load (primitive/cast (ptr (ptr u8)) (load at))))
         0))
@@ -3429,7 +3429,7 @@
 
 ;;; The sets of keys the walk kept, given back.
 (defn drop-key-sets! [(w (ptr Walk))] (-> i64)
-  (for [i 0 (len (.keyed-maps w))]
+  (for [i (range 0 (len (.keyed-maps w)))]
     (let [km (get (.keyed-maps w) i)]
       (unless (= (primitive/cast i64 (.union km)) 0)
         (primitive/call-ptr (.drop km) (.union km))
@@ -3481,13 +3481,14 @@
   (let [g (gate)
         e (edit)
         a (aside)
+        (mut named) false
         (mut held) false]
     (lock-gate! g)
     (when (> (.blocked g) 0)
-      (for [i 0 (len (.copies e))]
+      (for [i (range 0 (len (.copies e)))]
         (let [c (elem (field e copies) i)
               (mut keeps) false]
-          (for [k 0 (len (.found w))]
+          (for [k (range 0 (len (.found w)))]
             (let [f (get (.found w) k)]
               (when (and (not (load keeps)) (not (.named c)) (= (.root f) (.root c)))
                 (match (placement-of w (.at f) (.tag f) true)
@@ -3497,8 +3498,11 @@
           (when (load keeps)
             (push! (field e named) (kept-text (.name c)))
             (set! (.named c) true)
+            (set! named true)
             0)))
-      (set! held (any-holding? g))
+      ; with no copy found the threads hold what they did when the edit was given the
+      ; program: nothing, or what an edit that lays nothing out anew does not wait for
+      (when (load named) (set! held (any-holding? g)) 0)
       0)
     (when (and (load held) (.armed g))
       (set! (.stood a) true)
@@ -3519,7 +3523,7 @@
 (defn walk-refuses? [] (-> bool)
   (let [w (walk)
         (mut waits) false]
-    (for [i 0 (len (.found w))]
+    (for [i (range 0 (len (.found w)))]
       (judge! w (get (.found w) i)))
     (unless (.refused w) (set! waits (copies-held? w)) 0)
     (clear! (field w found))
@@ -3551,7 +3555,7 @@
 ;;; Go through each object of the closures the edit lays out anew, as the walk
 ;;; is at (`closures-again!`).
 (defn agains! [(w (ptr Walk))] (-> i64)
-  (for [i 0 (len (.agains w))]
+  (for [i (range 0 (len (.agains w)))]
     (primitive/call-ptr (get (.agains w) i)))
   0)
 
@@ -3559,7 +3563,7 @@
   (let [w (walk)]
     (set! (.mode w) 0)
     (clear! (field w spans))
-    (for [i 0 (len (.later w))]
+    (for [i (range 0 (len (.later w)))]
       (let [f (get (.later w) i)]
         (alloc/free-bytes (.a f) (.bytes f) (.align f))))
     (clear! (field w later))
@@ -3579,10 +3583,10 @@
 
 ;;; `refusal`, as the host of a session asks it of the program it compiles:
 ;;; where its text is, and how long it is.
-(defn refusal-address-of-program :cc (cc/C) [] (-> (ptr u8))
+(defn refusal-address-of-program :cc (cc/NativeCc::C) [] (-> (ptr u8))
   (data (refusal)))
 
-(defn refusal-length-of-program :cc (cc/C) [] (-> i64)
+(defn refusal-length-of-program :cc (cc/NativeCc::C) [] (-> i64)
   (len (refusal)))
 
 ;;; Before an edit is submitted: the refusal of the last one is not this one's.
@@ -3619,7 +3623,7 @@
   (let [g (gate)
         (mut found) false]
     (lock-gate! g)
-    (for [i 0 (len (.members g))]
+    (for [i (range 0 (len (.members g)))]
       (let [m (get (.members g) i)]
         (when (and (not (load found))
                    (.parked m)
@@ -3627,7 +3631,7 @@
                       (.pause m))
                    (let [(mut named) false
                          (mut from) 0]
-                     (for [k 0 (+ (len names) 1)]
+                     (for [k (range 0 (+ (len names) 1))]
                        (when (or (= k (len names)) (= (get names k) 10))
                          (when (= (sub names (load from) k) (.awaited m)) (set! named true) 0)
                          (set! from (+ k 1))
@@ -3644,7 +3648,7 @@
     (unlock-gate! g)
     (load found)))
 
-(defn forget-refusal-of-program :cc (cc/C) [] (-> i64)
+(defn forget-refusal-of-program :cc (cc/NativeCc::C) [] (-> i64)
   (forget-refusal!))
 
 ;;; The walk is at the global NAME.
@@ -3688,7 +3692,7 @@
 
 ;;; Where the byte at OFFSET of a value as it was is, for a value only a pointer
 ;;; to the whole of it can be placed in: its start, or nowhere.
-(defn whole-only :cc (cc/C) [(offset i64) (whole i64)] (-> i64)
+(defn whole-only :cc (cc/NativeCc::C) [(offset i64) (whole i64)] (-> i64)
   (if (= offset 0) 0 -1))
 
 ;;; The value at FROM, SIZE bytes, may be built again where only the edit's
@@ -3718,7 +3722,7 @@
 (defn built-at! [(from (ptr u8)) (to (ptr u8))] (-> i64)
   (let [w (walk)]
     (when (> (len (.spans w)) 0)
-      (for [i 0 (len (.spans w))]
+      (for [i (range 0 (len (.spans w)))]
         (let [s (primitive/index (.data (.spans w)) i)]
           (when (and (= (.from s) (primitive/cast i64 from)) (= (.to s) 0))
             (set! (.to s) (primitive/cast i64 to))
@@ -3731,14 +3735,14 @@
 (defn surveyed? [(cell (ptr u8))] (-> bool)
   (let [w (walk)
         (mut found) false]
-    (for [i 0 (len (.spans w))]
+    (for [i (range 0 (len (.spans w)))]
       (when (= (.to (get (.spans w) i)) (primitive/cast i64 cell)) (set! found true) 0))
     (load found)))
 
 ;;; The span the address P is in, or -1.
 (defn span-of [(w (ptr Walk)) (p i64)] (-> i64)
   (let [(mut at) -1]
-    (for [i 0 (len (.spans w))]
+    (for [i (range 0 (len (.spans w)))]
       (let [s (get (.spans w) i)]
         (when (and (< (load at) 0) (>= p (.from s)) (< p (+ (.from s) (.size s))))
           (set! at i)
@@ -3774,7 +3778,7 @@
                     (= now -1) (Removed)
                     :else (Misplaced)))
         0))
-    (for [k 0 (len (.spans w))]
+    (for [k (range 0 (len (.spans w)))]
       (let [s (get (.spans w) k)]
         (when (and (= p (+ (.from s) (.size s))) (= (.ends s) tag) (> (.now-size s) 0))
           (set! past k)
@@ -3829,7 +3833,7 @@
           ; a map whose keys the edit lays out anew, behind this pointer,
           ; which a migration of the edit is to build again: looked at once
           ; the migrations have run, wherever the pointer points then
-          (for [k 0 (len (.keyed w))]
+          (for [k (range 0 (len (.keyed w)))]
             (let [kd (get (.keyed w) k)]
               (when (= (.tag kd) (tag-of [T]))
                 (key-check! w (.map kd)
@@ -3851,7 +3855,7 @@
 ;;; ROOT, a global, holds a pointer the rewrite made point elsewhere.
 (defn repointed! [(w (ptr Walk)) (root String)] (-> i64)
   (let [(mut said) false]
-    (for [i 0 (len (.repointed w))]
+    (for [i (range 0 (len (.repointed w)))]
       (when (= (get (.repointed w) i) root) (set! said true) 0))
     (unless (or said (= (len root) 0))
       (push! (field w repointed) root)
@@ -3887,7 +3891,7 @@
 (defn keys-later! [(at (ptr u8)) (tag i64)] (-> i64)
   (let [w (walk)]
     (when (= (.mode w) 2)
-      (for [k 0 (len (.keyed w))]
+      (for [k (range 0 (len (.keyed w)))]
         (let [kd (get (.keyed w) k)]
           (when (and (= (.tag kd) tag) (= (.depth kd) 0))
             (key-check! w (.map kd) at (primitive/cast (ptr u8) 0) 0)
@@ -3909,7 +3913,7 @@
                             (HashMap (slice u8) i64)
                             (HashMap::new [(slice u8) i64] (alloc/malloc-allocator)))
                 (primitive/cast (ptr (HashMap (slice u8) i64)) into))]
-    (for [i 0 (.cap m)]
+    (for [i (range 0 (.cap m))]
       (let [e (primitive/index (.slots m) i)]
         (when (= (primitive/load (primitive/field e state)) 1)
           (let [key (bytes-at (primitive/field e key))]
@@ -3925,7 +3929,7 @@
 ;;; SET, a set `keys-snapshot` made, given back.
 (defn keys-drop [(set (ptr u8))] (-> i64)
   (let [s (primitive/cast (ptr (HashMap (slice u8) i64)) set)]
-    (for [i 0 (.cap s)]
+    (for [i (range 0 (.cap s))]
       (let [e (primitive/index (.slots s) i)]
         (when (= (primitive/load (primitive/field e state)) 1)
           (alloc/free (alloc/malloc-allocator) (primitive/load (primitive/field e key)))
@@ -3943,7 +3947,7 @@
         set (primitive/cast (ptr (HashMap (slice u8) i64)) snapshot)
         slot (primitive/alloc-stack K)
         (mut stale) 0]
-    (for [i 0 (.cap m)]
+    (for [i (range 0 (.cap m))]
       (let [e (primitive/index (.slots m) i)]
         (when (= (primitive/load (primitive/field e state)) 1)
           (let [; where it lies in the map, which keeps it: no copy of it is made
@@ -3972,7 +3976,7 @@
         (mut seen) (HashMap::new [i64 i64] (alloc/malloc-allocator))]
     (free! (field k told))
     (set! (.told k) (StringBuilder::new (alloc/malloc-allocator)))
-    (for [i 0 (len (.each k))]
+    (for [i (range 0 (len (.each k)))]
       (let [c (get (.each k) i)
             km (get (.keyed-maps w) (.map c))
             at (if (= (primitive/cast i64 (.slot c)) 0)
@@ -4023,7 +4027,7 @@
           (when (> (len (.told w)) 0) (String::free! a (.told w)) 0)
           ; the records go inside the report's list, after its own
           (push-str! (mut out) (sub report 0 (- (len report) 1)))
-          (for [i 0 (len (.repointed w))]
+          (for [i (range 0 (len (.repointed w)))]
             (push-str! (mut out) (if (= (len report) 2) "(repointed " " (repointed "))
             (push-str! (mut out) (get (.repointed w) i))
             (push-str! (mut out) ")"))
@@ -4063,7 +4067,7 @@
                (do
                ; a map whose keys are laid out anew, which the walk does not
                ; reach: refused as one it reaches is, unless the edit says how
-               (for [k 0 (len (.keyed w))]
+               (for [k (range 0 (len (.keyed w)))]
                  (let [kd (get (.keyed w) k)
                        km (get (.keyed-maps w) (.map kd))
                        map (through (primitive/cast (ptr u8) (.at f)) (.depth kd))]
@@ -4073,7 +4077,7 @@
                               (> (primitive/call-ptr (.count km) map) 0)
                               (not (and (.answered w) (reached? w (.root f))))
                               (let [(mut said) false]
-                                (for [u 0 (len (.unreached w))]
+                                (for [u (range 0 (len (.unreached w)))]
                                   (when (= (get (.unreached w) u) (.key km)) (set! said true) 0))
                                 (not (load said))))
                      (if (= (.depth kd) 0)
@@ -4098,7 +4102,7 @@
                (when (and (.changes f)
                           (not (.answered w))
                           (let [(mut said) false]
-                            (for [k 0 (len (.unreached w))]
+                            (for [k (range 0 (len (.unreached w)))]
                               (when (= (get (.unreached w) k) (.tag f)) (set! said true) 0))
                             (not (load said))))
                  (push-str! (mut b) "a pointer to ")
@@ -4120,11 +4124,11 @@
 
 ;;; Where the byte at OFFSET of a T as it was is in a T as it is; WHOLE is the
 ;;; tag of what the pointer to it points at (`moved-offset`).
-(defn shift-of :cc (cc/C) [(T Repoint)] [(offset i64) (whole i64)] (-> i64)
+(defn shift-of :cc (cc/NativeCc::C) [(T Repoint)] [(offset i64) (whole i64)] (-> i64)
   (moved-offset (Of [T]) offset whole))
 
 ;;; `shift-of`, for storage of Ts one after another, as a list keeps them.
-(defn element-shift :cc (cc/C) [(T Repoint)] [(offset i64) (whole i64)] (-> i64)
+(defn element-shift :cc (cc/NativeCc::C) [(T Repoint)] [(offset i64) (whole i64)] (-> i64)
   (let [slot (primitive/alloc-stack T)
         old (was-size slot)
         new (primitive/cast i64 (primitive/sizeof T))
@@ -4202,7 +4206,7 @@
   (and (reshapes? (primitive/alloc-stack T))
        (let [w (walk)
              (mut said) false]
-         (for [k 0 (len (.unreached w))]
+         (for [k (range 0 (len (.unreached w)))]
            (when (= (get (.unreached w) k) (tag-of [T])) (set! said true) 0))
          (not (load said)))))
 
@@ -4236,14 +4240,14 @@
         looks (primitive/code-list-new)
         result (primitive/fresh-identifier "R")
         at (primitive/fresh-identifier "at")]
-    (for [i 0 n]
+    (for [i (range 0 n)]
       (let [p (primitive/fresh-identifier "A")]
         (primitive/code-list-push! bounds `(~p Reshape Repoint))
         (primitive/code-list-push! parameters p)
         (primitive/code-list-push! looks `(passed-anew? [~p]))
         (primitive/code-list-push! looks `(function-value! ~at (named (Of [~p]))))
         0))
-    (let [type `(fnptr (cc/C) [~@(primitive/code-list-done parameters)] ~result)
+    (let [type `(fnptr (cc/NativeCc::C) [~@(primitive/code-list-done parameters)] ~result)
           looked (primitive/code-list-done looks)]
       `(impl [~@(primitive/code-list-done bounds) (~result Reshape Repoint)] Repoint ~type
          (repoint! [(of (Of ~type)) (~at (ptr u8))] (-> i64)
@@ -4261,7 +4265,7 @@
 ;;; is (`Repoint T`).
 (defn function-impls [] (-> Code)
   (let [out (primitive/code-list-new)]
-    (for [n 0 17] (primitive/code-list-push! out (function-impl n)))
+    (for [n (range 0 17)] (primitive/code-list-push! out (function-impl n)))
     `(do ~@(primitive/code-list-done out))))
 
 (function-impls)
@@ -4270,12 +4274,12 @@
 ;;; it was.
 (impl [(T Repoint) (const N i64)] Repoint (array T N)
   (repoint! [(of (Of (array T N))) (at (ptr u8))] (-> i64)
-    (for [i 0 N]
+    (for [i (range 0 N)]
       (repoint! (Of [T]) (primitive/index at (* i (primitive/cast i64 (primitive/sizeof T))))))
     0)
   (repoint-was! [(of (Of (array T N))) (was (ptr u8))] (-> i64)
     (let [step (was-size (primitive/alloc-stack T))]
-      (for [i 0 N]
+      (for [i (range 0 N)]
         (repoint-was! (Of [T]) (primitive/index was (* i step))))
       0))
   (moved-offset [(of (Of (array T N))) (offset i64) (whole i64)] (-> i64)
@@ -4290,14 +4294,14 @@
 (impl [(T Repoint)] Repoint (ArrayList T)
   (repoint! [(of (Of (ArrayList T))) (at (ptr u8))] (-> i64)
     (let [l (primitive/load (primitive/cast (ptr (ArrayList T)) at))]
-      (for [i 0 (.len l)]
+      (for [i (range 0 (.len l))]
         (repoint! (Of [T]) (primitive/cast (ptr u8) (primitive/index (.data l) i))))
       0))
   (repoint-was! [(of (Of (ArrayList T))) (was (ptr u8))] (-> i64)
     (let [held (primitive/load (primitive/cast (ptr (ArrayList u8)) was))
           step (was-size (primitive/alloc-stack T))]
       (spans-elements! [T] (.data held) (.cap held))
-      (for [i 0 (.len held)]
+      (for [i (range 0 (.len held))]
         (repoint-was! (Of [T]) (primitive/index (.data held) (* i step))))
       0))
   (moved-offset [(of (Of (ArrayList T))) (offset i64) (whole i64)] (-> i64)
@@ -4320,7 +4324,7 @@
                some
                (not (.answered w))
                (let [(mut said) false]
-                 (for [k 0 (len (.unreached w))]
+                 (for [k (range 0 (len (.unreached w)))]
                    (when (= (get (.unreached w) k) (tag-of [T])) (set! said true) 0))
                  (not (load said))))
       (let [(mut b) (StringBuilder::new (alloc/malloc-allocator))]
@@ -4349,7 +4353,7 @@
                (> (primitive/load (primitive/cast (ptr i64) count-at)) 0)
                (not (and (.answered w) (reached? w (.root w))))
                (let [(mut said) false]
-                 (for [k 0 (len (.unreached w))]
+                 (for [k (range 0 (len (.unreached w)))]
                    (when (= (get (.unreached w) k) (tag-of [T])) (set! said true) 0))
                  (not (load said))))
       (let [(mut b) (StringBuilder::new (alloc/malloc-allocator))]
@@ -4379,7 +4383,7 @@
 (defn empty-later! [M] [(at (ptr u8))] (-> i64)
   (let [w (walk)]
     (when (= (.mode w) 1)
-      (for [k 0 (len (.keyed w))]
+      (for [k (range 0 (len (.keyed w)))]
         (let [kd (get (.keyed w) k)]
           (when (and (= (.tag kd) (tag-of [M])) (= (.depth kd) 0)) (empty-found! w (.map kd) at) 0)))
       0)
@@ -4396,7 +4400,7 @@
 ;;; The edit is to land: each empty map the survey found is one of its keys as
 ;;; they are now, before anything is built again, or put into one by a migration.
 (defn empties-again! [(w (ptr Walk))] (-> i64)
-  (for [i 0 (len (.empties w))]
+  (for [i (range 0 (len (.empties w)))]
     (let [e (get (.empties w) i)]
       (primitive/call-ptr (.again (get (.keyed-maps w) (.map e))) (.at e))))
   (clear! (field w empties))
@@ -4423,7 +4427,7 @@
 ;;; Where a value of the type whose tag is WHOLE, at OFFSET of a map's entries
 ;;; as they were, `(Entry K V0)` one after another, is in its entries as they
 ;;; are, `(Entry K V)`: an entry is built again where it was (`rebuild-map!`).
-(defn entry-shift :cc (cc/C) [K (V Repoint) V0] [(offset i64) (whole i64)] (-> i64)
+(defn entry-shift :cc (cc/NativeCc::C) [K (V Repoint) V0] [(offset i64) (whole i64)] (-> i64)
   (let [old-size (primitive/cast i64 (primitive/sizeof (Entry K V0)))
         new-size (primitive/cast i64 (primitive/sizeof (Entry K V)))
         i (/ offset old-size)
@@ -4447,7 +4451,7 @@
 (defn repoint-map! [K (V Repoint)] [(at (ptr u8))] (-> i64)
   (let [m (primitive/load (primitive/cast (ptr (HashMap K V)) at))
         w (walk)]
-    (for [i 0 (.cap m)]
+    (for [i (range 0 (.cap m))]
       (let [e (primitive/index (.slots m) i)]
         (when (= (primitive/load (primitive/field e state)) 1)
           (set! (.keys w) (+ (.keys w) 1))
@@ -4474,7 +4478,7 @@
                    :now-size 0
                    :ends 0))
       0)
-    (for [i 0 (.cap m)]
+    (for [i (range 0 (.cap m))]
       (let [e (primitive/index (.slots m) i)]
         (when (= (primitive/load (primitive/field e state)) 1)
           (set! (.keys w) (+ (.keys w) 1))
@@ -4565,7 +4569,7 @@
    ; compiles the functions of a module whose keys are given, one to a line: each
    ; is where its bytes are and how many. With a cell and a thunk, only when the
    ; cell still holds the thunk
-   (realizer (fnptr (cc/C) [(ptr u8) i64 (ptr u8) i64 (ptr (ptr i8)) (ptr i8)] i64))
+   (realizer (fnptr (cc/NativeCc::C) [(ptr u8) i64 (ptr u8) i64 (ptr (ptr i8)) (ptr i8)] i64))
    (set bool)
    ; what cannot wait for the compiler, the compiler's own thread or a landing
    ; edit, has one to call: the queue is to be compiled first (`compile-first?`)
@@ -4582,14 +4586,14 @@
 
 ;;; Take the entry AT out of QUEUE; the ones after it move up.
 (defn drop-at! [(queue (ptr (ArrayList Deferred))) (at i64)] (-> i64)
-  (for [i at (- (len (load queue)) 1)]
+  (for [i (range at (- (len (load queue)) 1))]
     (set! queue i (get (load queue) (+ i 1))))
   (pop! queue)
   0)
 
 ;;; F compiles what is left for later. Called once, as the program begins to
 ;;; serve edits, before any can arrive.
-(defn set-realizer! [(f (fnptr (cc/C) [(ptr u8) i64 (ptr u8) i64 (ptr (ptr i8)) (ptr i8)] i64))]
+(defn set-realizer! [(f (fnptr (cc/NativeCc::C) [(ptr u8) i64 (ptr u8) i64 (ptr (ptr i8)) (ptr i8)] i64))]
   (-> i64)
   (let [l (later)]
     (unless (.set l)
@@ -4614,7 +4618,7 @@
       (panic "live: a function was left to be compiled later, and this program has no compiler: it does not serve edits"))
     (lock-later! l)
     (let [(mut had) false]
-      (for [i 0 (len (.queue l))]
+      (for [i (range 0 (len (.queue l)))]
         (let [d (get (.queue l) i)]
           (when (and (= (.module d) module) (= (.key d) key)) (set! had true) 0)))
       (unless (load had)

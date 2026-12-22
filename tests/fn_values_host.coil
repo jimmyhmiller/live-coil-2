@@ -2,7 +2,7 @@
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.primitive" :as primitive)
 (import "coil.slice" :use *)
-(import "coil.str" :use *)
+(import "coil.string" :use *)
 (import "coil.jit" :as jit)
 
 ; Function values, generic functions, struct parameters, named calls, deletion,
@@ -35,7 +35,7 @@
        (defn pick [T] [(a T) (b T)] (-> T) a)
        (defn use-pick [] (-> i64) (pick 1 2))
        (defn score [(x i64)] (-> i64) (+ x 1))
-       (defn* saved [] (-> (ptr (fnptr (cc/C) [i64] i64))) (primitive/alloc-static (fnptr (cc/C) [i64] i64)))
+       (defn* saved [] (-> (ptr (fnptr (cc/NativeCc::C) [i64] i64))) (primitive/alloc-static (fnptr (cc/NativeCc::C) [i64] i64)))
        (defn* save [] (-> i64) (primitive/store! (saved) (primitive/fnptr-of score)) 0)
        (defn* call-saved [(x i64)] (-> i64) (primitive/call-ptr (primitive/load (saved)) x))")
                0))
@@ -69,7 +69,7 @@
 
     ; deleting a function pauses what calls it, and says so
     (assert (= (edit (mut s) "(module app) (live/delete pick)") 0))
-    (assert (starts-with (report (mut s)) "((deleted pick) (paused use-pick "))
+    (assert (starts-with? (report (mut s)) "((deleted pick) (paused use-pick "))
     (value (mut s) "(pick 1 2)")
     (assert (match (find (jit/jit-diagnostic (mut s)) "call to undefined function 'pick'")
               (Some [_] true)

@@ -16,8 +16,6 @@
 
 (export Reply
         Asked
-        Answered
-        Unreachable
         ask
         ask-with-integers
         port-near)
@@ -51,7 +49,7 @@
 ;;; Whether the byte string X sorts before Y.
 (defn before? [(x String) (y String)] (-> bool)
   (block :order
-    (for [i 0 (if (< (len x) (len y)) (len x) (len y))]
+    (for [i (range 0 (if (< (len x) (len y)) (len x) (len y)))]
       (let [p (cast i64 (get x i))
             q (cast i64 (get y i))]
         (when (!= p q) (break :order (< p q)))))
@@ -252,14 +250,14 @@
                                       (= took 0) (break)
                                       :else
                                         (let [(mut done) false]
-                                          (for [i 0 (len (.status m))]
+                                          (for [i (range 0 (len (.status m)))]
                                             (when (= (get (.status m) i) "done") (set! done true) 0))
                                           (when (and (= (.id m) id) (> (len (.err m)) 0) (not (load done)))
                                             (push-str! (mut notes) (.err m))
                                             0)
                                           (when (and (= (.id m) id) (load done))
                                             (let [(mut status) (ArrayList::new [String] a)]
-                                              (for [i 0 (len (.status m))]
+                                              (for [i (range 0 (len (.status m)))]
                                                 (push! (mut status) (copy a (get (.status m) i))))
                                               (break :answer
                                                      (Answered (Reply :value (copy a (.value m))
@@ -309,7 +307,7 @@
       ; the directory above
       (let [text (load at)
             (mut slash) -1]
-        (for [i 0 (len text)]
+        (for [i (range 0 (len text))]
           (when (= (cast i64 (get text i)) 47) (set! slash i) 0))
         (when (<= (load slash) 0) (break))
         (set! at (sub text 0 (load slash)))))

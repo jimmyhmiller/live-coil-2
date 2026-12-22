@@ -4,7 +4,7 @@
 (import "coil.primitive" :as primitive)
 (import "coil.alloc" :as alloc)
 (import "coil.slice" :use *)
-(import "coil.str" :use *)
+(import "coil.string" :use *)
 (import "coil.control" :use *)
 (import "coil.socket" :as socket)
 
@@ -13,7 +13,7 @@
 ;;; What the program answered: ACCEPTED with what the edit did, or not with why.
 (defstruct Answer [(accepted bool) (text (slice u8))])
 
-(defn bytes! [(out (ptr StrBuf)) (s (slice u8))] (-> i64)
+(defn bytes! [(out (ptr StringBuilder)) (s (slice u8))] (-> i64)
   (push-i64! out (len s))
   (push-str! out ":")
   (push-str! out s)
@@ -98,7 +98,7 @@
 (defn evaluate [(port i64) (ns (slice u8)) (code (slice u8))] (-> Answer)
   (let [a (alloc/malloc-allocator)
         (mut connection) (primitive/zeroed socket/TcpConnection)
-        (mut request) (StrBuf::new a)]
+        (mut request) (StringBuilder::new a)]
     (push-str! (mut request) "d4:code")
     (bytes! (mut request) code)
     (push-str! (mut request) "2:id1:12:ns")
@@ -148,6 +148,6 @@
                     :else (Answer :accepted true :text (copy a value)))))))))
 
 (defn copy [(a (dyn alloc/Allocator)) (text (slice u8))] (-> (slice u8))
-  (let [(mut out) (StrBuf::new a)]
+  (let [(mut out) (StringBuilder::new a)]
     (push-str! (mut out) text)
     (finish! (mut out))))

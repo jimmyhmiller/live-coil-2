@@ -11,9 +11,10 @@
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.hashmap" :use *)
 (defstruct Point [(x i64) (y i64)])
+(derive Eq Hash Point)
 (def m (Var :cell (primitive/alloc-static (HashMap Point i64))))
-(defn fill [] (-> i64) (primitive/store! (.cell m) (HashMap::new-scalar [Point i64] (malloc-allocator))) (for [i 0 10] (set! (.cell m) (Point :x i :y (* 10 i)) i)) 0)
-(defn found [] (-> i64) (let [(mut t) 0] (for [i 0 10] (match (get (primitive/load (.cell m)) (Point :x i :y (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
+(defn fill [] (-> i64) (primitive/store! (.cell m) (HashMap::new [Point i64] (malloc-allocator))) (for [i (range 0 10)] (set! (.cell m) (Point :x i :y (* 10 i)) i)) 0)
+(defn found [] (-> i64) (let [(mut t) 0] (for [i (range 0 10)] (match (get (primitive/load (.cell m)) (Point :x i :y (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
 (defn size [] (-> i64) (len (primitive/load (.cell m))))
 ;;@ expect (fill) = 0
 ;;@ expect (found) = 55
@@ -32,9 +33,10 @@
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.hashmap" :use *)
 (defstruct Point [(x i64) (y i64)])
+(derive Eq Hash Point)
 (def m (Var :cell (primitive/alloc-static (HashMap Point i64))))
-(defn fill [] (-> i64) (primitive/store! (.cell m) (HashMap::new-scalar [Point i64] (malloc-allocator))) (for [i 0 10] (set! (.cell m) (Point :x i :y (* 10 i)) i)) 0)
-(defn found [] (-> i64) (let [(mut t) 0] (for [i 0 10] (match (get (primitive/load (.cell m)) (Point :x i :y (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
+(defn fill [] (-> i64) (primitive/store! (.cell m) (HashMap::new [Point i64] (malloc-allocator))) (for [i (range 0 10)] (set! (.cell m) (Point :x i :y (* 10 i)) i)) 0)
+(defn found [] (-> i64) (let [(mut t) 0] (for [i (range 0 10)] (match (get (primitive/load (.cell m)) (Point :x i :y (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
 (defn size [] (-> i64) (len (primitive/load (.cell m))))
 ;;@ expect (fill) = 0
 ;;@ expect (found) = 55
@@ -52,9 +54,10 @@
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.hashmap" :use *)
 (defstruct Point [(x i64) (y i64)])
+(derive Eq Hash Point)
 (def m (Var :cell (primitive/alloc-static (HashMap Point i64))))
-(defn fill [] (-> i64) (primitive/store! (.cell m) (HashMap::new-scalar [Point i64] (malloc-allocator))) (for [i 0 10] (set! (.cell m) (Point :x i :y (* 10 i)) i)) 0)
-(defn found [] (-> i64) (let [(mut t) 0] (for [i 0 10] (match (get (primitive/load (.cell m)) (Point :x i :y (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
+(defn fill [] (-> i64) (primitive/store! (.cell m) (HashMap::new [Point i64] (malloc-allocator))) (for [i (range 0 10)] (set! (.cell m) (Point :x i :y (* 10 i)) i)) 0)
+(defn found [] (-> i64) (let [(mut t) 0] (for [i (range 0 10)] (match (get (primitive/load (.cell m)) (Point :x i :y (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
 (defn size [] (-> i64) (len (primitive/load (.cell m))))
 ;;@ expect (fill) = 0
 ;;@ expect (found) = 55
@@ -72,10 +75,11 @@
 (import "coil.alloc" :use [malloc-allocator])
 (import "coil.hashmap" :use *)
 (defstruct Point [(x i64) (y i64)])
+(derive Eq Hash Point)
 (defstruct Index [(n i64) (m (HashMap Point i64))])
 (def ix (Var :cell (primitive/alloc-static Index)))
-(defn fill [] (-> i64) (set! (.. (.cell ix) m) (HashMap::new-scalar [Point i64] (malloc-allocator))) (for [i 0 10] (set! (mut (.. (.cell ix) m)) (Point :x i :y (* 10 i)) i)) 0)
-(defn found [] (-> i64) (let [(mut t) 0] (for [i 0 10] (match (get (.. (.cell ix) m) (Point :x i :y (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
+(defn fill [] (-> i64) (set! (.. (.cell ix) m) (HashMap::new [Point i64] (malloc-allocator))) (for [i (range 0 10)] (set! (mut (.. (.cell ix) m)) (Point :x i :y (* 10 i)) i)) 0)
+(defn found [] (-> i64) (let [(mut t) 0] (for [i (range 0 10)] (match (get (.. (.cell ix) m) (Point :x i :y (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
 ;;@ expect (fill) = 0
 ;;@ expect (found) = 55
 ;;@ edit
@@ -92,10 +96,11 @@
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.hashmap" :use *)
 (defstruct Point [(x i64) (y i64)])
+(derive Eq Hash Point)
 (def mp (Var :cell (primitive/alloc-static (ptr (HashMap Point i64)))))
 (defn fresh [] (-> (ptr (HashMap Point i64)))
-  (let [m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new-scalar [Point i64] (malloc-allocator)))]
-    (for [i 0 10] (set! m (Point :x i :y (* 10 i)) i))
+  (let [m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new [Point i64] (malloc-allocator)))]
+    (for [i (range 0 10)] (set! m (Point :x i :y (* 10 i)) i))
     m))
 (defn fill [] (-> i64) (primitive/store! (.cell mp) (fresh)) 0)
 (defn refill [] (-> i64)
@@ -106,11 +111,11 @@
     0))
 (defn rehash [] (-> i64)
   (let [old (primitive/load (.cell mp))
-        m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new-scalar [Point i64] (malloc-allocator)))]
+        m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new [Point i64] (malloc-allocator)))]
     (for-entries [k v old] (set! m (load k) (load v)))
     (primitive/store! (.cell mp) m)
     0))
-(defn found [] (-> i64) (let [(mut t) 0] (for [i 0 10] (match (get (primitive/load (.cell mp)) (Point :x i :y (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
+(defn found [] (-> i64) (let [(mut t) 0] (for [i (range 0 10)] (match (get (primitive/load (.cell mp)) (Point :x i :y (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
 (defn size [] (-> i64) (len (primitive/load (.cell mp))))
 ;;@ expect (fill) = 0
 ;;@ expect (found) = 55
@@ -127,10 +132,11 @@
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.hashmap" :use *)
 (defstruct Point [(x i64) (y i64)])
+(derive Eq Hash Point)
 (def mp (Var :cell (primitive/alloc-static (ptr (HashMap Point i64)))))
 (defn fresh [] (-> (ptr (HashMap Point i64)))
-  (let [m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new-scalar [Point i64] (malloc-allocator)))]
-    (for [i 0 10] (set! m (Point :x i :y (* 10 i)) i))
+  (let [m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new [Point i64] (malloc-allocator)))]
+    (for [i (range 0 10)] (set! m (Point :x i :y (* 10 i)) i))
     m))
 (defn fill [] (-> i64) (primitive/store! (.cell mp) (fresh)) 0)
 (defn refill [] (-> i64)
@@ -141,11 +147,11 @@
     0))
 (defn rehash [] (-> i64)
   (let [old (primitive/load (.cell mp))
-        m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new-scalar [Point i64] (malloc-allocator)))]
+        m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new [Point i64] (malloc-allocator)))]
     (for-entries [k v old] (set! m (load k) (load v)))
     (primitive/store! (.cell mp) m)
     0))
-(defn found [] (-> i64) (let [(mut t) 0] (for [i 0 10] (match (get (primitive/load (.cell mp)) (Point :x i :y (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
+(defn found [] (-> i64) (let [(mut t) 0] (for [i (range 0 10)] (match (get (primitive/load (.cell mp)) (Point :x i :y (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
 (defn size [] (-> i64) (len (primitive/load (.cell mp))))
 ;;@ expect (fill) = 0
 ;;@ expect (found) = 55
@@ -163,10 +169,11 @@
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.hashmap" :use *)
 (defstruct Point [(x i64) (y i64)])
+(derive Eq Hash Point)
 (def mp (Var :cell (primitive/alloc-static (ptr (HashMap Point i64)))))
 (defn fresh [] (-> (ptr (HashMap Point i64)))
-  (let [m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new-scalar [Point i64] (malloc-allocator)))]
-    (for [i 0 10] (set! m (Point :x i :y (* 10 i)) i))
+  (let [m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new [Point i64] (malloc-allocator)))]
+    (for [i (range 0 10)] (set! m (Point :x i :y (* 10 i)) i))
     m))
 (defn fill [] (-> i64) (primitive/store! (.cell mp) (fresh)) 0)
 (defn refill [] (-> i64)
@@ -177,11 +184,11 @@
     0))
 (defn rehash [] (-> i64)
   (let [old (primitive/load (.cell mp))
-        m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new-scalar [Point i64] (malloc-allocator)))]
+        m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new [Point i64] (malloc-allocator)))]
     (for-entries [k v old] (set! m (load k) (load v)))
     (primitive/store! (.cell mp) m)
     0))
-(defn found [] (-> i64) (let [(mut t) 0] (for [i 0 10] (match (get (primitive/load (.cell mp)) (Point :x i :y (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
+(defn found [] (-> i64) (let [(mut t) 0] (for [i (range 0 10)] (match (get (primitive/load (.cell mp)) (Point :x i :y (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
 (defn size [] (-> i64) (len (primitive/load (.cell mp))))
 ;;@ expect (fill) = 0
 ;;@ expect (found) = 55
@@ -199,10 +206,11 @@
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.hashmap" :use *)
 (defstruct Point [(x i64) (y i64)])
+(derive Eq Hash Point)
 (def mp (Var :cell (primitive/alloc-static (ptr (HashMap Point i64)))))
 (defn fresh [] (-> (ptr (HashMap Point i64)))
-  (let [m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new-scalar [Point i64] (malloc-allocator)))]
-    (for [i 0 10] (set! m (Point :x i :y (* 10 i)) i))
+  (let [m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new [Point i64] (malloc-allocator)))]
+    (for [i (range 0 10)] (set! m (Point :x i :y (* 10 i)) i))
     m))
 (defn fill [] (-> i64) (primitive/store! (.cell mp) (fresh)) 0)
 (defn refill [] (-> i64)
@@ -213,11 +221,11 @@
     0))
 (defn rehash [] (-> i64)
   (let [old (primitive/load (.cell mp))
-        m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new-scalar [Point i64] (malloc-allocator)))]
+        m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new [Point i64] (malloc-allocator)))]
     (for-entries [k v old] (set! m (load k) (load v)))
     (primitive/store! (.cell mp) m)
     0))
-(defn found [] (-> i64) (let [(mut t) 0] (for [i 0 10] (match (get (primitive/load (.cell mp)) (Point :x i :y (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
+(defn found [] (-> i64) (let [(mut t) 0] (for [i (range 0 10)] (match (get (primitive/load (.cell mp)) (Point :x i :y (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
 (defn size [] (-> i64) (len (primitive/load (.cell mp))))
 ;;@ expect (fill) = 0
 ;;@ expect (found) = 55
@@ -236,14 +244,15 @@
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.hashmap" :use *)
 (defstruct Point [(x i64) (y i64)])
+(derive Eq Hash Point)
 (def pp (Var :cell (primitive/alloc-static (ptr (ptr (HashMap Point i64))))))
 (defn fill [] (-> i64)
-  (let [m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new-scalar [Point i64] (malloc-allocator)))
+  (let [m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new [Point i64] (malloc-allocator)))
         p (alloc/box! (malloc-allocator) (ptr (HashMap Point i64)) m)]
-    (for [i 0 10] (set! m (Point :x i :y (* 10 i)) i))
+    (for [i (range 0 10)] (set! m (Point :x i :y (* 10 i)) i))
     (primitive/store! (.cell pp) p)
     0))
-(defn found [] (-> i64) (let [(mut t) 0] (for [i 0 10] (match (get (primitive/load (primitive/load (.cell pp))) (Point :x i :y (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
+(defn found [] (-> i64) (let [(mut t) 0] (for [i (range 0 10)] (match (get (primitive/load (primitive/load (.cell pp))) (Point :x i :y (* 10 i))) (Some [v] (set! t (+ (load t) v 1))) (None [] 0))) (load t)))
 ;;@ expect (fill) = 0
 ;;@ expect (found) = 55
 ;;@ reject to a map whose keys are of app.Point, which the edit lays out anew, in memory live does not build again
@@ -259,11 +268,12 @@
 (import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.hashmap" :use *)
 (defstruct Point [(x i64) (y i64)])
+(derive Eq Hash Point)
 (def mp (Var :cell (primitive/alloc-static (ptr (HashMap Point i64)))))
 (def mp2 (Var :cell (primitive/alloc-static (ptr (HashMap Point i64)))))
 (defn fresh [(base i64)] (-> (ptr (HashMap Point i64)))
-  (let [m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new-scalar [Point i64] (malloc-allocator)))]
-    (for [i 0 10] (set! m (Point :x (+ base i) :y (* 10 (+ base i))) i))
+  (let [m (alloc/box! (malloc-allocator) (HashMap Point i64) (HashMap::new [Point i64] (malloc-allocator)))]
+    (for [i (range 0 10)] (set! m (Point :x (+ base i) :y (* 10 (+ base i))) i))
     m))
 (defn fill [] (-> i64) (primitive/store! (.cell mp) (fresh 0)) (primitive/store! (.cell mp2) (fresh 100)) 0)
 (defn swap [] (-> i64) (primitive/store! (.cell mp) (primitive/load (.cell mp2))) (primitive/store! (.cell mp2) (fresh 100)) 0)
@@ -283,10 +293,11 @@
 (import "coil.hashmap" :use *)
 (def drops (var-static i64 0))
 (defstruct Point [(x i64) (y i64)])
+(derive Eq Hash Point)
 (impl Drop Point (drop [(self (mut Point))] (-> void) (set drops (+ (get drops) 1))))
 (def m (Var :cell (primitive/alloc-static (HashMap Point i64))))
-(defn fill [] (-> i64) (primitive/store! (.cell m) (HashMap::new-scalar [Point i64] (malloc-allocator))) (for [i 0 10] (set! (.cell m) (Point :x i :y (* 10 i)) i)) 0)
-(defn found [] (-> i64) (let [(mut t) 0] (for [i 0 10] (match (get-ptr (.cell m) (Point :x i :y (* 10 i))) (Some [p] (set! t (+ (load t) (primitive/load p) 1))) (None [] 0))) (load t)))
+(defn fill [] (-> i64) (primitive/store! (.cell m) (HashMap::new [Point i64] (malloc-allocator))) (for [i (range 0 10)] (set! (.cell m) (Point :x i :y (* 10 i)) i)) 0)
+(defn found [] (-> i64) (let [(mut t) 0] (for [i (range 0 10)] (match (get-ptr (.cell m) (Point :x i :y (* 10 i))) (Some [p] (set! t (+ (load t) (primitive/load p) 1))) (None [] 0))) (load t)))
 (defn size [] (-> i64) (len (.cell m)))
 (defn gone [] (-> i64) (get drops))
 ;;@ expect (fill) = 0
@@ -308,10 +319,11 @@
 (import "coil.hashmap" :use *)
 (def drops (var-static i64 0))
 (defstruct Point [(x i64) (y i64)])
+(derive Eq Hash Point)
 (impl Drop Point (drop [(self (mut Point))] (-> void) (set drops (+ (get drops) 1))))
 (def m (Var :cell (primitive/alloc-static (HashMap Point i64))))
-(defn fill [] (-> i64) (primitive/store! (.cell m) (HashMap::new-scalar [Point i64] (malloc-allocator))) (for [i 0 10] (set! (.cell m) (Point :x i :y (* 10 i)) i)) 0)
-(defn found [] (-> i64) (let [(mut t) 0] (for [i 0 10] (match (get-ptr (.cell m) (Point :x i :y (* 10 i))) (Some [p] (set! t (+ (load t) (primitive/load p) 1))) (None [] 0))) (load t)))
+(defn fill [] (-> i64) (primitive/store! (.cell m) (HashMap::new [Point i64] (malloc-allocator))) (for [i (range 0 10)] (set! (.cell m) (Point :x i :y (* 10 i)) i)) 0)
+(defn found [] (-> i64) (let [(mut t) 0] (for [i (range 0 10)] (match (get-ptr (.cell m) (Point :x i :y (* 10 i))) (Some [p] (set! t (+ (load t) (primitive/load p) 1))) (None [] 0))) (load t)))
 (defn size [] (-> i64) (len (.cell m)))
 (defn gone [] (-> i64) (get drops))
 ;;@ expect (fill) = 0
@@ -332,10 +344,11 @@
 (import "coil.hashmap" :use *)
 (def drops (var-static i64 0))
 (defstruct Point [(x i64) (y i64)])
+(derive Eq Hash Point)
 (impl Drop Point (drop [(self (mut Point))] (-> void) (set drops (+ (get drops) 1))))
 (def m (Var :cell (primitive/alloc-static (HashMap Point i64))))
-(defn fill [] (-> i64) (primitive/store! (.cell m) (HashMap::new-scalar [Point i64] (malloc-allocator))) (for [i 0 10] (set! (.cell m) (Point :x i :y (* 10 i)) i)) 0)
-(defn found [] (-> i64) (let [(mut t) 0] (for [i 0 10] (match (get-ptr (.cell m) (Point :x i :y (* 10 i))) (Some [p] (set! t (+ (load t) (primitive/load p) 1))) (None [] 0))) (load t)))
+(defn fill [] (-> i64) (primitive/store! (.cell m) (HashMap::new [Point i64] (malloc-allocator))) (for [i (range 0 10)] (set! (.cell m) (Point :x i :y (* 10 i)) i)) 0)
+(defn found [] (-> i64) (let [(mut t) 0] (for [i (range 0 10)] (match (get-ptr (.cell m) (Point :x i :y (* 10 i))) (Some [p] (set! t (+ (load t) (primitive/load p) 1))) (None [] 0))) (load t)))
 (defn size [] (-> i64) (len (.cell m)))
 (defn gone [] (-> i64) (get drops))
 ;;@ expect (fill) = 0

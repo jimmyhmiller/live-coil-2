@@ -24,15 +24,8 @@
 
 (export imports?
         FormKind
-        Module
-        Import
-        Named
-        Impl
-        Other
         Form
         Read
-        Readable
-        Unreadable
         read-forms
         free-forms!
         Tracked
@@ -46,10 +39,6 @@
         plan
         plan-free!
         PlanProblem
-        Planned
-        NotRead
-        ModuleChanged
-        NoModule
         land!)
 
 ; ---- a file's top-level forms ---------------------------------------------------
@@ -101,10 +90,10 @@
   (Unreadable [(message String) (line i64) (column i64)]))
 
 (defn head-is? [(x (ptr reader/Sexp)) (name String)] (-> bool)
-  (and (reader/sexp-list? x)
-       (> (reader/sexp-count x) 0)
-       (reader/sexp-sym? (reader/sexp-nth x 0))
-       (= (reader/sexp-sym (reader/sexp-nth x 0)) name)))
+  (and (reader/Sexp::list? x)
+       (> (reader/Sexp::count x) 0)
+       (reader/Sexp::sym? (reader/Sexp::nth x 0))
+       (= (reader/Sexp::sym (reader/Sexp::nth x 0)) name)))
 
 (defn text-of [(text String) (x (ptr reader/Sexp))] (-> String)
   (sub text (.lo x) (.hi x)))
@@ -112,40 +101,40 @@
 ;;; Whether X is a method of an impl, `(NAME OPTIONS… [PARAMS…] (-> RET) BODY…)`, as
 ;;; live itself tells one (`live/inherent?`).
 (defn method? [(x (ptr reader/Sexp))] (-> bool)
-  (and (reader/sexp-list? x)
-       (>= (reader/sexp-count x) 3)
-       (reader/sexp-sym? (reader/sexp-nth x 0))
+  (and (reader/Sexp::list? x)
+       (>= (reader/Sexp::count x) 3)
+       (reader/Sexp::sym? (reader/Sexp::nth x 0))
        (let [(mut at) 1]
-         (loop (if (and (< (+ (load at) 1) (reader/sexp-count x)) (reader/sexp-kw? (reader/sexp-nth x (load at))))
+         (loop (if (and (< (+ (load at) 1) (reader/Sexp::count x)) (reader/Sexp::kw? (reader/Sexp::nth x (load at))))
                    (set! at (+ (load at) 2))
                    (break)))
-         (and (< (+ (load at) 1) (reader/sexp-count x))
-              (reader/sexp-vec? (reader/sexp-nth x (load at)))
-              (let [ret (reader/sexp-nth x (+ (load at) 1))]
-                (and (reader/sexp-list? ret)
-                     (> (reader/sexp-count ret) 0)
-                     (reader/sexp-sym? (reader/sexp-nth ret 0))
-                     (= (reader/sexp-sym (reader/sexp-nth ret 0)) "->")))))))
+         (and (< (+ (load at) 1) (reader/Sexp::count x))
+              (reader/Sexp::vec? (reader/Sexp::nth x (load at)))
+              (let [ret (reader/Sexp::nth x (+ (load at) 1))]
+                (and (reader/Sexp::list? ret)
+                     (> (reader/Sexp::count ret) 0)
+                     (reader/Sexp::sym? (reader/Sexp::nth ret 0))
+                     (= (reader/Sexp::sym (reader/Sexp::nth ret 0)) "->")))))))
 
 ;;; Whether X, an impl, has no trait: its type is followed by its methods.
 (defn inherent-impl? [(x (ptr reader/Sexp))] (-> bool)
-  (let [n (reader/sexp-count x)
-        at (if (and (> n 1) (reader/sexp-vec? (reader/sexp-nth x 1))) 2 1)]
-    (or (>= (+ at 1) n) (method? (reader/sexp-nth x (+ at 1))))))
+  (let [n (reader/Sexp::count x)
+        at (if (and (> n 1) (reader/Sexp::vec? (reader/Sexp::nth x 1))) 2 1)]
+    (or (>= (+ at 1) n) (method? (reader/Sexp::nth x (+ at 1))))))
 
 ;;; An impl's header, as live keys its methods (`live/method-key`): its type
 ;;; parameters when it has them, its trait when it has one, and its type, each
 ;;; as written, with a space between.
 (defn impl-key [(a (dyn Allocator)) (text String) (x (ptr reader/Sexp))] (-> String)
-  (let [n (reader/sexp-count x)
-        at (if (and (> n 1) (reader/sexp-vec? (reader/sexp-nth x 1))) 2 1)
-        inherent (or (>= (+ at 1) n) (method? (reader/sexp-nth x (+ at 1))))
+  (let [n (reader/Sexp::count x)
+        at (if (and (> n 1) (reader/Sexp::vec? (reader/Sexp::nth x 1))) 2 1)
+        inherent (or (>= (+ at 1) n) (method? (reader/Sexp::nth x (+ at 1))))
         end (+ at (if inherent 1 2))
         (mut out) (StringBuilder::new a)]
     (push-str! (mut out) "impl")
-    (for [i 1 (if (> end n) n end)]
+    (for [i (range 1 (if (> end n) n end))]
       (push-str! (mut out) " ")
-      (push-str! (mut out) (text-of text (reader/sexp-nth x i))))
+      (push-str! (mut out) (text-of text (reader/Sexp::nth x i))))
     (finish! (mut out))))
 
 (defn copy [(a (dyn Allocator)) (text String)] (-> String)
@@ -159,26 +148,26 @@
 ;;; most four arguments are named, then `…`.
 (defn other-key [(a (dyn Allocator)) (text String) (x (ptr reader/Sexp))] (-> String)
   (let [(mut out) (StringBuilder::new a)
-        n (reader/sexp-count x)]
-    (for [i 0 (if (> n 5) 5 n)]
+        n (reader/Sexp::count x)]
+    (for [i (range 0 (if (> n 5) 5 n))]
       (when (> i 0) (push-str! (mut out) " ") 0)
-      (let [y (reader/sexp-nth x i)]
-        (if (or (reader/sexp-list? y) (reader/sexp-vec? y))
+      (let [y (reader/Sexp::nth x i)]
+        (if (or (reader/Sexp::list? y) (reader/Sexp::vec? y))
             (do
-              (push-str! (mut out) (if (reader/sexp-vec? y) "[" "("))
-              (when (and (> (reader/sexp-count y) 0)
-                         (not (or (reader/sexp-list? (reader/sexp-nth y 0))
-                                  (reader/sexp-vec? (reader/sexp-nth y 0)))))
-                (push-str! (mut out) (text-of text (reader/sexp-nth y 0)))
-                (when (> (reader/sexp-count y) 1) (push-str! (mut out) " ") 0)
+              (push-str! (mut out) (if (reader/Sexp::vec? y) "[" "("))
+              (when (and (> (reader/Sexp::count y) 0)
+                         (not (or (reader/Sexp::list? (reader/Sexp::nth y 0))
+                                  (reader/Sexp::vec? (reader/Sexp::nth y 0)))))
+                (push-str! (mut out) (text-of text (reader/Sexp::nth y 0)))
+                (when (> (reader/Sexp::count y) 1) (push-str! (mut out) " ") 0)
                 0)
-              (when (or (> (reader/sexp-count y) 1)
-                        (and (= (reader/sexp-count y) 1)
-                             (or (reader/sexp-list? (reader/sexp-nth y 0))
-                                 (reader/sexp-vec? (reader/sexp-nth y 0)))))
+              (when (or (> (reader/Sexp::count y) 1)
+                        (and (= (reader/Sexp::count y) 1)
+                             (or (reader/Sexp::list? (reader/Sexp::nth y 0))
+                                 (reader/Sexp::vec? (reader/Sexp::nth y 0)))))
                 (push-str! (mut out) "…")
                 0)
-              (push-str! (mut out) (if (reader/sexp-vec? y) "]" ")"))
+              (push-str! (mut out) (if (reader/Sexp::vec? y) "]" ")"))
               0)
             (do (push-str! (mut out) (text-of text y)) 0))))
     (when (> n 5) (push-str! (mut out) " …") 0)
@@ -190,12 +179,12 @@
 ;;; Whether S ends with SUFFIX.
 (defn suffix? [(s String) (suffix String)] (-> bool)
   (and (>= (len s) (len suffix))
-       (= (sub s (- (len s) (len suffix)) (len s)) suffix)))
+       (ends-with? s suffix)))
 
 ;;; Whether X names the type `Code`, as written or qualified.
 (defn code-type? [(x (ptr reader/Sexp))] (-> bool)
-  (and (reader/sexp-sym? x)
-       (let [s (reader/sexp-sym x)]
+  (and (reader/Sexp::sym? x)
+       (let [s (reader/Sexp::sym x)]
          (or (= s "Code") (suffix? s "/Code") (suffix? s ".Code")))))
 
 ;;; Whether X, a `defn`, is a macro: a function that returns `Code` or takes
@@ -203,30 +192,30 @@
 ;;; after its name headed `->`, and its parameters the vector just before it.
 (defn macro-form? [(x (ptr reader/Sexp))] (-> bool)
   (let [(mut ret) -1]
-    (for [i 2 (reader/sexp-count x)]
-      (let [y (reader/sexp-nth x i)]
+    (for [i (range 2 (reader/Sexp::count x))]
+      (let [y (reader/Sexp::nth x i)]
         (when (and (< (load ret) 0)
-                   (reader/sexp-list? y)
-                   (> (reader/sexp-count y) 1)
-                   (reader/sexp-sym? (reader/sexp-nth y 0))
-                   (= (reader/sexp-sym (reader/sexp-nth y 0)) "->"))
+                   (reader/Sexp::list? y)
+                   (> (reader/Sexp::count y) 1)
+                   (reader/Sexp::sym? (reader/Sexp::nth y 0))
+                   (= (reader/Sexp::sym (reader/Sexp::nth y 0)) "->"))
           (set! ret i)
           0)))
     (if (< (load ret) 3)
         false
-        (let [params (reader/sexp-nth x (- (load ret) 1))
+        (let [params (reader/Sexp::nth x (- (load ret) 1))
               (mut takes) false]
-          (when (reader/sexp-vec? params)
-            (for [i 0 (reader/sexp-count params)]
-              (let [p (reader/sexp-nth params i)]
-                (when (and (reader/sexp-list? p)
-                           (= (reader/sexp-count p) 2)
-                           (code-type? (reader/sexp-nth p 1)))
+          (when (reader/Sexp::vec? params)
+            (for [i (range 0 (reader/Sexp::count params))]
+              (let [p (reader/Sexp::nth params i)]
+                (when (and (reader/Sexp::list? p)
+                           (= (reader/Sexp::count p) 2)
+                           (code-type? (reader/Sexp::nth p 1)))
                   (set! takes true)
                   0)))
             0)
           (or (load takes)
-              (code-type? (reader/sexp-nth (reader/sexp-nth x (load ret)) 1)))))))
+              (code-type? (reader/Sexp::nth (reader/Sexp::nth x (load ret)) 1)))))))
 
 ;;; Whether X, a definition whose head is HEAD, is one Coil holds static and
 ;;; live leaves as written: a `defn*`, an `extern`, a macro (`macro-form?`), or
@@ -242,10 +231,10 @@
           (let [(mut at) 2
                 (mut found) false]
             (loop
-              (if (and (< (+ (load at) 1) (reader/sexp-count x))
-                       (reader/sexp-kw? (reader/sexp-nth x (load at))))
+              (if (and (< (+ (load at) 1) (reader/Sexp::count x))
+                       (reader/Sexp::kw? (reader/Sexp::nth x (load at))))
                   (do
-                    (when (= (reader/sexp-kw (reader/sexp-nth x (load at))) "cc")
+                    (when (= (reader/Sexp::kw (reader/Sexp::nth x (load at))) "cc")
                       (set! found true)
                       0)
                     (set! at (+ (load at) 2)))
@@ -253,25 +242,25 @@
             (or (load found)
                 ; or a pointer cannot call it (`live/fixed-parameters?`)
                 (let [at (+ (load at)
-                            (if (and (< (+ (load at) 1) (reader/sexp-count x))
-                                     (reader/sexp-vec? (reader/sexp-nth x (load at)))
-                                     (reader/sexp-vec? (reader/sexp-nth x (+ (load at) 1))))
+                            (if (and (< (+ (load at) 1) (reader/Sexp::count x))
+                                     (reader/Sexp::vec? (reader/Sexp::nth x (load at)))
+                                     (reader/Sexp::vec? (reader/Sexp::nth x (+ (load at) 1))))
                                 1
                                 0))]
-                  (and (< at (reader/sexp-count x)) (fixed-parameters? (reader/sexp-nth x at))))))
+                  (and (< at (reader/Sexp::count x)) (fixed-parameters? (reader/Sexp::nth x at))))))
         :else false))
 
 ;;; Whether PARAMS, a function's, have a pack among them, or an `(out T)`.
 (defn fixed-parameters? [(params (ptr reader/Sexp))] (-> bool)
   (let [(mut found) false]
-    (when (reader/sexp-vec? params)
-      (for [i 0 (reader/sexp-count params)]
-        (let [p (reader/sexp-nth params i)]
-          (when (or (and (reader/sexp-sym? p) (suffix? (reader/sexp-sym p) "..."))
-                    (and (reader/sexp-list? p)
-                         (= (reader/sexp-count p) 2)
-                         (head-is? (reader/sexp-nth p 1) "out")
-                         (= (reader/sexp-count (reader/sexp-nth p 1)) 2)))
+    (when (reader/Sexp::vec? params)
+      (for [i (range 0 (reader/Sexp::count params))]
+        (let [p (reader/Sexp::nth params i)]
+          (when (or (and (reader/Sexp::sym? p) (suffix? (reader/Sexp::sym p) "..."))
+                    (and (reader/Sexp::list? p)
+                         (= (reader/Sexp::count p) 2)
+                         (head-is? (reader/Sexp::nth p 1) "out")
+                         (= (reader/Sexp::count (reader/Sexp::nth p 1)) 2)))
             (set! found true)
             0)))
       0)
@@ -281,31 +270,31 @@
 ;;; and lists, one space between, so two spellings of one form (spacing, line
 ;;; breaks, comments) have one shape. A string is its length and bytes.
 (defn push-shape! [(out (ptr StringBuilder)) (text String) (x (ptr reader/Sexp))] (-> i64)
-  (cond (reader/sexp-list? x)
+  (cond (reader/Sexp::list? x)
           (do
             (push-str! out "(")
-            (for [i 0 (reader/sexp-count x)]
+            (for [i (range 0 (reader/Sexp::count x))]
               (when (> i 0) (push-str! out " ") 0)
-              (push-shape! out text (reader/sexp-nth x i)))
+              (push-shape! out text (reader/Sexp::nth x i)))
             (push-str! out ")")
             0)
-        (reader/sexp-vec? x)
+        (reader/Sexp::vec? x)
           (do
             (push-str! out "[")
-            (for [i 0 (reader/sexp-count x)]
+            (for [i (range 0 (reader/Sexp::count x))]
               (when (> i 0) (push-str! out " ") 0)
-              (push-shape! out text (reader/sexp-nth x i)))
+              (push-shape! out text (reader/Sexp::nth x i)))
             (push-str! out "]")
             0)
         :else
           (match (.kind x)
-            (reader/KInt [v] (do (format! out "{}" v) 0))
-            (reader/KFloat [bits] (do (push-str! out "#f") (format! out "{}" bits) 0))
-            (reader/KSym [s] (do (push-str! out s) 0))
-            (reader/KKw [s] (do (push-str! out ":") (push-str! out s) 0))
-            (reader/KStr [s] (do (push-str! out "\"") (format! out "{}" (len s)) (push-str! out ":")
+            (reader/SexpKind::KInt [v] (do (format! out "{}" v) 0))
+            (reader/SexpKind::KFloat [bits] (do (push-str! out "#f") (format! out "{}" bits) 0))
+            (reader/SexpKind::KSym [s] (do (push-str! out s) 0))
+            (reader/SexpKind::KKw [s] (do (push-str! out ":") (push-str! out s) 0))
+            (reader/SexpKind::KStr [s] (do (push-str! out "\"") (format! out "{}" (len s)) (push-str! out ":")
                                  (push-str! out s) 0))
-            (reader/KCStr [s] (do (push-str! out "c\"") (format! out "{}" (len s)) (push-str! out ":")
+            (reader/SexpKind::KCStr [s] (do (push-str! out "c\"") (format! out "{}" (len s)) (push-str! out ":")
                                   (push-str! out s) 0))
             (_ (do (push-str! out (sub text (.lo x) (.hi x))) 0)))))
 
@@ -325,10 +314,10 @@
 (defn method-names [(a (dyn Allocator)) (x (ptr reader/Sexp))] (-> String)
   (let [(mut out) (StringBuilder::new a)]
     (push-str! (mut out) " ")
-    (for [i 1 (reader/sexp-count x)]
-      (let [m (reader/sexp-nth x i)]
+    (for [i (range 1 (reader/Sexp::count x))]
+      (let [m (reader/Sexp::nth x i)]
         (when (method? m)
-          (push-str! (mut out) (reader/sexp-sym (reader/sexp-nth m 0)))
+          (push-str! (mut out) (reader/Sexp::sym (reader/Sexp::nth m 0)))
           (push-str! (mut out) " ")
           0)))
     (finish! (mut out))))
@@ -337,7 +326,7 @@
 (defn shared-method [(methods String) (other String)] (-> String)
   (let [(mut found) ""
         (mut from) 1]
-    (for [k 1 (len methods)]
+    (for [k (range 1 (len methods))]
       (when (= (cast i64 (get methods k)) 32)
         (when (and (= (len (load found)) 0) (> k (load from)))
           (let [name (sub methods (- (load from) 1) (+ k 1))]
@@ -351,32 +340,32 @@
 
 (defn form-kind-of [(a (dyn Allocator)) (text String) (x (ptr reader/Sexp))
                     (line i64) (column i64)] (-> Form)
-  (let [head (if (and (reader/sexp-list? x)
-                      (> (reader/sexp-count x) 0)
-                      (reader/sexp-sym? (reader/sexp-nth x 0)))
-                 (reader/sexp-sym (reader/sexp-nth x 0))
+  (let [head (if (and (reader/Sexp::list? x)
+                      (> (reader/Sexp::count x) 0)
+                      (reader/Sexp::sym? (reader/Sexp::nth x 0)))
+                 (reader/Sexp::sym (reader/Sexp::nth x 0))
                  "")
-        named (and (> (reader/sexp-count x) 1)
-                   (reader/sexp-sym? (reader/sexp-nth x 1)))]
+        named (and (> (reader/Sexp::count x) 1)
+                   (reader/Sexp::sym? (reader/Sexp::nth x 1)))]
     (cond (and (= head "module") named)
             (Form :lo (.lo x) :hi (.hi x) :line line :column column :kind (Module)
-                  :key (copy a (reader/sexp-sym (reader/sexp-nth x 1))) :bound false)
-          (and (= head "import") (> (reader/sexp-count x) 1) (reader/sexp-str? (reader/sexp-nth x 1)))
+                  :key (copy a (reader/Sexp::sym (reader/Sexp::nth x 1))) :bound false)
+          (and (= head "import") (> (reader/Sexp::count x) 1) (reader/Sexp::str? (reader/Sexp::nth x 1)))
             (Form :lo (.lo x) :hi (.hi x) :line line :column column :kind (Import)
-                  :key (copy a (reader/sexp-str (reader/sexp-nth x 1))) :bound false)
+                  :key (copy a (reader/Sexp::str (reader/Sexp::nth x 1))) :bound false)
           (or (= head "import") (= head "export"))
             (Form :lo (.lo x) :hi (.hi x) :line line :column column :kind (Import)
                   :key (copy a "") :bound false)
           (and (named-head? head) named)
             (Form :lo (.lo x) :hi (.hi x) :line line :column column :kind (Named)
-                  :key (copy a (reader/sexp-sym (reader/sexp-nth x 1)))
+                  :key (copy a (reader/Sexp::sym (reader/Sexp::nth x 1)))
                   :bound (bound-form? head x))
-          (and (= head "impl") (> (reader/sexp-count x) 1))
+          (and (= head "impl") (> (reader/Sexp::count x) 1))
             (Form :lo (.lo x) :hi (.hi x) :line line :column column :kind (Impl)
                   :key (impl-key a text x) :bound false :inherent (inherent-impl? x))
           :else
             (Form :lo (.lo x) :hi (.hi x) :line line :column column :kind (Other)
-                  :key (if (reader/sexp-list? x) (other-key a text x) (copy a (text-of text x)))
+                  :key (if (reader/Sexp::list? x) (other-key a text x) (copy a (text-of text x)))
                   :bound false))))
 
 ;;; Read TEXT, a file, with Coil's reader: its top-level forms in order, each
@@ -392,7 +381,7 @@
                    (let [at (if (< (.lo d) 0) 0 (.lo d))
                          (mut line) 1
                          (mut start) 0]
-                     (for [i 0 (if (> at (len text)) (len text) at)]
+                     (for [i (range 0 (if (> at (len text)) (len text) at))]
                        (when (= (cast i64 (get text i)) 10)
                          (set! line (+ (load line) 1))
                          (set! start (+ i 1))
@@ -403,10 +392,10 @@
                         (mut line) 1
                         (mut start) 0
                         (mut at) 0]
-                    (for [k 0 (len (load items))]
+                    (for [k (range 0 (len (load items)))]
                       (let [x (elem items k)]
                         ; count the lines up to where X begins
-                        (for [i (load at) (.lo x)]
+                        (for [i (range (load at) (.lo x))]
                           (when (= (cast i64 (get text i)) 10)
                             (set! line (+ (load line) 1))
                             (set! start (+ i 1))
@@ -419,7 +408,7 @@
       result)))
 
 (defn free-forms! [(a (dyn Allocator)) (forms (ptr (ArrayList Form)))] (-> i64)
-  (for [i 0 (len (load forms))]
+  (for [i (range 0 (len (load forms)))]
     (String::free! a (.key (elem forms i)))
     (String::free! a (.shape (elem forms i)))
     (when (.inherent (elem forms i)) (String::free! a (.methods (elem forms i))) 0))
@@ -471,7 +460,7 @@
               (let [(mut forms) read
                     (mut had) (ArrayList::new [Had] a)
                     (mut module) ""]
-                (for [i 0 (len forms)]
+                (for [i (range 0 (len forms))]
                   (let [f (elem (mut forms) i)]
                     (match (.kind f)
                       (Module [] (when (= (len (load module)) 0)
@@ -482,13 +471,13 @@
                 (free-forms! a (mut forms))
                 (if (= (len (load module)) 0)
                     (do
-                      (for [i 0 (len had)] (had-free! a (elem (mut had) i)))
+                      (for [i (range 0 (len had))] (had-free! a (elem (mut had) i)))
                       (free! (mut had))
                       (Err "the file has no (module …) form"))
                     (Ok (Tracked :path (copy a path) :module (load module) :had (load had))))))))
 
 (defn tracked-free! [(a (dyn Allocator)) (t (ptr Tracked))] (-> i64)
-  (for [i 0 (len (.had t))] (had-free! a (elem (mut (.had t)) i)))
+  (for [i (range 0 (len (.had t)))] (had-free! a (elem (mut (.had t)) i)))
   (free! (mut (.had t)))
   (String::free! a (.path t))
   (String::free! a (.module t))
@@ -503,7 +492,7 @@
 ;;; Whether the program has a form from T's file that is written TEXT.
 (defn has-text? [(t (ptr Tracked)) (text String)] (-> bool)
   (let [(mut found) false]
-    (for [i 0 (len (.had t))]
+    (for [i (range 0 (len (.had t)))]
       (when (= (.text (elem (mut (.had t)) i)) text) (set! found true) 0))
     (load found)))
 
@@ -553,7 +542,7 @@
 
 (defn key-touched? [(text String) (p (ptr Plan)) (key String)] (-> bool)
   (let [(mut found) false]
-    (for [i 0 (len (.touched p))]
+    (for [i (range 0 (len (.touched p)))]
       (when (= (.key (elem (mut (.forms p)) (get (.touched p) i))) key)
         (set! found true)
         0))
@@ -563,7 +552,7 @@
 ;;; is comes after one of MODULE in a submission, as the file is read after it.
 (defn imports? [(p (ptr Plan)) (module String)] (-> bool)
   (let [(mut found) false]
-    (for [i 0 (len (.forms p))]
+    (for [i (range 0 (len (.forms p)))]
       (let [f (elem (mut (.forms p)) i)]
         (match (.kind f)
           (Import [] (when (= (.key f) module) (set! found true) 0))
@@ -584,8 +573,8 @@
             ; for each form, whether it is an extern declared before it, as it is
             (mut repeats) (ArrayList::new [bool] a)
             (mut twice) (ArrayList::new [String] a)]
-        (for [i 0 (len (.had t))] (push! (mut matched) false))
-        (for [i 0 (len forms)]
+        (for [i (range 0 (len (.had t)))] (push! (mut matched) false))
+        (for [i (range 0 (len forms))]
           (let [f (elem (mut forms) i)
                 (mut found) -1]
             (match (.kind f)
@@ -594,7 +583,7 @@
             ; a form the program has as it is written now: one of the program's
             ; forms that reads as this one does (its shape: spacing and
             ; comments aside), not already the match of another
-            (for [k 0 (len (.had t))]
+            (for [k (range 0 (len (.had t)))]
               (when (and (< (load found) 0)
                          (not (get matched k))
                          (= (.shape (elem (mut (.had t)) k)) (.shape f)))
@@ -602,9 +591,9 @@
                 0))
             (push! (mut repeats) false)
             (when (and (< (load found) 0) (extern-shape? (.shape f)))
-              (for [k 0 (len (.had t))]
+              (for [k (range 0 (len (.had t)))]
                 (when (= (.shape (elem (mut (.had t)) k)) (.shape f)) (set! found k) 0))
-              (for [j 0 i]
+              (for [j (range 0 i)]
                 (when (= (.shape (elem (mut forms) j)) (.shape f)) (set! (mut repeats) i true) 0))
               0)
             (push! (mut found-of) (load found))
@@ -617,12 +606,12 @@
         ; not sent, wherever it is in the file, and the program keeps what it
         ; has; of a type whose impls write a method twice, none the program
         ; does not have is sent (research rounds 38 and 39)
-        (for [i 0 (len forms)]
+        (for [i (range 0 (len forms))]
           (let [f (elem (mut forms) i)
                 (mut other) -1
                 (mut method) ""]
             (when (and (< (get found-of i) 0) (and (> (len (.key f)) 0) (not (get repeats i))))
-              (for [j 0 (len forms)]
+              (for [j (range 0 (len forms))]
                 (let [g (elem (mut forms) j)]
                   (when (and (and (< (load other) 0) (!= i j))
                              (and (= (.key f) (.key g))
@@ -636,8 +625,8 @@
                                   (and (.inherent f) (.inherent g))
                                     ; a method written in two impls of the type,
                                     ; whichever impls they are
-                                    (for [k 0 (len forms)]
-                                      (for [l (+ k 1) (len forms)]
+                                    (for [k (range 0 (len forms))]
+                                      (for [l (range (+ k 1) (len forms))]
                                         (let [h (elem (mut forms) k)
                                               e (elem (mut forms) l)]
                                           (when (and (< (load other) 0)
@@ -671,11 +660,11 @@
         ; to the program they are one impl, declared again whole
         ; (`live/with-impls-merged`)
         (let [(mut with) (ArrayList::new [i64] a)]
-          (for [i 0 (len forms)]
+          (for [i (range 0 (len forms))]
             (let [f (elem (mut forms) i)
                   (mut sent) (> (len (get twice i)) 0)
                   (mut sibling) false]
-              (for [j 0 (len touched)]
+              (for [j (range 0 (len touched))]
                 (let [g (elem (mut forms) (get touched j))]
                   (when (= (get touched j) i) (set! sent true) 0)
                   (when (and (!= (get touched j) i)
@@ -715,12 +704,12 @@
                                     :twice (load twice))]
                   ; a changed bound definition is not sent: live does not give
                   ; the program another (`Form`), so it keeps the one it has
-                  (for [j 0 (len touched)]
+                  (for [j (range 0 (len touched))]
                     (let [i (get touched j)
                           (mut had) -1]
                       (match (.kind (elem (mut (.forms p)) i))
                         (Named []
-                               (for [k 0 (len (.had t))]
+                               (for [k (range 0 (len (.had t)))]
                                  (let [h (elem (mut (.had t)) k)]
                                    (when (and (< (load had) 0)
                                               (not (get (.matched p) k))
@@ -737,7 +726,7 @@
                           (push! (mut (.touched p)) i))))
                   (free! (mut touched))
                   ; what the program has that the text has not
-                  (for [k 0 (len (.had t))]
+                  (for [k (range 0 (len (.had t)))]
                     (when (not (get (.matched p) k))
                       (let [h (elem (mut (.had t)) k)]
                         (match (.kind h)
@@ -767,7 +756,7 @@
 ;;; matched.
 (defn had-besides? [(t (ptr Tracked)) (p (ptr Plan)) (k i64)] (-> bool)
   (let [(mut found) false]
-    (for [i 0 (len (.had t))]
+    (for [i (range 0 (len (.had t)))]
       (when (and (get (.matched p) i) (= (.shape (elem (mut (.had t)) i)) (.shape (elem (mut (.had t)) k))))
         (set! found true)
         0))
@@ -775,7 +764,7 @@
 
 (defn any-delete? [(p (ptr Plan)) (name String)] (-> bool)
   (let [(mut found) false]
-    (for [i 0 (len (.deletes p))]
+    (for [i (range 0 (len (.deletes p)))]
       (when (= (get (.deletes p) i) name) (set! found true) 0))
     (load found)))
 
@@ -787,7 +776,7 @@
   (free! (mut (.kept p)))
   (free! (mut (.restart p)))
   (free! (mut (.matched p)))
-  (for [i 0 (len (.twice p))]
+  (for [i (range 0 (len (.twice p)))]
     (when (> (len (get (.twice p) i)) 0) (String::free! a (get (.twice p) i)) 0))
   (free! (mut (.twice p)))
   0)
@@ -815,7 +804,7 @@
               (pop! (mut (.matched p)))
               ; what P says is kept is said by its place, once this has landed
               ; (research round 59)
-              (for [i 0 (len (.kept p))]
+              (for [i (range 0 (len (.kept p)))]
                 (when (= (get (.kept p) i) last) (set! (mut (.kept p)) i (load k)) 0))
               0)
             (set! k (+ (load k) 1)))))
@@ -847,7 +836,7 @@
              (p (ptr Plan))
              (landed (slice bool))
              (deleted (slice bool))] (-> i64)
-  (for [i 0 (len (.touched p))]
+  (for [i (range 0 (len (.touched p)))]
     (when (get landed i)
       (let [f (elem (mut (.forms p)) (get (.touched p) i))]
         (match (.kind f)
@@ -857,7 +846,7 @@
         (push! (mut (.had t)) (had-of a text f))
         (push! (mut (.matched p)) true))
       0))
-  (for [i 0 (len (.deletes p))]
+  (for [i (range 0 (len (.deletes p)))]
     (when (get deleted i)
       (drop-key! a t p (get (.deletes p) i))
       0))

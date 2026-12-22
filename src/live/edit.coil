@@ -38,7 +38,7 @@
               (let [failed (program-function session "live.rt.again-failed-of-program")
                     why (jit/jit-diagnostic session)]
                 (unless (= (primitive/cast i64 failed) 0)
-                  (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr u8) i64] i64) failed) (data why) (len why))
+                  (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [(ptr u8) i64] i64) failed) (data why) (len why))
                   0))
               (break))
             0))))
@@ -50,8 +50,8 @@
         size (program-function session "live.rt.again-length-of-program")]
     (if (or (= (primitive/cast i64 at) 0) (= (primitive/cast i64 size) 0))
         ""
-        (let [p (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] (ptr u8)) at))]
-          (cast String (slice::new p (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] i64) size))))))))
+        (let [p (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [] (ptr u8)) at))]
+          (cast String (slice::new p (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [] i64) size))))))))
 
 ;;; Where the program SESSION compiles has the function that lands an edit, or
 ;;; null when it has no live module yet. Asked of the session, so while the
@@ -67,7 +67,7 @@
 (defn land! [(lander (ptr i8)) (status i64)] (-> i64)
   (if (= (primitive/cast i64 lander) 0)
       0
-      (primitive/call-ptr (primitive/cast (fnptr (cc/C) [i64] i64) lander)
+      (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [i64] i64) lander)
                           (if (= status 0) 1 0))))
 
 ;;; Compile SOURCE, an edit, in SESSION, and write its cells. Answers what
@@ -90,8 +90,8 @@
         size (program-function session "live.rt.refusal-length-of-program")]
     (if (or (= (primitive/cast i64 at) 0) (= (primitive/cast i64 size) 0))
         ""
-        (cast String (slice::new (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] (ptr u8)) at))
-                                 (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] i64) size)))))))
+        (cast String (slice::new (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [] (ptr u8)) at))
+                                 (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [] i64) size)))))))
 
 ;;; Why the last edit was not accepted: its refusal, or the session's
 ;;; diagnostic.
@@ -103,7 +103,7 @@
   (let [f (program-function session "live.rt.forget-refusal-of-program")]
     (if (= (primitive/cast i64 f) 0)
         0
-        (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] i64) f)))))
+        (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [] i64) f)))))
 
 ;;; `compile!`, for an edit that lands whole or not at all
 ;;; (`live/commit-whole`): a function it would pause is its error instead.
