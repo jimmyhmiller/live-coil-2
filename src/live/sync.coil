@@ -30,6 +30,8 @@
         free-forms!
         Tracked
         tracked-new
+        module-of
+        own-name?
         tracked-free!
         tracked-count
         tracked-text
@@ -475,6 +477,31 @@
                       (free! (mut had))
                       (Err "the file has no (module …) form"))
                     (Ok (Tracked :path (copy a path) :module (load module) :had (load had))))))))
+
+;;; The module the file TEXT holds, as its first `(module …)` form names it; ""
+;;; when it does not read or has none. The caller frees one that is not "".
+(defn module-of [(a (dyn Allocator)) (text String)] (-> String)
+  (match (read-forms a text)
+    (Unreadable [message line column] (do (String::free! a message) ""))
+    (Readable [read]
+              (let [(mut forms) read
+                    (mut module) ""]
+                (for [i (range 0 (len forms))]
+                  (let [f (elem (mut forms) i)]
+                    (match (.kind f)
+                      (Module [] (when (= (len (load module)) 0)
+                                   (set! module (copy a (.key f)))
+                                   0))
+                      (_ 0))))
+                (free-forms! a (mut forms))
+                (load module)))))
+
+;;; Whether the module NAME is code the program is made live with, not the
+;;; program: live's own (`live`, `live.…`) and the interop library it shares
+;;; the compiler's state through (`interop.…`), as `live/editable-module?`
+;;; counts them.
+(defn own-name? [(name String)] (-> bool)
+  (or (= name "live") (starts-with? name "live.") (starts-with? name "interop.")))
 
 (defn tracked-free! [(a (dyn Allocator)) (t (ptr Tracked))] (-> i64)
   (for [i (range 0 (len (.had t)))] (had-free! a (elem (mut (.had t)) i)))

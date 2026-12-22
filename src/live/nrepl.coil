@@ -1591,9 +1591,42 @@
                             (let [place (sub rest from (load to))]
                               (not (or (starts-with? place "<bundled")
                                        (starts-with? place "<prelude")
-                                       (match (String::find place "/live.coil:")
-                                         (Some [_] true)
-                                         (None [] false))))))))))))))
+                                       (own-place? s place)))))))))))))
+
+;;; The file PLACE names, without the `:LINE:COLUMN` Coil writes after it.
+(defn place-path [(place String)] (-> String)
+  (let [(mut end) (len place)
+        (mut colons) 0]
+    (loop (when (or (= (load end) 0) (= (load colons) 2)) (break))
+      (set! end (- (load end) 1))
+      (when (= (cast i64 (get place (load end))) 58)
+        (set! colons (+ (load colons) 1))
+        0))
+    (if (= (load colons) 2) (sub place 0 (load end)) place)))
+
+;;; Whether PLACE, where Coil says compile-time code was running, is in a file of
+;;; a module the program is made live with (`files/own-name?`): live's own
+;;; lowering, and the interop library it calls, by the module the session's
+;;; source of that file holds, wherever the file is.
+(defn own-place? [(s (ptr Server)) (place String)] (-> bool)
+  (let [a (alloc/malloc-allocator)
+        path (place-path place)
+        env (jit/jit-env-current (field s session))
+        n (jit/jit-env-source-count (field s session) env)
+        (mut own) false]
+    (for [i (range 0 n)]
+      (when (and (not (load own))
+                 (= (jit/jit-env-source-path (field s session) env i) path))
+        (let [m
+                (files/module-of a
+                                 (jit/jit-env-source-text (field s session)
+                                                          env
+                                                          i))]
+          (set! own (files/own-name? m))
+          (when (> (len m) 0) (String::free! a m) 0))
+        0))
+    (jit/jit-env-release! (field s session) env)
+    (load own)))
 
 ;;; What to say of the session's last submission, which an interrupt stopped:
 ;;; Coil's diagnostic, or live's word when it compiled and did not land.
@@ -3045,10 +3078,10 @@
             (Err [_] 0)
             (Ok [t0]
                 (let [(mut t) t0]
-                  ; live's own modules are code the program is made live with,
-                  ; not the program: no edit is sent to them (`live/own-module?`)
-                  (if (or (= (.module t) "live")
-                          (starts-with? (.module t) "live."))
+                  ; live's own modules and interop's are code the program is made
+                  ; live with, not the program: no edit is sent to them
+                  ; (`files/own-name?`)
+                  (if (files/own-name? (.module t))
                       (do (files/tracked-free! a (mut t)) 0)
                       ; where the file is from here: a path the build named
                       ; whole is that file; one it named from where it ran is
@@ -3879,9 +3912,7 @@
               (match (.kind f)
                 (files/FormKind::Import []
                                         (when (and (> (len (.key f)) 0)
-                                                   (not (= (.key f) "live"))
-                                                   (not (starts-with? (.key f)
-                                                                      "live."))
+                                                   (not (files/own-name? (.key f)))
                                                    (not (tracked-module? s
                                                                          (.key f))))
                                           (push! (mut wanted) (copy (.key f)))
