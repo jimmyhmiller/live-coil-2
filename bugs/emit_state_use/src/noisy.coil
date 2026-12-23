@@ -1,5 +1,6 @@
 (module noisy)
 (import "coil.primitive" :as primitive)
+(import "coil.meta" :as meta)
 (import "coil.phase" :as phase)
 (defn judge [(m Code)] (-> Code) (do (primitive/warn m "noisy saw a module") m))
-(transform judge :phase (phase/BeforeExpand))
+(meta/register-transform judge :phase (phase/Phase::BeforeExpand))

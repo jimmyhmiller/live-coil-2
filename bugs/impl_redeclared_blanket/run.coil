@@ -16,7 +16,7 @@
   (let [at (jit-symbol-address session "app.call-g")]
     (if (= (primitive/cast i64 at) 0)
         -100
-        (primitive/call-ptr (primitive/cast (fnptr (cc/C) [] i64) at)))))
+        (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc::C) [] i64) at)))))
 (defn main [] (-> i64)
   (let [a (malloc-allocator)
         (mut session) (jit-session-new a)]

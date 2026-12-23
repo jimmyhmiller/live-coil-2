@@ -11,11 +11,11 @@
 (import "coil.primitive" :as primitive)
 (import "coil.meta" :as meta)
 
-(defn say [(modules Code)] (-> Code)
-  (for [i 0 (primitive/code-count modules)]
+(defn say [(modules Code)] (-> void)
+  (for [i (range 0 (primitive/code-count modules))]
     (let [m (primitive/code-nth modules i)]
       (when (= (primitive/code-source (primitive/code-nth m 0)) "app")
-        (for [k 1 (primitive/code-count m)]
+        (for [k (range 1 (primitive/code-count m))]
           (let [f (primitive/code-nth m k)]
             (when (and (primitive/code-list? f)
                        (= (primitive/code-source (primitive/code-nth f 0)) "const"))
@@ -23,11 +23,11 @@
                               (primitive/code-str "dependents of app.N: "
                                                   (primitive/code-source
                                                     (match (meta/dependents (primitive/syntax->datum (primitive/code-symbol "app.N")))
-                                                      (primitive/Answer [records] records)
-                                                      (primitive/NotInProgram [] `(not-in-program))
-                                                      (primitive/NoProgram [] `(no-program))))))
+                                                      (primitive/ProgramAnswer::Answer [records] records)
+                                                      (primitive/ProgramAnswer::NotInProgram [] `(not-in-program))
+                                                      (primitive/ProgramAnswer::NoProgram [] `(no-program))))))
               0)))
         0)))
-  `())
+  (do))
 
-(checker say)
+(meta/register-checker say)
