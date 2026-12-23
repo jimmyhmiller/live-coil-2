@@ -24,15 +24,8 @@
 
 (export imports?
         FormKind
-        Module
-        Import
-        Named
-        Impl
-        Other
         Form
         Read
-        Readable
-        Unreadable
         read-forms
         free-forms!
         Tracked
@@ -46,10 +39,6 @@
         plan
         plan-free!
         PlanProblem
-        Planned
-        NotRead
-        ModuleChanged
-        NoModule
         land!)
 
 ; ---- a file's top-level forms ---------------------------------------------------
@@ -299,13 +288,13 @@
             0)
         :else
           (match (.kind x)
-            (reader/KInt [v] (do (format! out "{}" v) 0))
-            (reader/KFloat [bits] (do (push-str! out "#f") (format! out "{}" bits) 0))
-            (reader/KSym [s] (do (push-str! out s) 0))
-            (reader/KKw [s] (do (push-str! out ":") (push-str! out s) 0))
-            (reader/KStr [s] (do (push-str! out "\"") (format! out "{}" (len s)) (push-str! out ":")
+            (reader/SexpKind/KInt [v] (do (format! out "{}" v) 0))
+            (reader/SexpKind/KFloat [bits] (do (push-str! out "#f") (format! out "{}" bits) 0))
+            (reader/SexpKind/KSym [s] (do (push-str! out s) 0))
+            (reader/SexpKind/KKw [s] (do (push-str! out ":") (push-str! out s) 0))
+            (reader/SexpKind/KStr [s] (do (push-str! out "\"") (format! out "{}" (len s)) (push-str! out ":")
                                  (push-str! out s) 0))
-            (reader/KCStr [s] (do (push-str! out "c\"") (format! out "{}" (len s)) (push-str! out ":")
+            (reader/SexpKind/KCStr [s] (do (push-str! out "c\"") (format! out "{}" (len s)) (push-str! out ":")
                                   (push-str! out s) 0))
             (_ (do (push-str! out (sub text (.lo x) (.hi x))) 0)))))
 

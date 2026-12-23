@@ -48,7 +48,7 @@
 
 (defn selectable! [(modules Code)
                    (name Code)
-                   (eligible (fnptr (cc/C) [Code] bool))] (-> i64)
+                   (eligible (fnptr (cc/NativeCc/C) [Code] bool))] (-> i64)
   (block :found
     (when (p/code-sym? name)
       (for m (iter modules)
@@ -61,7 +61,7 @@
 ;;; A trusted project can choose editable modules. This configures lowering
 ;;; only. The program that accepts submissions is responsible for authority.
 ;;; BeforeExpand can revisit its output. Validate and stage the choice once.
-(defn configure! [(modules Code) (eligible (fnptr (cc/C) [Code] bool))] (-> i64)
+(defn configure! [(modules Code) (eligible (fnptr (cc/NativeCc/C) [Code] bool))] (-> i64)
   (when (state/active?)
     (let [(mut selection) `()]
       (for m (iter modules)

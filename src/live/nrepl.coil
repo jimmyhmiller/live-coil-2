@@ -227,14 +227,14 @@
 (defn self-path-abi [] (-> Code)
   (os/os-pick
     `(do
-       (extern readlink :as "readlink" :cc (cc/C) [(ptr i8) (ptr i8) u64] (-> i64))
+       (extern readlink :as "readlink" :cc (cc/NativeCc/C) [(ptr i8) (ptr i8) u64] (-> i64))
        ;;; The path of the running executable, or "" when it cannot be read.
        (defn ~(primitive/syntax->datum `self-path) [(a (dyn Allocator))] (-> String)
          (let [buffer (bytes! a 4096)
                n (readlink c"/proc/self/exe" (primitive/cast (ptr i8) (data buffer)) 4096)]
            (if (<= n 0) "" (cast String (subslice buffer 0 n))))))
     `(do
-       (extern _NSGetExecutablePath :as "_NSGetExecutablePath" :cc (cc/C) [(ptr i8) (ptr u32)] (-> i32))
+       (extern _NSGetExecutablePath :as "_NSGetExecutablePath" :cc (cc/NativeCc/C) [(ptr i8) (ptr u32)] (-> i32))
        ;;; The path of the running executable, or "" when it cannot be read.
        (defn ~(primitive/syntax->datum `self-path) [(a (dyn Allocator))] (-> String)
          (let [buffer (bytes! a 4096)
@@ -259,9 +259,9 @@
     (Err [_] (text3 a (self-path a) ".state" ""))))
 
 ;;; off_t is 64 bits on every target live serves
-(extern lseek :as "lseek" :cc (cc/C) [i32 i64 i32] (-> i64))
-(extern mmap :as "mmap" :cc (cc/C) [(ptr i8) i64 i32 i32 i32 i64] (-> (ptr i8)))
-(extern munmap :as "munmap" :cc (cc/C) [(ptr i8) i64] (-> i32))
+(extern lseek :as "lseek" :cc (cc/NativeCc/C) [i32 i64 i32] (-> i64))
+(extern mmap :as "mmap" :cc (cc/NativeCc/C) [(ptr i8) i64 i32 i32 i32 i64] (-> (ptr i8)))
+(extern munmap :as "munmap" :cc (cc/NativeCc/C) [(ptr i8) i64] (-> i32))
 
 ;;; MAP_PRIVATE | MAP_ANONYMOUS
 (const PRIVATE-PAGES (os/os-pick 34 4098 4098))
@@ -623,7 +623,7 @@
 ;;; The edit being compiled has to wait for the program's threads
 ;;; (`live.rt/alone!`): tell its client TEXT, as what the request wrote to
 ;;; standard error, and answer 1. Answers 0 when the edit is no client's.
-(defn notice :cc (cc/C) [(text (ptr u8)) (length i64)] (-> i64)
+(defn notice :cc (cc/NativeCc/C) [(text (ptr u8)) (length i64)] (-> i64)
   (let [s (server)]
     (if (= (primitive/cast i64 (.editing s)) 0)
         0
@@ -751,16 +751,16 @@
 ;;; too many closes nothing of live's.
 (defn sent-of [(a (dyn Allocator)) (code String)] (-> Sent)
   (match (files/read-forms a code)
-    (files/Unreadable [message line column]
+    (files/Read/Unreadable [message line column]
       (do (String::free! a message)
           (Edit)))
-    (files/Readable [read]
+    (files/Read/Readable [read]
       (let [(mut forms) read
             n (len forms)
             (mut imports) (> n 1)]
         (for [i 0 (if (> n 0) (- n 1) 0)]
           (let [f (get forms i)]
-            (when (not (and (match (.kind f) (files/Import [] true) (_ false))
+            (when (not (and (match (.kind f) (files/FormKind/Import [] true) (_ false))
                             (= (head-of (sub code (.lo f) (.hi f))) "import")))
               (set! imports false)
               0)))
@@ -807,10 +807,10 @@
 ;;; is at. "" when it is about anything else. Owned by A.
 (defn stray-why [(a (dyn Allocator)) (code String) (at i64)] (-> String)
   (match (files/read-forms a code)
-    (files/Unreadable [message line column]
+    (files/Read/Unreadable [message line column]
       (do (String::free! a message)
           (text3 a "" "" "")))
-    (files/Readable [read]
+    (files/Read/Readable [read]
       (let [(mut forms) read
             (mut why) (StringBuilder::new a)]
         (for [i 0 (len forms)]
@@ -838,10 +838,10 @@
                      (run bool)
                      (others bool)] (-> String)
   (match (files/read-forms a code)
-    (files/Unreadable [message line column]
+    (files/Read/Unreadable [message line column]
       (do (String::free! a message)
           (text3 a "" "" "")))
-    (files/Readable [read]
+    (files/Read/Readable [read]
       (let [(mut forms) read
             (mut names) (StringBuilder::new a)
             (mut count) 0
@@ -961,7 +961,7 @@
     (let [runs (not (.cancelled run))]
       (must "live.nrepl: the lock of the running expressions could not be released" (unlock! (field s runs-lock)))
       (when runs
-        (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr StringBuilder)] i64)
+        (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc/C) [(ptr StringBuilder)] i64)
                                             (.code run))
                             (field run out))
         0)
@@ -990,7 +990,7 @@
 ;;; is answered `paused`, with WHY, the text and its length, and the
 ;;; expression waits on the function as a thread of the program does. When it
 ;;; goes on and returns, what it answers is dropped (Jimmy, 2026-11-29).
-(defn stop-run :cc (cc/C) [(running (ptr i8)) (why (ptr u8)) (length i64)] (-> i64)
+(defn stop-run :cc (cc/NativeCc/C) [(running (ptr i8)) (why (ptr u8)) (length i64)] (-> i64)
   (let [run (primitive/cast (ptr Running) running)]
     (refuse! (.connection run) (.id run) (.session run) "paused" (cast String (slice::new why length)))
     (set! (.answered run) true)
@@ -999,7 +999,7 @@
 ;;; The expression RUNNING, a `Running`, was stopped as its client asked
 ;;; (`interrupt`): its client is answered `interrupted`, unless it was
 ;;; answered already, and its thread ends here; its defers do not run.
-(defn end-run :cc (cc/C) [(running (ptr i8))] (-> i64)
+(defn end-run :cc (cc/NativeCc/C) [(running (ptr i8))] (-> i64)
   (let [run (primitive/cast (ptr Running) running)
         a (alloc/malloc-allocator)]
     (unless (.answered run)
@@ -1150,12 +1150,12 @@
 ;;; interrupt cancelled it, saying it was running at WHERE (the text and its
 ;;; length): the program's own code a `comptime` runs, compiled code Coil does
 ;;; not poll, polls here at live's points (`live.rt/compile-poll!`).
-(defn cancel-poll :cc (cc/C) [(where (ptr u8)) (length i64)] (-> i64)
+(defn cancel-poll :cc (cc/NativeCc/C) [(where (ptr u8)) (length i64)] (-> i64)
   (jit/jit-cancel-poll! (cast String (slice::new where length))))
 
 ;;; 1 when the calling thread runs a compilation's code at compile time: it is
 ;;; in no region of the program, and needs none (`live.rt/compiling-here?`).
-(defn compile-time-thread :cc (cc/C) [] (-> i64)
+(defn compile-time-thread :cc (cc/NativeCc/C) [] (-> i64)
   (if (jit/jit-compile-time-thread?) 1 0))
 
 ;;; TEXT, a diagnostic of the session's last compile, with what live said of the
@@ -1460,7 +1460,7 @@
 ;;; NAME and LENGTH; 0 when the session loaded no code there. The program asks
 ;;; this of each function a thread in a blocking call is inside
 ;;; (`live.rt/resolve-frames!`). Called without the server's lock.
-(defn locate :cc (cc/C) [(address (ptr i8))
+(defn locate :cc (cc/NativeCc/C) [(address (ptr i8))
                          (start (ptr i64))
                          (name (ptr (ptr u8)))
                          (length (ptr i64))] (-> i64)
@@ -1674,7 +1674,7 @@
                 (when (or (= (load status) 0) (not (rt/stood-aside?))) (break))
                 (let [waited (wait-for-program! s)]
                   (place! s (mut none))
-                  (when (match waited (rt/GaveUp [] true) (_ false))
+                  (when (match waited (rt/Reserved/GaveUp [] true) (_ false))
                     (given-up! s)
                     (break))
                   (set! status (send-ahead! s a source ordinary))
@@ -1733,8 +1733,8 @@
                 ; wait for the program with the session free, keep it, and
                 ; send the edit again, at once
                 (match (wait-for-program! s)
-                  (rt/GaveUp [] (do (given-up! s) (break)))
-                  (rt/Had []
+                  (rt/Reserved/GaveUp [] (do (given-up! s) (break)))
+                  (rt/Reserved/Had []
                     (do
                       (set! status (submit-once! s a source places whole))
                       ; what was sent meanwhile may have left the edit not
@@ -1744,7 +1744,7 @@
                       (set! split (if (and (!= (load status) 0) (rt/stood-aside?)) (copy (rt/split-wanted)) ""))
                       0))
                   ; a part of it is to land first
-                  (rt/Split [name] (do (set! split name) 0))))))
+                  (rt/Reserved/Split [name] (do (set! split name) 0))))))
     (load status)))
 
 ;;; Compile SOURCE, an edit, once, as `compile-edit!` says.
@@ -2058,9 +2058,9 @@
                       (rt/stood-aside-for-itself!)
                       (if mine
                           (match (wait-for-program! s)
-                            (rt/Had [] (do (set! reserved true) 0))
-                            (rt/Split [name] (do (String::free! (alloc/malloc-allocator) name) (rt/no-split! true) 0))
-                            (rt/GaveUp [] (do (given-up! s) (set! again false) 0)))
+                            (rt/Reserved/Had [] (do (set! reserved true) 0))
+                            (rt/Reserved/Split [name] (do (String::free! (alloc/malloc-allocator) name) (rt/no-split! true) 0))
+                            (rt/Reserved/GaveUp [] (do (given-up! s) (set! again false) 0)))
                           ; interrupted as it waited for the turn
                           (do (given-up! s) (set! again false) 0))
                       (set! (.editing s) (primitive/cast (ptr Connection) 0))
@@ -2476,7 +2476,7 @@
                 (do
                   ; it only writes the printer's source: it reads nothing of the
                   ; program, so it runs here
-                  (primitive/call-ptr (primitive/cast (fnptr (cc/C) [(ptr StringBuilder)] i64) writes)
+                  (primitive/call-ptr (primitive/cast (fnptr (cc/NativeCc/C) [(ptr StringBuilder)] i64) writes)
                                       (mut printer))
                   (evaluate-printed! c id session ns imports imports-origin code origin print-length
                                      (as-str (load printer))))))
@@ -2494,7 +2494,7 @@
 ; and it lands as one an editor sent would. What the program has of each file
 ; starts as the text the build compiled, which the program's state keeps.
 
-(extern realpath :as "realpath" :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+(extern realpath :as "realpath" :cc (cc/NativeCc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
 
 ;;; PATH as the file it names, absolute and with no links: two spellings of
 ;;; one file are one. None when there is no such file.
@@ -2713,7 +2713,7 @@
           (Err [_] (do (String::free! a path) (String::free! a name) 0))
           (Ok [text]
             (match (files/read-forms a text)
-              (files/Unreadable [message line column]
+              (files/Read/Unreadable [message line column]
                 (do (open-record! report "(unreadable ")
                     (push-quoted! report path)
                     (push-str! report " ") (format! report "{}" line)
@@ -2722,14 +2722,14 @@
                     (push-str! report ")")
                     (String::free! a message) (String::free! a text) (String::free! a path) (String::free! a name)
                     0))
-              (files/Readable [read]
+              (files/Read/Readable [read]
                 (let [(mut all) read
                       (mut forms) (ArrayList::new [files/Form] a)
                       (mut module) ""]
                   (for [k 0 (len all)]
                     (let [f (get all k)]
                       (match (.kind f)
-                        (files/Module [] (when (= (len (load module)) 0) (set! module (copy (.key f))) 0))
+                        (files/FormKind/Module [] (when (= (len (load module)) 0) (set! module (copy (.key f))) 0))
                         (_ (do (push! (mut forms) f) 0)))))
                   (if (= (len (load module)) 0)
                       (do (open-record! report "(no-module ")
@@ -3148,7 +3148,7 @@
                                    :took (copy "") :took-hash 0))
                       (let [fi (- (len (.files s)) 1)]
                         (match (files/plan a (field (elem (mut (.files s)) fi) tracked) text)
-                          (files/Planned [p]
+                          (files/PlanProblem/Planned [p]
                             (let [(mut out) (ArrayList::new [bool] a)
                                   (mut out-deletes) (ArrayList::new [bool] a)
                                   (mut with-rest) (ArrayList::new [bool] a)
@@ -3176,9 +3176,9 @@
                               0))
                           ; it reads as the module it is when the loader found it
                           ; so: anything else is said by the sync of its importer
-                          (files/NotRead [m l c] (do (String::free! a m) (String::free! a text) 0))
-                          (files/ModuleChanged [was now] (do (String::free! a now) (String::free! a text) 0))
-                          (files/NoModule [] (do (String::free! a text) 0))))
+                          (files/PlanProblem/NotRead [m l c] (do (String::free! a m) (String::free! a text) 0))
+                          (files/PlanProblem/ModuleChanged [was now] (do (String::free! a now) (String::free! a text) 0))
+                          (files/PlanProblem/NoModule [] (do (String::free! a text) 0))))
                       0)))))
             (String::free! a baseline)
             0)))))
@@ -3207,7 +3207,7 @@
           (for [i 0 (len (.touched plan))]
             (let [f (get (.forms plan) (get (.touched plan) i))]
               (match (.kind f)
-                (files/Import []
+                (files/FormKind/Import []
                   (when (and (> (len (.key f)) 0)
                              (not (= (.key f) "live"))
                              (not (starts-with? (.key f) "live."))
@@ -3291,16 +3291,16 @@
 ;;; describes a change and is no definition, are not).
 (defn drifted! [(s (ptr Server)) (a (dyn Allocator)) (ns String) (code String)] (-> i64)
   (match (files/read-forms a code)
-    (files/Unreadable [message line column] (do (String::free! a message) 0))
-    (files/Readable [read]
+    (files/Read/Unreadable [message line column] (do (String::free! a message) 0))
+    (files/Read/Readable [read]
       (let [(mut forms) read]
         (for [i 0 (len forms)]
           (let [f (get forms i)
                 text (sub code (.lo f) (.hi f))
                 definition (match (.kind f)
-                             (files/Named [] true)
-                             (files/Impl [] true)
-                             (files/Other [] (not (starts-with? text "(live/")))
+                             (files/FormKind/Named [] true)
+                             (files/FormKind/Impl [] true)
+                             (files/FormKind/Other [] (not (starts-with? text "(live/")))
                              (_ false))]
             ; a definition a file has that an eval deletes: the file's
             ; tracker forgets it, and the next sync sends it again (research
@@ -3370,8 +3370,8 @@
                 (Ok [text]
                   (do
                     (match (files/read-forms a text)
-                      (files/Unreadable [message line column] (do (String::free! a message) 0))
-                      (files/Readable [read]
+                      (files/Read/Unreadable [message line column] (do (String::free! a message) 0))
+                      (files/Read/Readable [read]
                         (let [(mut forms) read]
                           (for [j 0 (len forms)]
                             (let [g (get forms j)]
@@ -3408,7 +3408,7 @@
                               1099511628211)))
     (load h)))
 
-(extern getpid :as "getpid" :cc (cc/C) [] (-> i32))
+(extern getpid :as "getpid" :cc (cc/NativeCc/C) [] (-> i32))
 
 ;;; Where the program says what it lacks of its files, beside `.nrepl-port`:
 ;;; read by `coil check` with the live profile (`live.check`).
@@ -3565,7 +3565,7 @@
               (Ok [text]
                 (do (set! (.looked f) (text-hash text))
                 (match (files/plan a (field f tracked) text)
-                  (files/NotRead [message line column]
+                  (files/PlanProblem/NotRead [message line column]
                     (do (open-record! (mut report) "(unreadable ")
                         (push-quoted! (mut report) (.path f))
                         (push-str! (mut report) " ") (format! (mut report) "{}" line)
@@ -3573,19 +3573,19 @@
                         (push-str! (mut report) " ") (push-quoted! (mut report) message)
                         (push-str! (mut report) ")")
                         (String::free! a message) (String::free! a text) 0))
-                  (files/ModuleChanged [was now]
+                  (files/PlanProblem/ModuleChanged [was now]
                     (do (open-record! (mut report) "(module-changed ")
                         (push-quoted! (mut report) (.path f))
                         (push-str! (mut report) " ") (push-quoted! (mut report) was)
                         (push-str! (mut report) " ") (push-quoted! (mut report) now)
                         (push-str! (mut report) ")")
                         (String::free! a now) (String::free! a text) 0))
-                  (files/NoModule []
+                  (files/PlanProblem/NoModule []
                     (do (open-record! (mut report) "(no-module ")
                         (push-quoted! (mut report) (.path f))
                         (push-str! (mut report) ")")
                         (String::free! a text) 0))
-                  (files/Planned [plan]
+                  (files/PlanProblem/Planned [plan]
                     (let [(mut out) (ArrayList::new [bool] a)
                           (mut out-deletes) (ArrayList::new [bool] a)
                           (mut with-rest) (ArrayList::new [bool] a)
@@ -3809,7 +3809,7 @@
                                 ; sent) live says is defined (research
                                 ; round 38)
                                 (match (.kind form)
-                                  (files/Import []
+                                  (files/FormKind/Import []
                                     (do (open-record! (mut report) "(imported ")
                                         (push-str! (mut report) (.key form))
                                         (push-str! (mut report) ")")
@@ -4474,8 +4474,8 @@
                 (_ (evaluate! c id session ns "" origin code origin print-length)))))
     (leave-session! s)))
 
-(extern pthread_detach :cc (cc/C) [(ptr i8)] (-> i32))
-(extern pthread_exit :cc (cc/C) [(ptr i8)] (-> void))
+(extern pthread_detach :cc (cc/NativeCc/C) [(ptr i8)] (-> i32))
+(extern pthread_exit :cc (cc/NativeCc/C) [(ptr i8)] (-> void))
 
 ; ---- functions compiled when they are called -------------------------------------------
 
@@ -4486,7 +4486,7 @@
 ;;; another has compiled it, or an edit has defined it again. What it came to is said
 ;;; on standard error when it is not simply compiled: there is no request to
 ;;; answer.
-(defn realize :cc (cc/C) [(module (ptr u8))
+(defn realize :cc (cc/NativeCc/C) [(module (ptr u8))
                           (module-length i64)
                           (keys (ptr u8))
                           (keys-length i64)

@@ -6,7 +6,7 @@
     (for [i 0 (primitive/code-count names)]
       (let [n (primitive/code-nth names i)]
         (primitive/warn (primitive/code-nth modules 0)
-          (primitive/code-str (primitive/code-source n) " deps " (match (meta/dependencies n) (primitive/Answer [r] (primitive/code-source r)) (_ "none"))
-             " tail " (match (meta/tail-calls n) (primitive/Answer [r] (primitive/code-source r)) (_ "none")))) 0))
+          (primitive/code-str (primitive/code-source n) " deps " (match (meta/dependencies n) (primitive/ProgramAnswer/Answer [r] (primitive/code-source r)) (_ "none"))
+             " tail " (match (meta/tail-calls n) (primitive/ProgramAnswer/Answer [r] (primitive/code-source r)) (_ "none")))) 0))
     `0))
 (checker say)

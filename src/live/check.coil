@@ -32,8 +32,8 @@
 (import "coil.reader" :as reader)
 (import "coil.meta" :use [user-module?])
 
-(extern kill :as "kill" :cc (cc/C) [i32 i32] (-> i32))
-(extern realpath :as "realpath" :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+(extern kill :as "kill" :cc (cc/NativeCc/C) [i32 i32] (-> i32))
+(extern realpath :as "realpath" :cc (cc/NativeCc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
 
 ;;; As `live.nrepl/text-hash`: which save of a file a status is about.
 (defn text-hash [(text (slice u8))] (-> i64)

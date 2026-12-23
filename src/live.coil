@@ -1282,15 +1282,15 @@
 ;;; out anew (`cast-by-program?` asks for those).
 (defn dependents-of [(target Code)] (-> Code)
   (match (meta/dependents target)
-    (primitive/Answer [records] (but-casts records))
-    (primitive/NotInProgram [] `())
-    (primitive/NoProgram [] `())))
+    (primitive/ProgramAnswer/Answer [records] (but-casts records))
+    (primitive/ProgramAnswer/NotInProgram [] `())
+    (primitive/ProgramAnswer/NoProgram [] `())))
 
 (defn dependencies-of [(name Code)] (-> Code)
   (match (meta/dependencies name)
-    (primitive/Answer [records] (but-casts records))
-    (primitive/NotInProgram [] `())
-    (primitive/NoProgram [] `())))
+    (primitive/ProgramAnswer/Answer [records] (but-casts records))
+    (primitive/ProgramAnswer/NotInProgram [] `())
+    (primitive/ProgramAnswer/NoProgram [] `())))
 
 (defn but-casts [(records Code)] (-> Code)
   (let [(mut some) false]
@@ -1524,22 +1524,22 @@
               (primitive/code-nth type-form 0)
               type-form)]
     (match (primitive/code-type-ref type-head)
-      (primitive/NamesNoType [] `())
-      (primitive/NamesType [type]
+      (primitive/TypeRef/NamesNoType [] `())
+      (primitive/TypeRef/NamesType [type]
                            (if (inherent? f)
                                `(~(primitive/syntax->datum (primitive/code-symbol (primitive/code-symbol (primitive/code-symbol "inherent$"
                                                                                                                                 type)
                                                                                                          "$")
                                                                                   name)))
                                (match (primitive/code-decl (primitive/code-nth f at))
-                                 (primitive/Declared [_ _ trait _]
+                                 (primitive/DeclAnswer/Declared [_ _ trait _]
                                                      `(~(primitive/syntax->datum (primitive/code-symbol (primitive/code-symbol (primitive/code-symbol (primitive/code-symbol trait
                                                                                                                                                              "$")
                                                                                                                                       type)
                                                                                                                "$")
                                                                                         name))))
-                                 (primitive/DeclUnresolved [] `())
-                                 (primitive/DeclAmbiguous [] `())))))))
+                                 (primitive/DeclAnswer/DeclUnresolved [] `())
+                                 (primitive/DeclAnswer/DeclAmbiguous [] `())))))))
 
 ;;; The instances of generics the session has made, as the compiler reports them
 ;;; (`code-session-monomorphs`), but for those of a type as an earlier edit read its
@@ -1708,9 +1708,9 @@
 (defn checked-module? [(module Code)] (-> bool)
   (match (primitive/definition-kind (qualified module
                                                (primitive/syntax->datum (primitive/code-symbol (module-checker)))))
-    (primitive/KindIs [_] true)
-    (primitive/KindNotInProgram [] false)
-    (primitive/KindNoProgram [] false)))
+    (primitive/KindAnswer/KindIs [_] true)
+    (primitive/KindAnswer/KindNotInProgram [] false)
+    (primitive/KindAnswer/KindNoProgram [] false)))
 
 ;;; A lowering of forms L's submission adds to MODULE, another module than
 ;;; L's: what L keeps for the whole submission is shared, and what it adds to
@@ -1905,22 +1905,22 @@
                (match (get (load (.handled l)) (primitive/code-str "storage gone " q)) (Some [_] false) (None [] true)))
       (set! seen q 1)
       (match (primitive/definition-source target)
-        (primitive/Answer [form]
+        (primitive/ProgramAnswer/Answer [form]
                           (do
                             (primitive/code-list-push! (.elsewhere l) `(~module (retire-defn ~name)))
                             (primitive/code-list-push! (.elsewhere l) `(~module ~(written-at form name)))
                             0))
-        (primitive/NotInProgram [] 0)
-        (primitive/NoProgram [] 0))
+        (primitive/ProgramAnswer/NotInProgram [] 0)
+        (primitive/ProgramAnswer/NoProgram [] 0))
       0)
     0))
 
 ;;; Whether the program has a definition TARGET, a qualified name.
 (defn defined? [(target Code)] (-> bool)
   (match (primitive/definition-kind target)
-    (primitive/KindIs [_] true)
-    (primitive/KindNotInProgram [] false)
-    (primitive/KindNoProgram [] false)))
+    (primitive/KindAnswer/KindIs [_] true)
+    (primitive/KindAnswer/KindNotInProgram [] false)
+    (primitive/KindAnswer/KindNoProgram [] false)))
 
 ;;; What this edit lays out anew, once every type is, goes through stubs as it is
 ;;; now (research round 64). A function or method the edit defines again itself is
@@ -2198,9 +2198,9 @@
 ;;; Whether the program serves edits, and so can compile what is left for later.
 (defn serves? [] (-> bool)
   (match (primitive/definition-kind (primitive/syntax->datum (primitive/code-symbol "live.nrepl.start!")))
-    (primitive/KindIs [_] true)
-    (primitive/KindNotInProgram [] false)
-    (primitive/KindNoProgram [] false)))
+    (primitive/KindAnswer/KindIs [_] true)
+    (primitive/KindAnswer/KindNotInProgram [] false)
+    (primitive/KindAnswer/KindNoProgram [] false)))
 
 ;;; Add the dependents of TARGET, a definition this edit retires, to the
 ;;; submission again from their accepted source, each as a new implementation
@@ -2367,9 +2367,9 @@
   (let [records (dependencies-of name)
         calls
           (match (meta/tail-calls name)
-            (primitive/Answer [names] names)
-            (primitive/NotInProgram [] `())
-            (primitive/NoProgram [] `()))
+            (primitive/ProgramAnswer/Answer [names] names)
+            (primitive/ProgramAnswer/NotInProgram [] `())
+            (primitive/ProgramAnswer/NoProgram [] `()))
         exact (primitive/exact-tail-calls?)
         (mut unnamed) (not exact)]
     (for [i 0 (primitive/code-count calls)]
@@ -2524,9 +2524,9 @@
     (and (match (find text "--") (Some [_] false) (None [] true))
          (live-module? (primitive/datum->syntax target (module-of-name text)))
          (match (primitive/definition-kind target)
-           (primitive/KindIs [kind] (match kind (primitive/Function [] true) (primitive/Generic [] true) (_ false)))
-           (primitive/KindNotInProgram [] false)
-           (primitive/KindNoProgram [] false)))))
+           (primitive/KindAnswer/KindIs [kind] (match kind (primitive/DefinitionKind/Function [] true) (primitive/DefinitionKind/Generic [] true) (_ false)))
+           (primitive/KindAnswer/KindNotInProgram [] false)
+           (primitive/KindAnswer/KindNoProgram [] false)))))
 
 ;;; What a holder calls is one when it takes what may be a pointer.
 (defn note-taker! [(l (ptr Lowering)) (entries (ptr Table)) (e Code)] (-> i64)
@@ -2541,7 +2541,7 @@
     (note-text! l (primitive/code-source target))
     (when (note-calls! l entries target)
       (match (primitive/definition-source target)
-        (primitive/Answer [f] (note-bounds! l entries f))
+        (primitive/ProgramAnswer/Answer [f] (note-bounds! l entries f))
         (_ 0))
       0)
     0)
@@ -2597,9 +2597,9 @@
 ;;; Whether MODULE, a symbol, is one live has made live.
 (defn live-module? [(module Code)] (-> bool)
   (match (primitive/definition-kind (qualified module (primitive/syntax->datum (primitive/code-symbol (module-namer)))))
-    (primitive/KindIs [_] true)
-    (primitive/KindNotInProgram [] false)
-    (primitive/KindNoProgram [] false)))
+    (primitive/KindAnswer/KindIs [_] true)
+    (primitive/KindAnswer/KindNotInProgram [] false)
+    (primitive/KindAnswer/KindNoProgram [] false)))
 
 ;;; Whether a call of E may give it a pointer into a value this edit lays out anew: of a
 ;;; generic, at the type arguments of one of its instances.
@@ -2651,8 +2651,8 @@
 ;;; as the compiler writes a type argument; "" when it names none.
 (defn type-named [(type Code)] (-> String)
   (match (primitive/code-type-ref type)
-    (primitive/NamesType [name] (primitive/code-source name))
-    (primitive/NamesNoType []
+    (primitive/TypeRef/NamesType [name] (primitive/code-source name))
+    (primitive/TypeRef/NamesNoType []
                            (match (find (primitive/code-source type) ".")
                              (Some [_] (primitive/code-source type))
                              (None [] "")))))
@@ -2675,10 +2675,10 @@
 (defn note-type-inside! [(l (ptr Lowering)) (type Code) (parameters Code)] (-> i64)
   (cond (primitive/code-sym? type)
           (match (primitive/code-type-ref type)
-            (primitive/NamesType [name] (note-inside! l (primitive/code-source name)))
+            (primitive/TypeRef/NamesType [name] (note-inside! l (primitive/code-source name)))
             ; a number or a truth, a type parameter, whose argument is looked at where
             ; it is given, or an alias
-            (primitive/NamesNoType []
+            (primitive/TypeRef/NamesNoType []
                                    (let [text (primitive/code-source type)]
                                      (first-time? l (primitive/code-str "inside " text))
                                      (when (and (may-point? type) (not (has-symbol? parameters text)))
@@ -3222,7 +3222,7 @@
                                                        "-"
                                                        (primitive/int->str at)))]
     (primitive/code-list-push! (.out l)
-                               `(defn* ~name :cc (cc/C) [] (-> i64)
+                               `(defn* ~name :cc (cc/NativeCc/C) [] (-> i64)
                                   (do ~@(reload/body f 1 (primitive/code-count f)) 0)))
     (primitive/code-list-push! (.migrations l)
                                `(rt/migration! (primitive/fnptr-of ~name)))
@@ -3653,16 +3653,16 @@
                       (primitive/code-eq head `const)))))
       ""
       (match (primitive/definition-kind (qualified module (primitive/code-nth f 1)))
-        (primitive/KindNotInProgram [] "")
-        (primitive/KindNoProgram [] "")
-        (primitive/KindIs [kind]
+        (primitive/KindAnswer/KindNotInProgram [] "")
+        (primitive/KindAnswer/KindNoProgram [] "")
+        (primitive/KindAnswer/KindIs [kind]
                           (match kind
-                            (primitive/Struct [] "struct")
-                            (primitive/Sum [] "sum type")
-                            (primitive/Trait [] "trait")
-                            (primitive/Alias [] "alias")
-                            (primitive/Def [] "global")
-                            (primitive/Const [] "constant")
+                            (primitive/DefinitionKind/Struct [] "struct")
+                            (primitive/DefinitionKind/Sum [] "sum type")
+                            (primitive/DefinitionKind/Trait [] "trait")
+                            (primitive/DefinitionKind/Alias [] "alias")
+                            (primitive/DefinitionKind/Def [] "global")
+                            (primitive/DefinitionKind/Const [] "constant")
                             (_ ""))))))
 
 ;;; Refuse F, which changes a KIND live cannot change yet: the edit is rejected
@@ -3790,8 +3790,8 @@
 (defn names-type? [(written Code) (wanted String)] (-> bool)
   (cond (primitive/code-sym? written)
           (match (primitive/code-type-ref written)
-            (primitive/NamesType [type] (= (primitive/code-source type) wanted))
-            (primitive/NamesNoType [] false))
+            (primitive/TypeRef/NamesType [type] (= (primitive/code-source type) wanted))
+            (primitive/TypeRef/NamesNoType [] false))
         (or (primitive/code-list? written) (primitive/code-vector? written))
           (let [(mut found) false]
             (for [i 0 (primitive/code-count written)]
@@ -4063,9 +4063,9 @@
   (let [out (primitive/code-list-new)]
     (imports-among! out
                     (match (primitive/module-header module)
-                      (primitive/Answer [forms] forms)
-                      (primitive/NotInProgram [] `())
-                      (primitive/NoProgram [] `()))
+                      (primitive/ProgramAnswer/Answer [forms] forms)
+                      (primitive/ProgramAnswer/NotInProgram [] `())
+                      (primitive/ProgramAnswer/NoProgram [] `()))
                     path)
     (when (same-text? module (.module l)) (imports-among! out (.forms l) path) 0)
     (primitive/code-list-done out)))
@@ -4271,13 +4271,13 @@
                 spelled (primitive/code-source owner)
                 type
                   (match (primitive/definition-kind owner)
-                    (primitive/KindIs [kind]
+                    (primitive/KindAnswer/KindIs [kind]
                                       (match kind
-                                        (primitive/Struct [] true)
-                                        (primitive/Sum [] true)
+                                        (primitive/DefinitionKind/Struct [] true)
+                                        (primitive/DefinitionKind/Sum [] true)
                                         (_ false)))
-                    (primitive/KindNotInProgram [] false)
-                    (primitive/KindNoProgram [] false))]
+                    (primitive/KindAnswer/KindNotInProgram [] false)
+                    (primitive/KindAnswer/KindNoProgram [] false))]
             (when (and type
                        (not (named? (mut out) spelled))
                        (match (find spelled "--was-") (Some [_] false) (None [] true))
@@ -5259,9 +5259,9 @@
             spelled (primitive/code-source owner)
             global
               (match (primitive/definition-kind owner)
-                (primitive/KindIs [kind] (match kind (primitive/Def [] true) (_ false)))
-                (primitive/KindNotInProgram [] false)
-                (primitive/KindNoProgram [] false))]
+                (primitive/KindAnswer/KindIs [kind] (match kind (primitive/DefinitionKind/Def [] true) (_ false)))
+                (primitive/KindAnswer/KindNotInProgram [] false)
+                (primitive/KindAnswer/KindNoProgram [] false))]
         (when global
           (let [short (last-part spelled)
                 local (primitive/datum->syntax name short)
@@ -5326,9 +5326,9 @@
       (let [owner (primitive/code-nth (primitive/code-nth owners i) 0)
             spelled (primitive/code-source owner)]
         (when (match (primitive/definition-kind owner)
-                (primitive/KindIs [kind] (match kind (primitive/Const [] true) (_ false)))
-                (primitive/KindNotInProgram [] false)
-                (primitive/KindNoProgram [] false))
+                (primitive/KindAnswer/KindIs [kind] (match kind (primitive/DefinitionKind/Const [] true) (_ false)))
+                (primitive/KindAnswer/KindNotInProgram [] false)
+                (primitive/KindAnswer/KindNoProgram [] false))
           (let [where (primitive/code-str (module-of-name spelled) " " (last-part spelled))
                 key (primitive/code-str "const " where)
                 known (records-get (.roots l) key)
@@ -5470,9 +5470,9 @@
 ;;; Whether OWNER, as the compiler names it, is a constant of the program.
 (defn constant? [(owner Code)] (-> bool)
   (match (primitive/definition-kind owner)
-    (primitive/KindIs [kind] (match kind (primitive/Const [] true) (_ false)))
-    (primitive/KindNotInProgram [] false)
-    (primitive/KindNoProgram [] false)))
+    (primitive/KindAnswer/KindIs [kind] (match kind (primitive/DefinitionKind/Const [] true) (_ false)))
+    (primitive/KindAnswer/KindNotInProgram [] false)
+    (primitive/KindAnswer/KindNoProgram [] false)))
 
 ;;; Whether the value of TARGET, a constant, or a live function or method with
 ;;; something computed in its code, is computed from what RECORDS are the dependents of
@@ -5757,9 +5757,9 @@
 
 (defn in-program? [(target Code)] (-> bool)
   (match (primitive/definition-kind target)
-    (primitive/KindIs [_] true)
-    (primitive/KindNotInProgram [] false)
-    (primitive/KindNoProgram [] false)))
+    (primitive/KindAnswer/KindIs [_] true)
+    (primitive/KindAnswer/KindNotInProgram [] false)
+    (primitive/KindAnswer/KindNoProgram [] false)))
 
 ;;; F, a constant of L's module with KEY, is defined as F says, with what it runs at
 ;;; compile time as the program has it. What that may be is not the compiler's to say
@@ -5834,13 +5834,13 @@
                           (starts-with? (last-part (primitive/code-source owner)) "hoisted$")
                           (and constants (constant? owner))
                           (match (primitive/definition-kind owner)
-                            (primitive/KindIs [kind]
+                            (primitive/KindAnswer/KindIs [kind]
                                               (match kind
-                                                (primitive/Function [] true)
-                                                (primitive/Generic [] true)
+                                                (primitive/DefinitionKind/Function [] true)
+                                                (primitive/DefinitionKind/Generic [] true)
                                                 (_ false)))
-                            (primitive/KindNotInProgram [] false)
-                            (primitive/KindNoProgram [] false)))
+                            (primitive/KindAnswer/KindNotInProgram [] false)
+                            (primitive/KindAnswer/KindNoProgram [] false)))
                   (if (< (load position) 0)
                       (reach! (mut queue) (mut seen) owner)
                       ; a live function's or method's implementation, by what a
@@ -5883,7 +5883,7 @@
   (unless (.looking t)
     (set! (.looking t) true)
     (match (meta/dependents (primitive/syntax->datum (primitive/code-symbol "coil.core.comptime")))
-      (primitive/Answer [records]
+      (primitive/ProgramAnswer/Answer [records]
                         (do
                           (for [i 0 (primitive/code-count records)]
                             (let [owner (primitive/code-nth (primitive/code-nth records i) 0)]
@@ -5892,8 +5892,8 @@
                                 (found! t owner)
                                 0)))
                           0))
-      (primitive/NotInProgram [] 0)
-      (primitive/NoProgram [] 0))
+      (primitive/ProgramAnswer/NotInProgram [] 0)
+      (primitive/ProgramAnswer/NoProgram [] 0))
     (let [roots (state-roots (session/accepted `live.program (empty-state)))]
       (for [i 0 (primitive/code-count roots)]
         (let [record (primitive/code-nth roots i)]
@@ -6347,13 +6347,13 @@
     (and (match (find text "--") (Some [_] false) (None [] true))
          (match (find text "$") (Some [_] false) (None [] true))
          (match (primitive/definition-kind owner)
-           (primitive/KindIs [kind]
+           (primitive/KindAnswer/KindIs [kind]
                              (match kind
-                               (primitive/Function [] true)
-                               (primitive/Generic [] true)
+                               (primitive/DefinitionKind/Function [] true)
+                               (primitive/DefinitionKind/Generic [] true)
                                (_ false)))
-           (primitive/KindNotInProgram [] false)
-           (primitive/KindNoProgram [] false))
+           (primitive/KindAnswer/KindNotInProgram [] false)
+           (primitive/KindAnswer/KindNoProgram [] false))
          (not (live-owner? entries owner))
          ; not an implementation, spelled as its function is and another
          ; identifier: one this edit has compiled again already. `main` is
@@ -6533,9 +6533,9 @@
 ;;; takes or answers one by value.
 (defn casts? [(target Code) (q String)] (-> bool)
   (let [records (match (meta/dependencies target)
-                  (primitive/Answer [records] records)
-                  (primitive/NotInProgram [] `())
-                  (primitive/NoProgram [] `()))
+                  (primitive/ProgramAnswer/Answer [records] records)
+                  (primitive/ProgramAnswer/NotInProgram [] `())
+                  (primitive/ProgramAnswer/NoProgram [] `()))
         (mut found) false]
     (for [i 0 (primitive/code-count records)]
       (let [record (primitive/code-nth records i)]
@@ -6789,9 +6789,9 @@
               (match (primitive/module-impls (cond (= m 0) (primitive/datum->syntax anchor own)
                                                    (= m 1) module
                                                    :else (primitive/datum->syntax anchor "live.rt")))
-                (primitive/Answer [forms] forms)
-                (primitive/NotInProgram [] `())
-                (primitive/NoProgram [] `()))]
+                (primitive/ProgramAnswer/Answer [forms] forms)
+                (primitive/ProgramAnswer/NotInProgram [] `())
+                (primitive/ProgramAnswer/NoProgram [] `()))]
         (for [i 0 (primitive/code-count impls)]
           (let [f (primitive/code-nth impls i)]
             (when (and (primitive/code-list? f)
@@ -7008,10 +7008,10 @@
         v (primitive/code-nth now 2)]
     (set! (.handled l) "key counters" (+ made 1))
     (primitive/code-list-push! (.out l)
-                               `(defn* ~snapshot :cc (cc/C) [(~held (ptr u8)) (~kept (ptr u8))] (-> (ptr u8))
+                               `(defn* ~snapshot :cc (cc/NativeCc/C) [(~held (ptr u8)) (~kept (ptr u8))] (-> (ptr u8))
                                   (rt/keys-snapshot [~k ~v] ~held ~kept)))
     (primitive/code-list-push! (.out l)
-                               `(defn* ~counter :cc (cc/C) [(~held (ptr u8)) (~kept (ptr u8))] (-> i64)
+                               `(defn* ~counter :cc (cc/NativeCc/C) [(~held (ptr u8)) (~kept (ptr u8))] (-> i64)
                                   (rt/keys-stale [~k ~v] ~held ~kept)))
     (primitive/code-list-push! (.leftovers l) `(~(.module l) defn ~snapshot))
     (primitive/code-list-push! (.leftovers l) `(~(.module l) defn ~counter))
@@ -7028,12 +7028,12 @@
                                                              "-"
                                                              (primitive/int->str made)))]
       (primitive/code-list-push! (.out l)
-                                 `(defn* ~sizer :cc (cc/C) [(~held (ptr u8))] (-> i64)
+                                 `(defn* ~sizer :cc (cc/NativeCc/C) [(~held (ptr u8))] (-> i64)
                                     (len (primitive/load (rt/at-bytes [~now] ~held)))))
       (primitive/code-list-push! (.leftovers l) `(~(.module l) defn ~sizer))
       ; an empty one is of its keys as they are now (research round 64)
       (primitive/code-list-push! (.out l)
-                                 `(defn* ~again :cc (cc/C) [(~held (ptr u8))] (-> i64)
+                                 `(defn* ~again :cc (cc/NativeCc/C) [(~held (ptr u8))] (-> i64)
                                     (rt/empty-map-again! [~k ~v ~(primitive/code-nth before 1) ~(primitive/code-nth before 2)]
                                                          ~held)))
       (primitive/code-list-push! (.leftovers l) `(~(.module l) defn ~again))
@@ -7043,7 +7043,7 @@
                                                                  "-"
                                                                  (primitive/int->str made)))]
         (primitive/code-list-push! (.out l)
-                                   `(defn* ~dropper :cc (cc/C) [(~held (ptr u8))] (-> i64)
+                                   `(defn* ~dropper :cc (cc/NativeCc/C) [(~held (ptr u8))] (-> i64)
                                       (rt/keys-drop ~held)))
         (primitive/code-list-push! (.leftovers l) `(~(.module l) defn ~dropper))
         (primitive/code-list-push! (.notes l)
@@ -7137,9 +7137,9 @@
             (mut said) (HashMap::new [String i64] (malloc-allocator))
             impls
               (match (primitive/module-impls (.module l))
-                (primitive/Answer [forms] forms)
-                (primitive/NotInProgram [] `())
-                (primitive/NoProgram [] `()))]
+                (primitive/ProgramAnswer/Answer [forms] forms)
+                (primitive/ProgramAnswer/NotInProgram [] `())
+                (primitive/ProgramAnswer/NoProgram [] `()))]
         (for [i 1 (primitive/code-count made)]
           (let [item (primitive/code-nth made i)]
             (when (and (primitive/code-list? item)
@@ -7263,9 +7263,9 @@
 (defn generics-named [(short String) (sum bool)] (-> Code)
   (let [all
           (match (primitive/definitions-of-kind (if sum `Sum `Struct))
-            (primitive/Answer [names] names)
-            (primitive/NotInProgram [] `())
-            (primitive/NoProgram [] `()))
+            (primitive/ProgramAnswer/Answer [names] names)
+            (primitive/ProgramAnswer/NotInProgram [] `())
+            (primitive/ProgramAnswer/NoProgram [] `()))
         out (primitive/code-list-new)
         tail (primitive/code-str "." short)]
     (for [i 0 (primitive/code-count all)]
@@ -7339,9 +7339,9 @@
         (mut own) 0
         impls
           (match (primitive/module-impls (.module l))
-            (primitive/Answer [forms] forms)
-            (primitive/NotInProgram [] `())
-            (primitive/NoProgram [] `()))]
+            (primitive/ProgramAnswer/Answer [forms] forms)
+            (primitive/ProgramAnswer/NotInProgram [] `())
+            (primitive/ProgramAnswer/NoProgram [] `()))]
     (for [i 1 (primitive/code-count made)]
       (let [item (primitive/code-nth made i)]
         (when (and (primitive/code-list? item)
@@ -7385,9 +7385,9 @@
                         head (primitive/datum->syntax anchor generic)
                         source
                           (match (primitive/definition-source (primitive/code-nth candidates c))
-                            (primitive/Answer [form] form)
-                            (primitive/NotInProgram [] `())
-                            (primitive/NoProgram [] `()))]
+                            (primitive/ProgramAnswer/Answer [form] form)
+                            (primitive/ProgramAnswer/NotInProgram [] `())
+                            (primitive/ProgramAnswer/NoProgram [] `()))]
                     (when (and (entry? source)
                                (= (primitive/code-count (parameters-of-type source))
                                   (primitive/code-count arguments)))
@@ -7681,9 +7681,9 @@
         object `(dyn ~name)]
     (let [impls
             (match (primitive/module-impls (.module l))
-              (primitive/Answer [forms] forms)
-              (primitive/NotInProgram [] `())
-              (primitive/NoProgram [] `()))
+              (primitive/ProgramAnswer/Answer [forms] forms)
+              (primitive/ProgramAnswer/NotInProgram [] `())
+              (primitive/ProgramAnswer/NoProgram [] `()))
           had (instance-impl-of impls "Reshape" object)]
       ; The impls below are alike in every edit: they ask the landing edit
       ; what it does. Declared once, they stay: one retired and declared
@@ -7829,9 +7829,9 @@
                      (names (ptr (ArrayList String)))] (-> i64)
   (let [cast
           (match (meta/cast-structs)
-            (primitive/Answer [records] records)
-            (primitive/NotInProgram [] `())
-            (primitive/NoProgram [] `()))]
+            (primitive/ProgramAnswer/Answer [records] records)
+            (primitive/ProgramAnswer/NotInProgram [] `())
+            (primitive/ProgramAnswer/NoProgram [] `()))]
     (for [i 0 (len (load names))]
       (let [q (get (load names) i)
             key (primitive/code-str "cast " q)
@@ -7872,7 +7872,7 @@
 (defn casters? [(l (ptr Lowering)) (entries (ptr Table)) (name Code) (q String) (naming bool)] (-> bool)
   (let [(mut found) false]
     (match (meta/dependents (qualified-symbol name q))
-      (primitive/Answer [records]
+      (primitive/ProgramAnswer/Answer [records]
                         (for [i 0 (primitive/code-count records)]
                           (let [record (primitive/code-nth records i)
                                 owner (primitive/code-nth record 0)]
@@ -7884,8 +7884,8 @@
                                            (fixed-function? l entries owner)))
                               (set! found true)
                               0))))
-      (primitive/NotInProgram [] 0)
-      (primitive/NoProgram [] 0))
+      (primitive/ProgramAnswer/NotInProgram [] 0)
+      (primitive/ProgramAnswer/NoProgram [] 0))
     (load found)))
 
 ;;; Whether OWNER, as the compiler answers it, is what a live function or method is
@@ -8011,15 +8011,15 @@
 ;;; compiled or defined again, and otherwise the kind of definition it is.
 (defn fixed-by-constant [(q Code)] (-> String)
   (match (primitive/definition-kind q)
-    (primitive/KindNotInProgram [] "")
-    (primitive/KindNoProgram [] "")
-    (primitive/KindIs [kind]
+    (primitive/KindAnswer/KindNotInProgram [] "")
+    (primitive/KindAnswer/KindNoProgram [] "")
+    (primitive/KindAnswer/KindIs [kind]
                       (match kind
-                        (primitive/Struct [] "struct")
-                        (primitive/Sum [] "sum type")
-                        (primitive/Trait [] "trait")
-                        (primitive/Alias [] "alias")
-                        (primitive/Const [] "constant")
+                        (primitive/DefinitionKind/Struct [] "struct")
+                        (primitive/DefinitionKind/Sum [] "sum type")
+                        (primitive/DefinitionKind/Trait [] "trait")
+                        (primitive/DefinitionKind/Alias [] "alias")
+                        (primitive/DefinitionKind/Const [] "constant")
                         (_ "")))))
 
 ;;; What, of the dependent RECORD of a constant (`(OWNER KIND WHERE…)`, as the
@@ -8040,9 +8040,9 @@
           ; body: either was made from the constant's value, and the global
           ; keeps what its cell holds (research round 30)
           (match (primitive/definition-kind owner)
-            (primitive/KindIs [k] (match k (primitive/Def [] true) (_ false)))
-            (primitive/KindNotInProgram [] false)
-            (primitive/KindNoProgram [] false))
+            (primitive/KindAnswer/KindIs [k] (match k (primitive/DefinitionKind/Def [] true) (_ false)))
+            (primitive/KindAnswer/KindNotInProgram [] false)
+            (primitive/KindAnswer/KindNoProgram [] false))
             "global"
           :else "")))
 
@@ -8096,9 +8096,9 @@
         known (records-get (.roots l) key)
         defined
           (match (primitive/definition-kind target)
-            (primitive/KindIs [_] true)
-            (primitive/KindNotInProgram [] false)
-            (primitive/KindNoProgram [] false))]
+            (primitive/KindAnswer/KindIs [_] true)
+            (primitive/KindAnswer/KindNotInProgram [] false)
+            (primitive/KindAnswer/KindNoProgram [] false))]
     (cond (and (not defined) (refuse-computed! l entries f (primitive/code-source name))) 0
           (not defined)
             (do
@@ -8446,9 +8446,9 @@
         new
           (match (primitive/definition-kind (qualified (.module l)
                                                        (primitive/syntax->datum (primitive/code-symbol (module-namer)))))
-            (primitive/KindNotInProgram [] true)
-            (primitive/KindNoProgram [] true)
-            (primitive/KindIs [_] false))]
+            (primitive/KindAnswer/KindNotInProgram [] true)
+            (primitive/KindAnswer/KindNoProgram [] true)
+            (primitive/KindAnswer/KindIs [_] false))]
     (set! (.checked l) (if new (imports-live? m) (checked-module? (.module l))))
     (primitive/code-list-push! (.out l) (.module l))
     ; a module the program does not have yet gets the function that says
@@ -8520,11 +8520,11 @@
                    ; evaluates, which it retires itself
                    (not (starts-with? (primitive/code-source (primitive/code-nth f 1)) "__"))
                    (match (primitive/definition-kind (qualified (.module l) (primitive/code-nth f 1)))
-                     (primitive/KindIs [_] true)
-                     (primitive/KindNotInProgram [] false)
-                     (primitive/KindNoProgram [] false)))
+                     (primitive/KindAnswer/KindIs [_] true)
+                     (primitive/KindAnswer/KindNotInProgram [] false)
+                     (primitive/KindAnswer/KindNoProgram [] false)))
                 (unless (match (primitive/definition-source (qualified (.module l) (primitive/code-nth f 1)))
-                          (primitive/Answer [accepted] (same-text? accepted f))
+                          (primitive/ProgramAnswer/Answer [accepted] (same-text? accepted f))
                           (_ false))
                   (primitive/code-session-condition! (not-implemented))
                   (primitive/report f
@@ -8606,9 +8606,9 @@
                              (commits? m)
                              (> (len (defined-name f)) 0)
                              (match (primitive/definition-kind (qualified (.module l) (primitive/code-nth f 1)))
-                               (primitive/KindIs [_] false)
-                               (primitive/KindNotInProgram [] true)
-                               (primitive/KindNoProgram [] false)))
+                               (primitive/KindAnswer/KindIs [_] false)
+                               (primitive/KindAnswer/KindNotInProgram [] true)
+                               (primitive/KindAnswer/KindNoProgram [] false)))
                     (primitive/code-list-push! (.report l) `(defined ~(primitive/code-nth f 1)))
                     0)
                   0))))
@@ -8850,9 +8850,9 @@
         (Some [_] true)
         (None [] false))
       (match (primitive/definition-kind (qualified module (primitive/syntax->datum (primitive/code-symbol (walker-name)))))
-        (primitive/KindIs [_] true)
-        (primitive/KindNotInProgram [] false)
-        (primitive/KindNoProgram [] false))))
+        (primitive/KindAnswer/KindIs [_] true)
+        (primitive/KindAnswer/KindNotInProgram [] false)
+        (primitive/KindAnswer/KindNoProgram [] false))))
 
 ;;; What the entry of L's edit calls to visit the pointers every global of the
 ;;; program holds: each module's walker.
@@ -8898,9 +8898,9 @@
           (primitive/code-list-push! steps `(rt/repoint-root! ~(primitive/code-nth r 1)))
           0)))
     (match (primitive/definition-kind (qualified module (primitive/syntax->datum (primitive/code-symbol (walker-name)))))
-      (primitive/KindIs [_] (do (primitive/code-list-push! out `(retire-defn ~name)) 0))
-      (primitive/KindNotInProgram [] 0)
-      (primitive/KindNoProgram [] 0))
+      (primitive/KindAnswer/KindIs [_] (do (primitive/code-list-push! out `(retire-defn ~name)) 0))
+      (primitive/KindAnswer/KindNotInProgram [] 0)
+      (primitive/KindAnswer/KindNoProgram [] 0))
     (primitive/code-list-push! out
                                `(defn* ~name [] (-> i64)
                                   ~@(primitive/code-list-done steps)
@@ -9108,7 +9108,7 @@
         (when (alias-form-of? f name) (set! found (primitive/code-nth f 2)) 0)))
     (when (same-text? (load found) name)
       (match (primitive/definition-source (qualified (primitive/code-nth m 0) name))
-        (primitive/Answer [f] (when (alias-form-of? f name) (set! found (primitive/code-nth f 2)) 0))
+        (primitive/ProgramAnswer/Answer [f] (when (alias-form-of? f name) (set! found (primitive/code-nth f 2)) 0))
         (_ 0))
       0)
     (if (primitive/code-sym? (load found)) (load found) name)))
@@ -9186,7 +9186,7 @@
   (if (or (exported-by-value? m f)
           (and (not (entry? (entry-of entries (primitive/code-nth m 0) (primitive/code-nth f 1))))
                (match (primitive/definition-source (qualified (primitive/code-nth m 0) (primitive/code-nth f 1)))
-                 (primitive/Answer [had] (headed? had `defn*))
+                 (primitive/ProgramAnswer/Answer [had] (headed? had `defn*))
                  (_ false))))
       (primitive/code-list-like f `(defn* ~@(reload/body f 1 (primitive/code-count f))))
       f))
@@ -9241,9 +9241,9 @@
               (let [owner (primitive/code-nth (primitive/code-nth owners i) 0)
                     q (primitive/code-source owner)]
                 (when (match (primitive/definition-kind owner)
-                        (primitive/KindIs [kind] (match kind (primitive/Struct [] true) (primitive/Sum [] true) (_ false)))
-                        (primitive/KindNotInProgram [] false)
-                        (primitive/KindNoProgram [] false))
+                        (primitive/KindAnswer/KindIs [kind] (match kind (primitive/DefinitionKind/Struct [] true) (primitive/DefinitionKind/Sum [] true) (_ false)))
+                        (primitive/KindAnswer/KindNotInProgram [] false)
+                        (primitive/KindAnswer/KindNoProgram [] false))
                   (if (ends-with? q "-vtable")
                       (let [trait (sub q 0 (- (len q) 7))]
                         (unless (named? (mut out) trait) (push! (mut out) trait) 0)
@@ -9609,7 +9609,7 @@
         i (primitive/gensym)
         o (primitive/gensym)
         at (primitive/gensym)]
-    `(defn* ~through :cc (cc/C) [] (-> i64)
+    `(defn* ~through :cc (cc/NativeCc/C) [] (-> i64)
        (let [(mut ~objects) (rt/closures-of ~(type-text module name))]
          (for [~i 0 (len ~objects)]
            (let [~o (rt/at-bytes [~name] (primitive/cast (ptr u8) (get ~objects ~i)))
@@ -9654,13 +9654,13 @@
 ;;; own.
 (defn code-setters [(module Code) (name Code)] (-> Code)
   (match (meta/dependents (qualified module (suffixed name "-set-code!")))
-    (primitive/Answer [records]
+    (primitive/ProgramAnswer/Answer [records]
                       (let [out (primitive/code-list-new)]
                         (for [i 0 (primitive/code-count records)]
                           (primitive/code-list-push! out (primitive/code-nth (primitive/code-nth records i) 0)))
                         (primitive/code-list-done out)))
-    (primitive/NotInProgram [] `())
-    (primitive/NoProgram [] `())))
+    (primitive/ProgramAnswer/NotInProgram [] `())
+    (primitive/ProgramAnswer/NoProgram [] `())))
 
 ;;; Whether the code of the closure NAME of MODULE, `NAME--code`, is declared
 ;;; with one of NAMES (qualified types the edit lays out anew) besides its
@@ -9741,9 +9741,9 @@
                                     (do (primitive/code-list-push! forms (closure-body-form module f)) 0)
                                   (or (has-closure? (mut accepted) module name)
                                       (match (primitive/definition-kind (qualified module code))
-                                        (primitive/KindIs [_] true)
-                                        (primitive/KindNotInProgram [] false)
-                                        (primitive/KindNoProgram [] false)))
+                                        (primitive/KindAnswer/KindIs [_] true)
+                                        (primitive/KindAnswer/KindNotInProgram [] false)
+                                        (primitive/KindAnswer/KindNoProgram [] false)))
                                     ; the form's own mistake, as a struct that
                                     ; needs an init is: a sync leaves it out and
                                     ; lands the rest
@@ -10187,7 +10187,7 @@
              ~@(with-elsewhere (primitive/code-list-done out)
                                (primitive/code-list-done elsewhere)))))))
 
-(transform lower :phase (phase/BeforeExpand))
+(transform lower :phase (phase/Phase/BeforeExpand))
 
 ; ---- pausing what no longer typechecks -----------------------------------------
 
@@ -10195,8 +10195,8 @@
 ;;; message; or an empty list.
 (defn first-error [(f Code)] (-> Code)
   (match (primitive/check-error f)
-    (primitive/FailsAt [message] `(~message))
-    (primitive/ChecksClean []
+    (primitive/CheckOutcome/FailsAt [message] `(~message))
+    (primitive/CheckOutcome/ChecksClean []
                            (if (primitive/code-list? f)
                                (let [(mut found) `()]
                                  (for [i 0 (primitive/code-count f)]
@@ -10308,12 +10308,12 @@
 ;;; Whether the type T implements the trait named NAME (qualified).
 (defn printer-has? [(t Code) (name String)] (-> bool)
   (match (primitive/code-type-traits t)
-    (primitive/TraitsAre [names]
+    (primitive/Traits/TraitsAre [names]
       (let [(mut found) false]
         (for [i 0 (primitive/code-count names)]
           (when (= (primitive/code-source (primitive/code-nth names i)) name) (set! found true) 0))
         (load found)))
-    (primitive/TraitsUnknown [] false)))
+    (primitive/Traits/TraitsUnknown [] false)))
 
 (defn printer-head? [(t Code) (name String)] (-> bool)
   (and (primitive/code-list? t)
@@ -10321,10 +10321,10 @@
        (= (primitive/code-source (primitive/code-nth t 0)) name)))
 
 (defn printer-struct? [(t Code)] (-> bool)
-  (match (primitive/code-type-shape t) (primitive/StructShape [] true) (_ false)))
+  (match (primitive/code-type-shape t) (primitive/TypeShape/StructShape [] true) (_ false)))
 
 (defn printer-sum? [(t Code)] (-> bool)
-  (match (primitive/code-type-shape t) (primitive/SumShape [] true) (_ false)))
+  (match (primitive/code-type-shape t) (primitive/TypeShape/SumShape [] true) (_ false)))
 
 ;;; Source that writes TEXT, which has no quote or backslash in it.
 (defn printer-text! [(b (ptr StringBuilder)) (text String)] (-> i64)
@@ -10480,8 +10480,8 @@
 ;;; `(NODE MESSAGE)`, or `()` when there is none.
 (defn first-check-error [(x Code)] (-> Code)
   (match (primitive/check-error x)
-    (primitive/FailsAt [message] `(~x ~message))
-    (primitive/ChecksClean []
+    (primitive/CheckOutcome/FailsAt [message] `(~x ~message))
+    (primitive/CheckOutcome/ChecksClean []
       (let [(mut found) `()]
         (when (primitive/code-list? x)
           (for [i 0 (primitive/code-count x)]
@@ -10498,13 +10498,13 @@
              (= (primitive/code-count f) 2)
              (primitive/code-eq (primitive/code-nth f 0) `rt/printer-of))
           (match (primitive/type-of (primitive/code-nth f 1))
-            (primitive/TypeIs [t]
+            (primitive/TypeAnswer/TypeIs [t]
               (let [(mut b) (StringBuilder::new (malloc-allocator))]
                 (printer! (mut b) t "live--v" 0)
                 (let [text (primitive/code-nth `(~(primitive/code-str (as-str (load b)))) 0)]
                   (free! (mut b))
                   text)))
-            (primitive/TypeUnknown []
+            (primitive/TypeAnswer/TypeUnknown []
               ; the value does not check: the checker's own error, where it
               ; is, says why, and is the one the eval is told (research
               ; rounds 34 and 36)
@@ -10584,12 +10584,12 @@
   (and (impl-form? f)
        (not (inherent? f))
        (match (primitive/code-decl (primitive/code-nth f (impl-header-at f)))
-         (primitive/Declared [_ kind name _]
+         (primitive/DeclAnswer/Declared [_ kind name _]
                              (match kind
-                               (primitive/TraitDecl [] (= (primitive/code-source name) "live.rt.Reshape"))
+                               (primitive/DeclKind/TraitDecl [] (= (primitive/code-source name) "live.rt.Reshape"))
                                (_ false)))
-         (primitive/DeclUnresolved [] false)
-         (primitive/DeclAmbiguous [] false))))
+         (primitive/DeclAnswer/DeclUnresolved [] false)
+         (primitive/DeclAnswer/DeclAmbiguous [] false))))
 
 ;;; Refuse each read, in what builds the program's values again as the edit
 ;;; lands (a `live.rt/Reshape` impl, which holds each `live/init` and
@@ -10621,12 +10621,12 @@
 ;;; The global NODE names, qualified, or "".
 (defn global-named [(node Code)] (-> String)
   (match (primitive/code-decl node)
-    (primitive/Declared [_ kind name _]
+    (primitive/DeclAnswer/Declared [_ kind name _]
                         (match kind
-                          (primitive/ConstDecl [] (primitive/code-source name))
+                          (primitive/DeclKind/ConstDecl [] (primitive/code-source name))
                           (_ "")))
-    (primitive/DeclUnresolved [] "")
-    (primitive/DeclAmbiguous [] "")))
+    (primitive/DeclAnswer/DeclUnresolved [] "")
+    (primitive/DeclAnswer/DeclAmbiguous [] "")))
 
 ;;; Push to OUT each global F, or a form inside it, carries into a new cell:
 ;;; the first argument of each call of `live.rt/relay-from!`.
@@ -10635,8 +10635,8 @@
     ; a call is resolved at its node: `relay-from!` of `live.rt/Root`, the
     ; method of each global's type
     (match (primitive/code-decl f)
-      (primitive/Declared [_ kind name signature]
-                          (when (and (match kind (primitive/MethodDecl [] true) (_ false))
+      (primitive/DeclAnswer/Declared [_ kind name signature]
+                          (when (and (match kind (primitive/DeclKind/MethodDecl [] true) (_ false))
                                      (= (last-part (primitive/code-source name)) "relay-from!")
                                      (= (primitive/code-count signature) 4)
                                      (= (primitive/code-source (primitive/code-nth signature 3)) "live.rt.Root"))
@@ -10645,8 +10645,8 @@
                                 (push! out global)
                                 0))
                             0))
-      (primitive/DeclUnresolved [] 0)
-      (primitive/DeclAmbiguous [] 0))
+      (primitive/DeclAnswer/DeclUnresolved [] 0)
+      (primitive/DeclAnswer/DeclAmbiguous [] 0))
     (for [i 0 (primitive/code-count f)]
       (rebuilt-globals! (primitive/code-nth f i) out))
     0)
@@ -10674,10 +10674,10 @@
           ; the field a `primitive/field` names is no global, though a global
           ; of that name resolves there (filed for Coil)
           (let [field-at (match (primitive/code-decl f)
-                           (primitive/Declared [_ kind name _]
+                           (primitive/DeclAnswer/Declared [_ kind name _]
                                                (if (= (primitive/code-source name) "coil.primitive.field") 2 -1))
-                           (primitive/DeclUnresolved [] -1)
-                           (primitive/DeclAmbiguous [] -1))
+                           (primitive/DeclAnswer/DeclUnresolved [] -1)
+                           (primitive/DeclAnswer/DeclAmbiguous [] -1))
                 before (len (load bound))
                 ; an arm of a `match`, `(Variant [NAME…] …)`, or a `let`, whose
                 ; names are bound in what follows
@@ -10719,10 +10719,10 @@
       ; that name resolves there (filed for Coil)
       (let [field-at
               (match (primitive/code-decl f)
-                (primitive/Declared [_ kind name _]
+                (primitive/DeclAnswer/Declared [_ kind name _]
                                     (do
                                       (match kind
-                                        (primitive/FunctionDecl []
+                                        (primitive/DeclKind/FunctionDecl []
                                                                 (let [callee (primitive/code-source name)]
                                                                   (unless (named? callees callee)
                                                                     (push! callees callee)
@@ -10730,8 +10730,8 @@
                                                                   0))
                                         (_ 0))
                                       (if (= (primitive/code-source name) "coil.primitive.field") 2 -1)))
-                (primitive/DeclUnresolved [] -1)
-                (primitive/DeclAmbiguous [] -1))]
+                (primitive/DeclAnswer/DeclUnresolved [] -1)
+                (primitive/DeclAnswer/DeclAmbiguous [] -1))]
         (for [i 0 (primitive/code-count f)]
           (unless (= i field-at)
             (uses! (primitive/code-nth f i) direct callees)
@@ -10884,13 +10884,13 @@
                 ; a function that is no cell's is called by its own name
                 (when (and (= (len (load caller)) 0)
                            (match (primitive/definition-kind owner)
-                             (primitive/KindIs [kind]
+                             (primitive/KindAnswer/KindIs [kind]
                                                (match kind
-                                                 (primitive/Function [] true)
-                                                 (primitive/Generic [] true)
+                                                 (primitive/DefinitionKind/Function [] true)
+                                                 (primitive/DefinitionKind/Generic [] true)
                                                  (_ false)))
-                             (primitive/KindNotInProgram [] false)
-                             (primitive/KindNoProgram [] false)))
+                             (primitive/KindAnswer/KindNotInProgram [] false)
+                             (primitive/KindAnswer/KindNoProgram [] false)))
                   (set! caller (primitive/code-source owner))
                   0)
                 (when (and (> (len (load caller)) 0)
@@ -10935,9 +10935,9 @@
              (not (and (> (primitive/code-count f) 0)
                        (= (last-part (primitive/code-source (primitive/code-nth f 0))) "fnptr-of"))))
     (match (primitive/code-decl f)
-      (primitive/Declared [module kind name signature]
+      (primitive/DeclAnswer/Declared [module kind name signature]
                           (match kind
-                            (primitive/FunctionDecl []
+                            (primitive/DeclKind/FunctionDecl []
                                                     (let [path (path-to-paused paused
                                                                                way
                                                                                f
@@ -10947,8 +10947,8 @@
                                                         0)
                                                       0))
                             (_ 0)))
-      (primitive/DeclUnresolved [] 0)
-      (primitive/DeclAmbiguous [] 0))
+      (primitive/DeclAnswer/DeclUnresolved [] 0)
+      (primitive/DeclAnswer/DeclAmbiguous [] 0))
     (for [i 0 (primitive/code-count f)]
       (refuse-paused-calls! paused way (primitive/code-nth f i) building))
     0)
@@ -11078,12 +11078,12 @@
        (primitive/code-vector? (primitive/code-nth f 1))
        (>= (primitive/code-count (primitive/code-nth f 1)) 2)
        (match (primitive/code-decl (primitive/code-nth (primitive/code-nth f 1) 1))
-         (primitive/Declared [_ kind name _]
+         (primitive/DeclAnswer/Declared [_ kind name _]
                              (match kind
-                               (primitive/FunctionDecl [] (= (primitive/code-source name) begin))
+                               (primitive/DeclKind/FunctionDecl [] (= (primitive/code-source name) begin))
                                (_ false)))
-         (primitive/DeclUnresolved [] false)
-         (primitive/DeclAmbiguous [] false))))
+         (primitive/DeclAnswer/DeclUnresolved [] false)
+         (primitive/DeclAnswer/DeclAmbiguous [] false))))
 
 ;;; The program's live functions in MODULES, qualified: each `defn` live makes
 ;;; live, as written (a program checked with no session) or as the `defn*`
@@ -11147,9 +11147,9 @@
   (cond (> depth 3) false
         (not (primitive/code-list? f)) false
         (match (primitive/code-decl f)
-          (primitive/Declared [_ kind name _] (= (primitive/code-source name) "live.rt.uncovered-here?"))
-          (primitive/DeclUnresolved [] false)
-          (primitive/DeclAmbiguous [] false))
+          (primitive/DeclAnswer/Declared [_ kind name _] (= (primitive/code-source name) "live.rt.uncovered-here?"))
+          (primitive/DeclAnswer/DeclUnresolved [] false)
+          (primitive/DeclAnswer/DeclAmbiguous [] false))
           true
         :else
           (let [(mut found) false]
@@ -11230,12 +11230,12 @@
 ;;; declares, called through a trait object, whose impls are live.
 (defn live-method? [(answer primitive/DeclAnswer) (lowering (ptr (ArrayList String)))] (-> bool)
   (match answer
-    (primitive/Declared [module _ _ signature]
+    (primitive/DeclAnswer/Declared [module _ _ signature]
                         (or (named? lowering (primitive/code-source module))
                             (and (= (primitive/code-count signature) 4)
                                  (named? lowering (module-of-name (primitive/code-source (primitive/code-nth signature 3)))))))
-    (primitive/DeclUnresolved [] false)
-    (primitive/DeclAmbiguous [] false)))
+    (primitive/DeclAnswer/DeclUnresolved [] false)
+    (primitive/DeclAnswer/DeclAmbiguous [] false)))
 
 ;;; Warn of each call in F, a form of the function ENTRY, of one of LIVE that
 ;;; is outside every region: INSIDE says whether F is inside one. A call outside
@@ -11261,18 +11261,18 @@
                (primitive/code-sym? (primitive/code-nth f 0))
                (= (last-part (primitive/code-source (primitive/code-nth f 0))) "fnptr-of")
                (match (primitive/code-decl f)
-                 (primitive/Declared [_ _ name _]
+                 (primitive/DeclAnswer/Declared [_ _ name _]
                                      (match (primitive/code-decl (primitive/code-nth f 1))
-                                       (primitive/Declared [_ _ operand _] (same-text? name operand))
-                                       (primitive/DeclUnresolved [] false)
-                                       (primitive/DeclAmbiguous [] false)))
-                 (primitive/DeclUnresolved [] false)
-                 (primitive/DeclAmbiguous [] false)))
+                                       (primitive/DeclAnswer/Declared [_ _ operand _] (same-text? name operand))
+                                       (primitive/DeclAnswer/DeclUnresolved [] false)
+                                       (primitive/DeclAnswer/DeclAmbiguous [] false)))
+                 (primitive/DeclAnswer/DeclUnresolved [] false)
+                 (primitive/DeclAnswer/DeclAmbiguous [] false)))
             (let [target (primitive/code-nth f 1)
                   callee (match (primitive/code-decl target)
-                           (primitive/Declared [_ _ name _] (primitive/code-source name))
-                           (primitive/DeclUnresolved [] "")
-                           (primitive/DeclAmbiguous [] ""))]
+                           (primitive/DeclAnswer/Declared [_ _ name _] (primitive/code-source name))
+                           (primitive/DeclAnswer/DeclUnresolved [] "")
+                           (primitive/DeclAnswer/DeclAmbiguous [] ""))]
               (when (and (not inside) (named? live callee) (not (named? said callee)))
                 (push! said callee)
                 (primitive/warn f
@@ -11290,9 +11290,9 @@
             (do
               (unless inside
                 (match (primitive/code-decl f)
-                  (primitive/Declared [_ kind name signature]
+                  (primitive/DeclAnswer/Declared [_ kind name signature]
                                       ; a method by its type: `app.Point::bump`
-                                      (let [callee (if (and (match kind (primitive/MethodDecl [] true) (_ false))
+                                      (let [callee (if (and (match kind (primitive/DeclKind/MethodDecl [] true) (_ false))
                                                             (>= (primitive/code-count signature) 3))
                                                        ; through a trait object, by its trait
                                                        (primitive/code-str (if (and (= (primitive/code-source (primitive/code-nth signature 2)) "Self")
@@ -11309,9 +11309,9 @@
                                                      (primitive/code-str (sub callee 0 (- (len callee) 5)) "--live-body")
                                                      "")
                                             callee (if (and (> (len body) 0) (named? live body)) body callee)]
-                                        (when (and (or (and (match kind (primitive/FunctionDecl [] true) (_ false))
+                                        (when (and (or (and (match kind (primitive/DeclKind/FunctionDecl [] true) (_ false))
                                                             (named? live callee))
-                                                       (and (match kind (primitive/MethodDecl [] true) (_ false))
+                                                       (and (match kind (primitive/DeclKind/MethodDecl [] true) (_ false))
                                                             (live-method? (primitive/code-decl f) lowering)))
                                                    (not (named? said callee)))
                                           (push! said callee)
@@ -11337,8 +11337,8 @@
                                                   0))
                                           (None [] 0))
                                         0))
-                  (primitive/DeclUnresolved [] 0)
-                  (primitive/DeclAmbiguous [] 0))
+                  (primitive/DeclAnswer/DeclUnresolved [] 0)
+                  (primitive/DeclAnswer/DeclAmbiguous [] 0))
                 0)
               (for [i 0 (primitive/code-count f)]
                 (calls-outside! entry (primitive/code-nth f i) inside live lowering fixed said through))
@@ -11399,11 +11399,11 @@
                     init (primitive/code-nth bindings (+ (* i 2) 1))]
                 (carried-across! init types outside inside said)
                 (match (primitive/type-of init)
-                  (primitive/TypeIs [type]
+                  (primitive/TypeAnswer/TypeIs [type]
                                     (when (and (primitive/code-sym? name) (names-live-type? type types))
                                       (push! outside `(~name ~type))
                                       0))
-                  (primitive/TypeUnknown [] 0))))
+                  (primitive/TypeAnswer/TypeUnknown [] 0))))
             (for [i 2 (primitive/code-count f)]
               (carried-across! (primitive/code-nth f i) types outside inside said))
             ; what the let bound is out of scope after it
@@ -11519,11 +11519,11 @@
 (defn publish-begin-call? [(f Code)] (-> bool)
   (and (> (primitive/code-count f) 1)
        (match (primitive/code-decl f)
-         (primitive/Declared [_ kind name _]
-                             (and (match kind (primitive/FunctionDecl [] true) (_ false))
+         (primitive/DeclAnswer/Declared [_ kind name _]
+                             (and (match kind (primitive/DeclKind/FunctionDecl [] true) (_ false))
                                   (= (primitive/code-source name) "live.rt.publish-begin!")))
-         (primitive/DeclUnresolved [] false)
-         (primitive/DeclAmbiguous [] false))))
+         (primitive/DeclAnswer/DeclUnresolved [] false)
+         (primitive/DeclAnswer/DeclAmbiguous [] false))))
 
 ;;; Whether the edit whose entry is F lays nothing out anew: each global it
 ;;; defines again is one whose type it changes, which holds what its definition
@@ -11539,11 +11539,11 @@
 (defn affects-any? [(f Code)] (-> bool)
   (and (primitive/code-list? f)
        (or (match (primitive/code-decl f)
-             (primitive/Declared [_ kind name _]
-                                 (and (match kind (primitive/FunctionDecl [] true) (_ false))
+             (primitive/DeclAnswer/Declared [_ kind name _]
+                                 (and (match kind (primitive/DeclKind/FunctionDecl [] true) (_ false))
                                       (= (primitive/code-source name) "live.rt.affects!")))
-             (primitive/DeclUnresolved [] false)
-             (primitive/DeclAmbiguous [] false))
+             (primitive/DeclAnswer/DeclUnresolved [] false)
+             (primitive/DeclAnswer/DeclAmbiguous [] false))
            (let [(mut any) false]
              (for [i 0 (primitive/code-count f)]
                (when (affects-any? (primitive/code-nth f i)) (set! any true) 0))
@@ -11563,13 +11563,13 @@
             (let [f (primitive/code-nth m i)]
               (when (global-form? f)
                 (match (primitive/type-of (primitive/code-nth f 2))
-                  (primitive/TypeIs [t]
+                  (primitive/TypeAnswer/TypeIs [t]
                                     (do
                                       (primitive/code-list-push! out
                                                                  `(~(primitive/code-nth `(~(primitive/code-source (qualified (primitive/code-nth m 0) (primitive/code-nth f 1)))) 0)
                                                                    ~(primitive/code-nth `(~(primitive/code-source t)) 0)))
                                       0))
-                  (primitive/TypeUnknown [] 0))
+                  (primitive/TypeAnswer/TypeUnknown [] 0))
                 0)))
           0)))
     (primitive/code-list-done out)))
@@ -11627,16 +11627,16 @@
         (and calm (publish-begin-call? f))
           `(rt/publish-begin! false)
         (match (primitive/code-decl f)
-          (primitive/Declared [_ kind name signature]
-                              (and (match kind (primitive/MethodDecl [] true) (_ false))
+          (primitive/DeclAnswer/Declared [_ kind name signature]
+                              (and (match kind (primitive/DeclKind/MethodDecl [] true) (_ false))
                                    (or (= (last-part (primitive/code-source name)) "relay-from!")
                                        (= (last-part (primitive/code-source name)) "survey-from!"))
                                    (= (primitive/code-count signature) 4)
                                    (= (primitive/code-source (primitive/code-nth signature 3)) "live.rt.Root")
                                    (> (primitive/code-count f) 1)
                                    (named? reset (global-named (primitive/code-nth f 1)))))
-          (primitive/DeclUnresolved [] false)
-          (primitive/DeclAmbiguous [] false))
+          (primitive/DeclAnswer/DeclUnresolved [] false)
+          (primitive/DeclAnswer/DeclAmbiguous [] false))
           `0
         :else
           (let [out (primitive/code-list-new)]
@@ -11785,9 +11785,9 @@
        (primitive/code-sym? (primitive/code-nth x 0))
        (= (last-part (primitive/code-source (primitive/code-nth x 0))) "alloc-static")
        (match (primitive/code-decl x)
-         (primitive/Declared [_ _ name _] (= (primitive/code-source name) "coil.primitive.alloc-static"))
-         (primitive/DeclUnresolved [] true)
-         (primitive/DeclAmbiguous [] false))))
+         (primitive/DeclAnswer/Declared [_ _ name _] (= (primitive/code-source name) "coil.primitive.alloc-static"))
+         (primitive/DeclAnswer/DeclUnresolved [] true)
+         (primitive/DeclAnswer/DeclAmbiguous [] false))))
 
 ;;; The name the pattern P of a `let` binds, or "": `c` of `c` and of `(mut c)`.
 ;;; One a macro had made (`primitive/gensym`, spelled `$g12`) is another each time
@@ -12072,9 +12072,9 @@
       (let [q (primitive/code-source (qualified module (primitive/syntax->datum (primitive/code-symbol (load name)))))]
         (if (and (not (named? made q))
                  (match (primitive/definition-kind (primitive/syntax->datum (primitive/code-symbol q)))
-                   (primitive/KindIs [_] false)
-                   (primitive/KindNotInProgram [] true)
-                   (primitive/KindNoProgram [] true)))
+                   (primitive/KindAnswer/KindIs [_] false)
+                   (primitive/KindAnswer/KindNotInProgram [] true)
+                   (primitive/KindAnswer/KindNoProgram [] true)))
             (do (push! made q) (break))
             (do
               (set! n (+ (load n) 1))
@@ -12289,9 +12289,9 @@
     (let [made (primitive/code-list-done now)
           first (primitive/code-nth made 1)
           had (match (primitive/definition-source (qualified module (suffixed name "--first")))
-                (primitive/Answer [form] form)
-                (primitive/NotInProgram [] `())
-                (primitive/NoProgram [] `()))]
+                (primitive/ProgramAnswer/Answer [form] form)
+                (primitive/ProgramAnswer/NotInProgram [] `())
+                (primitive/ProgramAnswer/NoProgram [] `()))]
       (when (and (entry? had)
                  (!= (primitive/code-source (primitive/code-nth had (- (primitive/code-count had) 1)))
                      (primitive/code-source (primitive/code-nth first (- (primitive/code-count first) 1)))))

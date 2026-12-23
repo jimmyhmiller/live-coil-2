@@ -11,9 +11,9 @@
                                           (primitive/code-source (primitive/code-nth f 2))
                                           "`: "
                                           (match (primitive/code-decl (primitive/code-nth f 2))
-                                            (primitive/Declared [_ _ name _] (primitive/code-source name))
-                                            (primitive/DeclUnresolved [] "unresolved")
-                                            (primitive/DeclAmbiguous [] "ambiguous"))))
+                                            (primitive/DeclAnswer/Declared [_ _ name _] (primitive/code-source name))
+                                            (primitive/DeclAnswer/DeclUnresolved [] "unresolved")
+                                            (primitive/DeclAnswer/DeclAmbiguous [] "ambiguous"))))
       0)
     (for [i 0 (primitive/code-count f)] (say! (primitive/code-nth f i))))
   0)

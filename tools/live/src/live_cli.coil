@@ -521,8 +521,8 @@
     (push! (mut kv) "id") (push! (mut kv) "1")
     (push! (mut kv) "op") (push! (mut kv) "sync")
     (match (client/ask a port (slice kv) "1")
-      (client/Unreachable [why] (do (eprintln "live: {}" why) 2))
-      (client/Answered [reply]
+      (client/Asked/Unreachable [why] (do (eprintln "live: {}" why) 2))
+      (client/Asked/Answered [reply]
         (if (> (len (.ex reply)) 0)
             (do (eprintln "live: {}: {}" (.ex reply) (.err reply)) 1)
             (let [(mut v) (verdict-of a (.value reply))]
@@ -547,8 +547,8 @@
     (push! (mut kv) "id") (push! (mut kv) "1")
     (push! (mut kv) "op") (push! (mut kv) "interrupt")
     (match (client/ask a port (slice kv) "1")
-      (client/Unreachable [why] (do (eprintln "live: {}" why) 2))
-      (client/Answered [reply]
+      (client/Asked/Unreachable [why] (do (eprintln "live: {}" why) 2))
+      (client/Asked/Answered [reply]
         (let [(mut idle) false]
           (for [i 0 (len (.status reply))]
             (when (= (get (.status reply) i) "session-idle") (set! idle true) 0))
@@ -596,8 +596,8 @@
     (push! (mut kv) "op") (push! (mut kv) "eval")
     (when (> (len print-length) 0) (push! (mut ints) "print-length") (push! (mut ints) print-length) 0)
     (match (client/ask-with-integers a port (slice kv) (slice ints) "1")
-      (client/Unreachable [why] (do (eprintln "live: {}" why) 2))
-      (client/Answered [reply]
+      (client/Asked/Unreachable [why] (do (eprintln "live: {}" why) 2))
+      (client/Asked/Answered [reply]
         (do
           (when (> (len (.notes reply)) 0) (eprint "{}" (.notes reply)) 0)
           (if (> (len (.ex reply)) 0)
@@ -669,7 +669,7 @@
                         (push! (mut kv) "op") (push! (mut kv) "sync")
                         (let [(mut out) (StringBuilder::new a)]
                           (match (client/ask a port (slice kv) "1")
-                            (client/Unreachable [why]
+                            (client/Asked/Unreachable [why]
                               (do
                                 (push-str! (mut out) "{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":")
                                 (let [(mut b) (StringBuilder::new a)]
@@ -679,7 +679,7 @@
                                   (push-json! (mut out) (as-str (load b))))
                                 (push-str! (mut out) "}}")
                                 0))
-                            (client/Answered [reply]
+                            (client/Asked/Answered [reply]
                               (let [(mut v) (if (> (len (.ex reply)) 0)
                                                 (let [(mut w) (verdict-of a "()")]
                                                   (problem! (mut w) (.ex reply))
@@ -723,8 +723,8 @@
           (push! (mut kv) "op") (push! (mut kv) op)
           (when retry (push! (mut kv) "retry") (push! (mut kv) "1") 0)
           (match (client/ask a port (slice kv) "1")
-            (client/Unreachable [_] (None))
-            (client/Answered [reply]
+            (client/Asked/Unreachable [_] (None))
+            (client/Asked/Answered [reply]
               (if (> (len (.ex reply)) 0)
                   (let [(mut w) (verdict-of a "()")]
                     (problem! (mut w) (.ex reply))

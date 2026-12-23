@@ -16,8 +16,6 @@
 
 (export Reply
         Asked
-        Answered
-        Unreachable
         ask
         ask-with-integers
         port-near)

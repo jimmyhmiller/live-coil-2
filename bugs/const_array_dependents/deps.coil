@@ -23,9 +23,9 @@
                               (primitive/code-str "dependents of app.N: "
                                                   (primitive/code-source
                                                     (match (meta/dependents (primitive/syntax->datum (primitive/code-symbol "app.N")))
-                                                      (primitive/Answer [records] records)
-                                                      (primitive/NotInProgram [] `(not-in-program))
-                                                      (primitive/NoProgram [] `(no-program))))))
+                                                      (primitive/ProgramAnswer/Answer [records] records)
+                                                      (primitive/ProgramAnswer/NotInProgram [] `(not-in-program))
+                                                      (primitive/ProgramAnswer/NoProgram [] `(no-program))))))
               0)))
         0)))
   `())
